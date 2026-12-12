@@ -1,7 +1,10 @@
 package dev.proteus.remote
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -11,7 +14,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,6 +24,8 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -33,31 +37,93 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 @Composable
 fun Workspace(ui: ClientState, client: ClientSession) {
     var confirm by rememberSaveable { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(ChatFilter.ALL) }
     val listState = rememberLazyListState()
     val folded = remember { mutableStateMapOf<String, Boolean>() }
-    Header(ui, client) { confirm = true }
-    if (!ui.online || !ui.fresh) {
-        LinearProgressIndicator(Modifier.fillMaxWidth())
-    } else {
-        HorizontalDivider()
+    val directory = remember(ui.chats, search, filter) { Directory(ui.chats, search, filter) }
+    LaunchedEffect(directory.visible, filter) { if (filter != directory.visible) filter = directory.visible }
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val selected = ui.selected
+    fun close() {
+        focus.clearFocus()
+        scope.launch { drawer.close() }
+    }
+    val chats = @Composable {
+        Chats(
+            ui, listState, directory, search, folded, change = { search = it },
+            changeFilter = { filter = it },
+            select = { chat ->
+                if (selected != null) close() else focus.clearFocus()
+                client.select(chat)
+            },
+            create = { project ->
+                client.create(project)
+                if (selected != null) close() else focus.clearFocus()
+            },
+        )
     }
     if (confirm) ForgetDialog(client) { confirm = false }
-    when {
-        ui.selected != null -> key(ui.selected) { ThreadScreen(ui, client) }
-        ui.chats.isEmpty() && !ui.online -> Working(
-            if (ui.phase == Phase.RECONNECTING) "Восстанавливаем соединение…" else "Ищем компьютер…",
-        )
-        else -> Chats(ui, client, listState, search, folded) { search = it }
+    if (selected == null) {
+        Header(ui, client, { confirm = true })
+        if (ui.chats.isEmpty() && !ui.online) {
+            Working(if (ui.phase == Phase.RECONNECTING) "Восстанавливаем соединение…" else "Ищем компьютер…")
+        } else chats()
+        return
+    }
+    val showing = drawer.isOpen || drawer.targetValue == DrawerValue.Open
+    DisposableEffect(showing) {
+        if (showing) {
+            focus.clearFocus()
+            client.showDirectory(true)
+        }
+        onDispose { if (showing) client.showDirectory(false) }
+    }
+    BackHandler(ui.prompt == null && !showing) { client.select(null) }
+    ModalNavigationDrawer(
+        drawerState = drawer, gesturesEnabled = ui.prompt == null,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerState = drawer, modifier = Modifier.fillMaxWidth(0.91f),
+                drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                windowInsets = WindowInsets(0),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Brand(26.dp)
+                    Text("Сессии", Modifier.weight(1f).padding(start = 12.dp),
+                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    IconButton({ client.create(); close() }, enabled = showing && ui.actionable) {
+                        Icon(Icons.Rounded.Add, "Новый чат")
+                    }
+                    IconButton({ close() }) { Icon(Icons.Rounded.Close, "Закрыть список чатов") }
+                }
+                HorizontalDivider()
+                chats()
+            }
+        },
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Header(ui, client, { confirm = true }) {
+                focus.clearFocus()
+                scope.launch { drawer.open() }
+            }
+            key(selected) { ThreadScreen(ui, client) }
+        }
     }
 }
 
 @Composable
-private fun Header(ui: ClientState, client: ClientSession, forget: () -> Unit) {
+private fun Header(ui: ClientState, client: ClientSession, forget: () -> Unit, open: () -> Unit = {}) {
     var menu by remember { mutableStateOf(false) }
     val openAppearance = LocalOpenAppearance.current
     val id = ui.selected
@@ -74,9 +140,7 @@ private fun Header(ui: ClientState, client: ClientSession, forget: () -> Unit) {
             Brand(28.dp)
             Spacer(Modifier.width(12.dp))
         } else {
-            IconButton({ client.select(null) }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "К списку чатов") }
-            Brand(23.dp)
-            Spacer(Modifier.width(9.dp))
+            IconButton(open) { Icon(Icons.Rounded.Menu, "Открыть список чатов") }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
@@ -139,28 +203,30 @@ private fun Header(ui: ClientState, client: ClientSession, forget: () -> Unit) {
             }
         }
     }
+    if (!ui.online || !ui.fresh) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
 }
 
 @Composable
 private fun Chats(
     ui: ClientState,
-    client: ClientSession,
     listState: LazyListState,
+    directory: Directory,
     search: String,
     folded: MutableMap<String, Boolean>,
     change: (String) -> Unit,
+    changeFilter: (ChatFilter) -> Unit,
+    select: (String) -> Unit,
+    create: (String?) -> Unit,
 ) {
-    val groups = remember(ui.chats, search) {
-        val query = search.trim()
-        ui.chats.filter { it.title.contains(query, true) || it.workspace.contains(query, true) }
-            .sortedByDescending { it.updated }
-            .groupBy { it.project ?: "legacy:${it.workspace}" }
-    }
-    LaunchedEffect(search) { if (search.isNotBlank() && groups.isNotEmpty()) listState.scrollToItem(0) }
+    val groups = directory.groups
+    val canFold = search.isBlank() && directory.visible == ChatFilter.ALL
+    val focus = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
+    fun top() { scope.launch { listState.scrollToItem(0) } }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerLow)) {
         if (ui.chats.isNotEmpty() || search.isNotEmpty()) {
             TextField(
-                value = search, onValueChange = change, singleLine = true,
+                value = search, onValueChange = { change(it); top() }, singleLine = true,
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
                 shape = RoundedCornerShape(10.dp),
@@ -173,11 +239,26 @@ private fun Chats(
                 leadingIcon = { Icon(Icons.Rounded.Search, null, Modifier.size(20.dp)) },
                 trailingIcon = {
                     if (search.isNotEmpty()) {
-                        IconButton({ change("") }) { Icon(Icons.Rounded.Close, "Очистить поиск") }
+                        IconButton({ change(""); top() }) { Icon(Icons.Rounded.Close, "Очистить поиск") }
                     }
                 },
                 placeholder = { Text("Поиск по чатам и проектам", fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             )
+        }
+        if (directory.pending > 0 || directory.running > 0) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ChatFilter.entries.forEach { item ->
+                    val count = directory.count(item)
+                    if (count > 0) FilterChip(
+                        selected = directory.visible == item,
+                        onClick = { focus.clearFocus(); changeFilter(item); top() },
+                        label = { Text("${item.title}  $count", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
+                    )
+                }
+            }
         }
         if (groups.isEmpty()) {
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -187,7 +268,7 @@ private fun Chats(
                         if (ui.chats.isEmpty()) "Создайте чат в текущем проекте компьютера." else "Попробуйте другое название.",
                     )
                     if (ui.chats.isEmpty()) {
-                        Button(onClick = { client.create() }, shape = MaterialTheme.shapes.medium, enabled = ui.actionable) {
+                        Button(onClick = { create(null) }, shape = MaterialTheme.shapes.medium, enabled = ui.actionable) {
                             Icon(Icons.Rounded.Add, null)
                             Text("Новый чат", Modifier.padding(start = 8.dp))
                         }
@@ -201,16 +282,16 @@ private fun Chats(
             ) {
                 groups.forEach { (key, rows) ->
                     val first = rows.first()
-                    val collapsed = search.isBlank() && folded[key] == true
+                    val collapsed = canFold && folded[key] == true
                     item(key = "project:$key", contentType = "project") {
                         ProjectRow(first, rows.size, collapsed, ui.actionable,
-                            toggle = if (search.isBlank()) ({ folded[key] = !collapsed }) else null,
-                            create = { client.create(first.project) },
+                            toggle = if (canFold) ({ folded[key] = !collapsed }) else null,
+                            create = { create(first.project) },
                         )
                     }
                     if (!collapsed) {
                         items(rows, key = { "chat:${it.id}" }, contentType = { "chat" }) { chat ->
-                            ChatRow(chat) { client.select(chat.id) }
+                            ChatRow(chat, selected = chat.id == ui.selected) { select(chat.id) }
                         }
                     }
                 }
@@ -259,10 +340,11 @@ private fun ProjectRow(
 }
 
 @Composable
-private fun ChatRow(chat: ChatSummary, select: () -> Unit) {
+private fun ChatRow(chat: ChatSummary, selected: Boolean, select: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClick = select)
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.medium)
+            .background(if (selected) scheme.surfaceContainerHigh else Color.Transparent).clickable(onClick = select)
             .padding(start = 38.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

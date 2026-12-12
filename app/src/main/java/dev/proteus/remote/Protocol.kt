@@ -49,6 +49,18 @@ data class Question(
 
 data class Choice(val label: String, val description: String)
 
+data class SessionOption(val value: String, val name: String, val description: String?)
+data class SessionSetting(
+    val id: String,
+    val name: String,
+    val value: String,
+    val options: List<SessionOption>,
+) {
+    val selectedName get() = options.firstOrNull { it.value == value }?.name ?: name
+}
+
+private val phoneSettings = setOf("model", "reasoning_effort")
+
 class ServerError(val code: String) : Exception() {
     val description: String get() = when (code) {
         "unauthorized" -> "Доступ не подтверждён. Проверьте подключённые устройства на компьютере."
@@ -83,6 +95,13 @@ object Request {
         if (project != null) put("project", UUID.fromString(project).toString())
     }
     fun watch(chat: String) = build("watch") { put("chat", chat) }
+    fun options(chat: String) = build("options") { put("chat", chat) }
+    fun setOption(chat: String, setting: String, value: String) = build("set_option", true) {
+        if (setting !in phoneSettings) throw ServerError("invalid")
+        put("chat", chat)
+        put("setting", setting)
+        put("value", value)
+    }
     fun forget() = build("forget")
     fun send(chat: String, text: String): JsonObject {
         if (text.isBlank()) throw ServerError("invalid")
@@ -91,6 +110,35 @@ object Request {
             put("chat", chat)
             put("text", text)
         }
+    }
+
+    // The JSON limit applies to the header alone. Never pass binary data
+    // through Json, Base64 or a String, even for photo-only messages.
+    internal fun sendFiles(chat: String, text: String, files: List<DraftFile>): ByteArray {
+        if (files.size !in 1..MAX_FILES) throw ServerError("invalid")
+        if (text.encodeToByteArray().size > MAX_TEXT ||
+            files.sumOf { if (it.meta.image) it.meta.size else 0 } > MAX_PHOTOS_BYTES
+        ) throw ServerError("too_large")
+        val header = encode(build("send_files", true) {
+            put("chat", chat)
+            put("text", text)
+            put("files", JsonArray(files.map { file ->
+                buildJsonObject {
+                    put("name", file.meta.name)
+                    put("kind", if (file.meta.image) "image" else "file")
+                    put("size", file.meta.size)
+                }
+            }))
+        })
+        val bytes = ByteArray(header.size + 1 + files.sumOf { it.meta.size })
+        header.copyInto(bytes)
+        bytes[header.size] = '\n'.code.toByte()
+        var offset = header.size + 1
+        for (file in files) {
+            file.bytes.copyInto(bytes, offset)
+            offset += file.meta.size
+        }
+        return bytes
     }
 
     fun cancel(chat: String, run: String) = build("cancel", true) {
@@ -160,6 +208,26 @@ object Reply {
     fun created(obj: JsonObject): String = parse {
         expect(obj, "created")
         obj.id("chat")
+    }
+
+    fun options(obj: JsonObject, chat: String): List<SessionSetting> = parse {
+        expect(obj, "options")
+        require(obj.id("chat") == chat)
+        val settings = obj.rows("settings")
+        require(settings.size <= phoneSettings.size)
+        settings.map { setting ->
+            val id = setting.id()
+            require(id in phoneSettings)
+            val options = setting.rows("options").map { option ->
+                val description = when (option["description"]) {
+                    null, JsonNull -> null
+                    else -> option.string("description")
+                }
+                SessionOption(option.string("value"), option.string("name"), description)
+            }
+            require(options.distinctBy { it.value }.size == options.size)
+            SessionSetting(id, setting.string("name"), setting.string("value"), options)
+        }.also { fields -> require(fields.distinctBy { it.id }.size == fields.size) }
     }
 
     fun list(obj: JsonObject): List<ChatSummary> = parse {

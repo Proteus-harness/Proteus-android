@@ -1,7 +1,8 @@
 package dev.proteus.remote
 
 enum class Phase { LOADING, UNPAIRED, PAIRING, CONNECTING, READY, RECONNECTING, OFFLINE, FORGETTING }
-enum class Action { CREATE, SEND, CANCEL, APPROVE, ANSWER }
+enum class Action { CREATE, SEND, CANCEL, APPROVE, ANSWER, SET_OPTION }
+enum class OptionsStatus { IDLE, LOADING, READY, UNSUPPORTED, ERROR }
 
 data class ClientState(
     val phase: Phase = Phase.LOADING,
@@ -12,6 +13,11 @@ data class ClientState(
     val thread: ChatState? = null,
     val fresh: Boolean = false,
     val draft: String = "",
+    val attachments: List<Attachment> = emptyList(),
+    val importing: Boolean = false,
+    val unconfirmed: Boolean = false,
+    val options: List<SessionSetting> = emptyList(),
+    val optionsStatus: OptionsStatus = OptionsStatus.IDLE,
     val sending: Action? = null,
     val notice: String? = null,
     val prompt: Pending? = null,
@@ -21,11 +27,14 @@ data class ClientState(
 ) {
     val online get() = phase == Phase.READY
     val actionable get() = online && fresh && sending == null
-    val canSend get() = actionable && thread != null && thread.runId == null && thread.requests.isEmpty()
+    val idle get() = actionable && thread != null && thread.runId == null && thread.requests.isEmpty()
+    val canSend get() = idle && !importing
+    val canPick get() = paired && selected != null && !importing && sending != Action.SEND
     val canCancel get() = actionable && thread?.runId != null && thread.runId != cancelledRun
 
     fun withoutLiveData() = copy(
         fresh = false, route = Route.UNKNOWN, sending = null,
+        optionsStatus = OptionsStatus.IDLE,
         notice = if (sending != null) INTERRUPTED else notice,
     )
 

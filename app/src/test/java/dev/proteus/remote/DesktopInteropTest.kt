@@ -35,7 +35,19 @@ class DesktopInteropTest {
                 try {
                     val idle = events.receive()
                     check(idle.runId == null && idle.requests.isEmpty())
-                    Reply.expect(remote.call(Request.send(chat, "Проба")), "ok")
+                    val model = Reply.options(remote.call(Request.options(chat)), chat).single { it.id == "model" }
+                    check(model.value == "Atlas")
+                    val next = model.options.single { it.value == "Orion" }
+                    val changed = remote.call(Request.setOption(chat, model.id, next.value))
+                    check(Reply.options(changed, chat).single { it.id == model.id }.value == next.value)
+                    val data = DraftFile("test.bin", false, ByteArray(137_123) { it.toByte() })
+                    val frame = Request.sendFiles(chat, "Проба", listOf(data))
+                    try {
+                        Reply.expect(remote.callBinary(frame), "ok")
+                    } finally {
+                        data.bytes.fill(0)
+                        frame.fill(0)
+                    }
                     val active = events.until { state ->
                         state.runId == "turn" && state.requests.any { it is Pending.Approval && it.id == "a" }
                     }

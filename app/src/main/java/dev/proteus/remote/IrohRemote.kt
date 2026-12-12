@@ -48,13 +48,12 @@ private suspend fun release(client: Long) {
 }
 
 private class IrohRemote(private val client: Long) : Remote {
-    private suspend fun <T> exchange(request: JsonObject, receive: suspend (Lines) -> T): T {
+    private suspend fun <T> exchange(bytes: ByteArray, sendTimeout: Long, receive: suspend (Lines) -> T): T {
         val stream = NativeIroh.stream(client)
         val cancel = { NativeIroh.cancel(stream) }
         try {
-            val bytes = Request.encode(request)
             try {
-                withTimeoutOrNull(15_000) {
+                withTimeoutOrNull(sendTimeout) {
                     nativeWait(cancel) { NativeIroh.send(stream, bytes) }
                 } ?: throw IOException()
             } finally {
@@ -69,12 +68,16 @@ private class IrohRemote(private val client: Long) : Remote {
     }
 
     override suspend fun call(request: JsonObject) = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(20_000) { exchange(request) { it.single() } } ?: throw IOException()
+        withTimeoutOrNull(20_000) { exchange(Request.encode(request), 15_000) { it.single() } } ?: throw IOException()
+    }
+
+    override suspend fun callBinary(request: ByteArray) = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(150_000) { exchange(request, 120_000) { it.single() } } ?: throw IOException()
     }
 
     override suspend fun watch(chat: String, onUpdate: suspend (ChatState) -> Unit) {
         withContext(Dispatchers.IO) {
-            exchange(Request.watch(chat)) { it.watch(chat, onUpdate) }
+            exchange(Request.encode(Request.watch(chat)), 15_000) { it.watch(chat, onUpdate) }
         }
     }
 

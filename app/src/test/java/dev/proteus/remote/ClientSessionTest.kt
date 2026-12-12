@@ -1,13 +1,17 @@
 package dev.proteus.remote
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
@@ -42,6 +46,11 @@ class ClientSessionTest {
         var latest = snapshot("a")
         var updates = Channel<ChatState>(Channel.UNLIMITED)
         var seenKey: ByteArray? = null
+        var binary: ByteArray? = null
+        var binaryAck: CompletableDeferred<Unit>? = null
+        var optionAck: CompletableDeferred<Unit>? = null
+        var optionChanged: JsonObject? = null
+        var selected = "opaque:base"
 
         override suspend fun open(identity: Identity): Remote {
             opened++
@@ -51,6 +60,14 @@ class ClientSessionTest {
         }
 
         override suspend fun route() = path
+        override suspend fun callBinary(request: ByteArray): JsonObject {
+            binary = request
+            val header = Json.parseToJsonElement(request.decodeToString(0, request.indexOf(10.toByte())))
+            val reply = call(header.jsonObject)
+            binaryAck?.await()
+            return reply
+        }
+
         override suspend fun call(request: JsonObject): JsonObject {
             val op = request.getValue("op").jsonPrimitive.content
             calls.add(op)
@@ -60,6 +77,16 @@ class ClientSessionTest {
                 "pair" -> Reply.read("""{"type":"paired","name":"P"}""")
                 "new" -> Reply.read("""{"type":"created","chat":"b"}""")
                 "list" -> Reply.read("""{"type":"chats","chats":[]}""")
+                "options", "set_option" -> {
+                    val chat = request.getValue("chat").jsonPrimitive.content
+                    if (op == "set_option") {
+                        optionChanged = request
+                        optionAck?.await()
+                        selected = request.getValue("value").jsonPrimitive.content
+                    }
+                    val value = if (chat == "a") selected else "opaque:base"
+                    Reply.read("""{"type":"options","chat":"$chat","settings":[{"id":"model","name":"Модель","value":"$value","options":[{"name":"Базовая","value":"opaque:base"},{"name":"Другая","value":"opaque:next"}]}]}""")
+                }
                 else -> Reply.read("""{"type":"ok"}""")
             }
         }
@@ -89,7 +116,7 @@ class ClientSessionTest {
     private fun TestScope.fixture(paired: Boolean = true): Fixture {
         val store = Memory()
         val host = DesktopDouble()
-        val app = ClientSession(backgroundScope, store, host, "Test")
+        val app = ClientSession(backgroundScope, store, host, "Test", StandardTestDispatcher(testScheduler))
         app.start()
         runCurrent()
         assertEquals(Phase.UNPAIRED, app.state.value.phase)
@@ -104,6 +131,50 @@ class ClientSessionTest {
             assertEquals(listOf("pair", "list"), host.calls)
         }
         return Fixture(store, host, app)
+    }
+
+    @Test fun drawerRefreshNeverRestartsAStreamAndStopsWhenHidden() = runTest {
+        val (host, app) = fixture().let { it.host to it.app }
+        app.select("a")
+        runCurrent()
+        app.edit("Сохраняется")
+        app.showDirectory(true)
+        runCurrent()
+        assertEquals(2, host.calls.count { it == "list" })
+        assertEquals("a", host.watching)
+        assertEquals("Сохраняется", app.state.value.draft)
+        advanceTimeBy(12_100)
+        assertEquals(3, host.calls.count { it == "list" })
+        app.showDirectory(false)
+        advanceTimeBy(25_000)
+        assertEquals(3, host.calls.count { it == "list" })
+        assertEquals(1, host.calls.count { it == "options" })
+        assertEquals(1, host.activeWatches)
+        app.showDirectory(true)
+        runCurrent()
+        app.create()
+        app.showDirectory(false)
+        runCurrent()
+        assertEquals("b", app.state.value.selected)
+        app.select("a")
+        runCurrent()
+        assertEquals("Сохраняется", app.state.value.draft)
+    }
+
+    @Test fun failedDrawerCatalogKeepsTheCurrentWatchAndDraft() = runTest {
+        val (host, app) = fixture().let { it.host to it.app }
+        app.select("a")
+        runCurrent()
+        app.edit("Текст")
+        host.fail = "list"
+        app.showDirectory(true)
+        runCurrent()
+        assertEquals(1, host.opened)
+        assertEquals(1, host.activeWatches)
+        assertTrue(app.state.value.actionable)
+        assertEquals("Текст", app.state.value.draft)
+        assertNotNull(app.state.value.notice)
+        app.showDirectory(false)
     }
 
     @Test fun navigationBackgroundReconnectAndManualDisconnect() = runTest {
@@ -169,8 +240,267 @@ class ClientSessionTest {
         assertEquals(1, f.host.calls.count { it == "send" })
         f.app.send()
         runCurrent()
+        assertEquals(1, f.host.calls.count { it == "send" })
+        f.app.send(confirmed = true)
+        runCurrent()
         assertEquals(2, f.host.calls.count { it == "send" })
         assertEquals("", f.app.state.value.draft)
+    }
+
+    @Test fun chatOptionsRefreshAfterWatchAndReconnectButNotOnEveryDelta() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        assertEquals(OptionsStatus.READY, f.app.state.value.optionsStatus)
+        assertEquals("Базовая", f.app.state.value.options.single().selectedName)
+        f.host.updates.send(snapshot("a").copy(runId = "r"))
+        runCurrent()
+        f.app.setOption("model", "opaque:next")
+        f.host.updates.send(snapshot("a"))
+        runCurrent()
+        f.app.setOption("model", "unknown")
+        f.app.setOption("other", "opaque:next")
+        f.app.setOption("model", "opaque:base")
+        runCurrent()
+        assertNull(f.host.optionChanged)
+        assertEquals(1, f.host.calls.count { it == "options" })
+        f.app.refreshOptions()
+        f.app.setOption("model", "opaque:next")
+        runCurrent()
+        assertNull(f.host.optionChanged)
+        f.app.setOption("model", "opaque:next")
+        f.app.setOption("model", "opaque:next")
+        runCurrent()
+        assertEquals(1, f.host.calls.count { it == "set_option" })
+        assertEquals("a", f.host.optionChanged!!.getValue("chat").jsonPrimitive.content)
+        assertEquals("model", f.host.optionChanged!!.getValue("setting").jsonPrimitive.content)
+        assertEquals("Другая", f.app.state.value.options.single().selectedName)
+        f.app.stop()
+        runCurrent()
+        f.host.selected = "opaque:base"
+        f.app.start()
+        runCurrent()
+        assertEquals(3, f.host.calls.count { it == "options" })
+        assertEquals("Базовая", f.app.state.value.options.single().selectedName)
+    }
+
+    @Test fun delayedOptionResponseCannotChangeTheNextChat() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.host.optionAck = CompletableDeferred()
+        f.app.setOption("model", "opaque:next")
+        runCurrent()
+        assertEquals(Action.SET_OPTION, f.app.state.value.sending)
+        f.app.select("b")
+        runCurrent()
+        assertTrue(f.app.state.value.options.isEmpty())
+        f.host.optionAck!!.complete(Unit)
+        runCurrent()
+        assertEquals("b", f.host.watching)
+        assertEquals("Базовая", f.app.state.value.options.single().selectedName)
+        assertEquals(OptionsStatus.READY, f.app.state.value.optionsStatus)
+        f.app.select("a")
+        runCurrent()
+        assertEquals("Другая", f.app.state.value.options.single().selectedName)
+    }
+
+    @Test fun optionalSettingsDoNotBreakOlderPeersOrOrdinarySends() = runTest {
+        val f = fixture()
+        f.host.fail = "options"
+        f.host.failCode = "unsupported"
+        f.app.select("a")
+        runCurrent()
+        assertEquals(OptionsStatus.UNSUPPORTED, f.app.state.value.optionsStatus)
+        f.app.edit("1")
+        f.app.send()
+        runCurrent()
+        assertEquals("send", f.host.calls.last())
+        assertNull(f.host.binary)
+        f.host.failCode = null
+        f.app.refreshOptions()
+        runCurrent()
+        assertEquals(OptionsStatus.ERROR, f.app.state.value.optionsStatus)
+        assertEquals(Phase.READY, f.app.state.value.phase)
+        f.host.fail = null
+        f.app.refreshOptions()
+        runCurrent()
+        assertEquals(OptionsStatus.READY, f.app.state.value.optionsStatus)
+    }
+
+    @Test fun pickerSurvivesBackgroundButNeverAttachesToAnotherChat() = runTest {
+        val f = fixture()
+        val source = PickedFile { DraftFile("x", false, byteArrayOf(1)) }
+        f.app.select("a")
+        runCurrent()
+        assertTrue(f.app.beginPick(PickKind.FILE))
+        f.app.stop()
+        runCurrent()
+        f.app.picked(PickKind.FILE, listOf(source, source))
+        f.app.start()
+        runCurrent()
+        val ids = f.app.state.value.attachments.map { it.id }
+        assertEquals(2, ids.distinct().size)
+        assertNull(f.app.photoBytes(ids.first()))
+        f.app.removeFile(ids.first())
+        assertTrue(f.app.beginPick(PickKind.FILE))
+        f.app.select("b")
+        f.app.picked(PickKind.FILE, listOf(PickedFile { error("stale picker result") }))
+        runCurrent()
+        assertTrue(f.app.state.value.attachments.isEmpty())
+        assertNull(f.app.state.value.notice)
+        f.app.select("a")
+        runCurrent()
+        assertEquals(ids.last(), f.app.state.value.attachments.single().id)
+        assertTrue(f.app.beginPick(PickKind.FILE))
+        f.app.picked(PickKind.FILE, List(4) { source })
+        runCurrent()
+        assertEquals(TOO_MANY, f.app.state.value.notice)
+        assertEquals(1, f.app.state.value.attachments.size)
+        f.app.disconnect()
+        f.app.retry()
+        runCurrent()
+        f.app.select("a")
+        runCurrent()
+        assertTrue(f.app.state.value.attachments.isEmpty())
+    }
+
+    @Test fun cancelledImportAndPartialReadDoNotEraseTextOrOldAttachments() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.app.edit("1")
+        val photo = PickedFile { DraftFile("x", true, "GIF89a".encodeToByteArray()) }
+        assertTrue(f.app.beginPick(PickKind.PHOTO))
+        f.app.picked(PickKind.PHOTO, listOf(photo, PickedFile { throw IOException() }))
+        assertTrue(f.app.state.value.importing)
+        assertFalse(f.app.state.value.canSend)
+        runCurrent()
+        val meta = f.app.state.value.attachments.single()
+        assertTrue(f.app.state.value.notice!!.contains(CANNOT_READ))
+        assertArrayEquals("GIF89a".encodeToByteArray(), f.app.photoBytes(meta.id))
+        assertTrue(f.app.beginPick(PickKind.PHOTO))
+        f.app.picked(PickKind.PHOTO, listOf(photo))
+        f.app.cancelImport()
+        runCurrent()
+        assertEquals(listOf(meta), f.app.state.value.attachments)
+        assertEquals("1", f.app.state.value.draft)
+        assertTrue(f.app.state.value.canSend)
+    }
+
+    @Test fun photoEditorReplacesOneCopyAndRejectsStaleResultsAfterSwitchingChats() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        val source = "GIF89a".encodeToByteArray()
+        val jpeg = byteArrayOf(-1, -40, -1, 0)
+        f.app.edit("1")
+        assertTrue(f.app.beginPick(PickKind.PHOTO))
+        f.app.picked(PickKind.PHOTO, List(2) { PickedFile { DraftFile("x.gif", true, source) } })
+        runCurrent()
+        val original = f.app.state.value.attachments
+        f.app.previewPhoto(original.first().id)
+        val stale = f.app.photoEditor.value!!
+        f.app.send()
+        runCurrent()
+        assertFalse("send_files" in f.host.calls)
+        f.app.select("b")
+        runCurrent()
+        assertNull(f.app.photoEditor.value)
+        assertNotNull(f.app.applyPhoto(stale, jpeg))
+        assertTrue(f.app.state.value.attachments.isEmpty())
+        f.app.select("a")
+        runCurrent()
+        assertEquals(original, f.app.state.value.attachments)
+        f.app.previewPhoto(original.first().id)
+        val edit = f.app.photoEditor.value!!
+        assertNotNull(f.app.applyPhoto(stale, jpeg))
+        f.app.closePhoto(stale)
+        assertSame(edit, f.app.photoEditor.value)
+        assertNotNull(f.app.applyPhoto(edit, source))
+        assertEquals(LARGE_PHOTO, f.app.applyPhoto(edit, ByteArray(MAX_FILE_BYTES)))
+        assertEquals(original, f.app.state.value.attachments)
+        f.app.stop()
+        f.app.start()
+        runCurrent()
+        assertSame(edit, f.app.photoEditor.value)
+        assertNull(f.app.applyPhoto(edit, jpeg))
+        assertNull(f.app.photoEditor.value)
+        val changed = f.app.state.value.attachments
+        assertEquals(2, changed.size)
+        assertEquals(original.last(), changed.last())
+        assertNotEquals(original.first().id, changed.first().id)
+        assertEquals("x-пометки.jpg", changed.first().name)
+        assertArrayEquals(jpeg, f.app.photoBytes(changed.first().id))
+        assertArrayEquals("GIF89a".encodeToByteArray(), f.app.photoBytes(changed.last().id))
+        assertArrayEquals("GIF89a".encodeToByteArray(), source)
+        assertEquals("1", f.app.state.value.draft)
+        f.app.previewPhoto(changed.last().id)
+        f.app.disconnect()
+        assertNull(f.app.photoEditor.value)
+        assertNull(f.app.photoBytes(changed.last().id))
+    }
+
+    @Test fun binaryAckClearsOnlyTheSubmittedDraftAndNeverLaterEdits() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.app.edit("1")
+        assertTrue(f.app.beginPick(PickKind.FILE))
+        f.app.picked(PickKind.FILE, listOf(PickedFile { DraftFile("x", false, byteArrayOf(7)) }))
+        runCurrent()
+        f.host.binaryAck = CompletableDeferred()
+        f.app.send()
+        runCurrent()
+        assertEquals(Action.SEND, f.app.state.value.sending)
+        assertFalse(f.app.beginPick(PickKind.FILE))
+        assertEquals(7.toByte(), f.host.binary!!.last())
+        f.app.edit("2")
+        f.app.select("b")
+        f.app.edit("3")
+        runCurrent()
+        f.host.binaryAck!!.complete(Unit)
+        runCurrent()
+        assertTrue(f.host.binary!!.all { it == 0.toByte() })
+        assertEquals("3", f.app.state.value.draft)
+        f.app.select("a")
+        runCurrent()
+        assertEquals("2", f.app.state.value.draft)
+        assertTrue(f.app.state.value.attachments.isEmpty())
+        assertFalse(f.app.state.value.unconfirmed)
+    }
+
+    @Test fun lostBinaryAckRequiresExplicitRetryAndRejectionPreservesDraft() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        assertTrue(f.app.beginPick(PickKind.FILE))
+        f.app.picked(PickKind.FILE, listOf(PickedFile { DraftFile("x", false, byteArrayOf(7)) }))
+        runCurrent()
+        val file = f.app.state.value.attachments.single()
+        f.host.fail = "send_files"
+        f.app.send()
+        runCurrent()
+        assertEquals(Phase.RECONNECTING, f.app.state.value.phase)
+        assertTrue(f.app.state.value.unconfirmed)
+        assertTrue(f.host.binary!!.all { it == 0.toByte() })
+        advanceTimeBy(1_001)
+        f.app.send()
+        runCurrent()
+        assertEquals(1, f.host.calls.count { it == "send_files" })
+        assertEquals(file, f.app.state.value.attachments.single())
+        f.host.failCode = "too_large"
+        f.app.send(confirmed = true)
+        runCurrent()
+        assertFalse(f.app.state.value.unconfirmed)
+        assertEquals(file, f.app.state.value.attachments.single())
+        assertTrue(f.app.state.value.canSend)
+        f.host.fail = null
+        f.app.send()
+        runCurrent()
+        assertTrue(f.app.state.value.attachments.isEmpty())
+        assertEquals(3, f.host.calls.count { it == "send_files" })
+        assertFalse("send" in f.host.calls)
     }
 
     @Test fun createStreamCancelAndPendingRequestsUseOnlyCurrentState() = runTest {

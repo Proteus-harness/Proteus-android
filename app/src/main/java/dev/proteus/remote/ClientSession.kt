@@ -1,7 +1,10 @@
 package dev.proteus.remote
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
@@ -14,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -30,6 +34,7 @@ class ClientSession(
     private val store: IdentityStore,
     private val connector: Connector,
     private val deviceName: String,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val mutable = MutableStateFlow(ClientState())
     val state = mutable.asStateFlow()
@@ -45,8 +50,15 @@ class ClientSession(
     private var visible = false
     private var enabled = true
     private var invitation: PairTicket? = null
-    private val drafts = mutableMapOf<String, String>()
+    private val drafts = mutableMapOf<String, MessageDraft>()
+    private val imports = mutableMapOf<String, Job>()
+    private val editing = MutableStateFlow<DraftPhotoEditor?>(null)
+    internal val photoEditor = editing.asStateFlow()
+    private val readLock = Mutex()
+    private var picker: Pair<String, PickKind>? = null
+    private var optionsJob: Job? = null
     private val target = MutableStateFlow(Target(null))
+    private val directoryOpen = MutableStateFlow(false)
 
     private data class Target(val chat: String?, val revision: Long = 0)
 
@@ -102,7 +114,13 @@ class ClientSession(
     }
 
     private fun clearChats() {
+        picker = null
+        editing.value = null
+        optionsJob?.cancel()
+        imports.values.toList().forEach { it.cancel() }
+        imports.clear()
         drafts.clear()
+        directoryOpen.value = false
         target.value = Target(null)
     }
 
@@ -251,6 +269,32 @@ class ClientSession(
     private suspend fun connected(client: Remote) = coroutineScope {
         connectedScope = this
         remote = client
+        // The drawer is a second reader. Opening it must not interrupt the
+        // selected chat's stream or mark a stale transcript as actionable.
+        launch {
+            directoryOpen.collectLatest { open ->
+                if (!open) return@collectLatest
+                while (currentCoroutineContext().isActive && ui.selected != null) {
+                    val destination = target.value
+                    try {
+                        val chats = Reply.list(client.call(Request.list()))
+                        currentCoroutineContext().ensureActive()
+                        if (ui.online && directoryOpen.value && target.value == destination) {
+                            ui = ui.copy(chats = chats)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        if (error is ServerError && error.code == "unauthorized") throw error
+                        if (directoryOpen.value && target.value == destination) {
+                            notice("Не удалось обновить список чатов.")
+                        }
+                    }
+                    delay(12_000)
+                }
+            }
+        }
         launch {
             while (isActive) {
                 delay(2_000)
@@ -271,9 +315,16 @@ class ClientSession(
                 }
             } else {
                 try {
+                    var firstState = true
                     client.watch(destination.chat) { snapshot ->
                         withContext(main) {
-                            if (ui.online && target.value == destination) receive(snapshot)
+                            if (ui.online && target.value == destination) {
+                                receive(snapshot)
+                                if (firstState) {
+                                    firstState = false
+                                    refreshOptions()
+                                }
+                            }
                         }
                     }
                     throw java.io.IOException()
@@ -300,18 +351,26 @@ class ClientSession(
 
     fun notice(message: String?) { ui = ui.copy(notice = message) }
 
+    internal fun showDirectory(open: Boolean) {
+        directoryOpen.value = open && ui.selected != null
+    }
+
     fun select(chat: String?) {
         if (ui.phase == Phase.FORGETTING || ui.selected == chat) return
-        ui = ui.copy(
+        optionsJob?.cancel()
+        picker = null
+        editing.value = null
+        ui = (drafts[chat] ?: MessageDraft()).apply(ui.copy(
             selected = chat, fresh = false, thread = null, prompt = null, answers = emptyMap(),
-            cancelledRun = null, draft = drafts[chat].orEmpty(),
-        )
+            cancelledRun = null, options = emptyList(), optionsStatus = OptionsStatus.IDLE,
+        ), chat in imports)
         target.value = Target(chat, target.value.revision + 1)
     }
 
     fun refresh() {
         if (!ui.online) return
-        ui = ui.copy(fresh = false)
+        optionsJob?.cancel()
+        ui = ui.copy(fresh = false, optionsStatus = OptionsStatus.IDLE)
         target.value = target.value.copy(revision = target.value.revision + 1)
     }
 
@@ -321,8 +380,165 @@ class ClientSession(
             notice("Слишком длинное сообщение. Лимит — 32 000 байт.")
             return
         }
-        if (text.isEmpty()) drafts.remove(chat) else drafts[chat] = text
-        ui = ui.copy(draft = text)
+        val draft = drafts.getOrPut(chat, ::MessageDraft)
+        draft.text = text
+        draft.revision++
+        showDraft(chat, draft)
+    }
+
+    private fun showDraft(chat: String, draft: MessageDraft) {
+        draft.clearIfEmpty()
+        if (ui.selected == chat) ui = draft.apply(ui, chat in imports)
+        if (draft.text.isEmpty() && draft.files.isEmpty() && chat !in imports) drafts.remove(chat, draft)
+    }
+
+    internal fun photoBytes(id: String): ByteArray? =
+        drafts[ui.selected]?.files?.firstOrNull { it.meta.id == id && it.meta.image }?.bytes
+
+    private fun freeDraftBytes(): Int {
+        val maximum = (Runtime.getRuntime().maxMemory() / 4)
+            .coerceIn(4L * MAX_FILE_BYTES, 12L * MAX_FILE_BYTES)
+        val used = drafts.values.sumOf { entry -> entry.files.sumOf { it.meta.size } }
+        return (maximum - used).toInt().coerceAtLeast(0)
+    }
+
+    internal fun previewPhoto(id: String) {
+        if (!ui.canPick || editing.value != null || picker != null) return
+        val image = ui.attachments.firstOrNull { it.image && it.id == id } ?: return
+        editing.value = DraftPhotoEditor(image)
+    }
+
+    internal fun closePhoto(editor: DraftPhotoEditor) {
+        editing.compareAndSet(editor, null)
+    }
+
+    internal fun remainingPhotoBytes(editor: DraftPhotoEditor): Int {
+        if (editing.value !== editor || !ui.canPick) return 0
+        // A pending import in a different chat may already be using the free
+        // space. A replacement no larger than the original always fits.
+        return photoBudget(editor.image, ui.attachments, if (readLock.isLocked) 0 else freeDraftBytes())
+    }
+
+    // The JPEG was prepared off the main thread. Check the session, occurrence
+    // and available space again before replacing just this draft's entry.
+    internal fun applyPhoto(editor: DraftPhotoEditor, jpeg: ByteArray): String? {
+        val changed = "Черновик изменился. Откройте фото ещё раз."
+        val chat = ui.selected ?: return changed
+        val draft = drafts[chat] ?: return changed
+        val index = draft.files.indexOfFirst { it.meta == editor.image }
+        if (index < 0 || editing.value !== editor || !ui.canPick) return changed
+        if (jpeg.size > remainingPhotoBytes(editor)) return LARGE_PHOTO
+        if (imageFormat(jpeg) != "jpg") return "Не удалось подготовить JPEG-копию."
+        val replacement = DraftFile(markedName(editor.image.name), true, jpeg)
+        draft.files = draft.files.toMutableList().also { it[index] = replacement }
+        editing.value = null
+        showDraft(chat, draft)
+        return null
+    }
+
+    internal fun removeFile(id: String) {
+        val chat = ui.selected ?: return
+        val draft = drafts[chat] ?: return
+        if (!ui.canPick || editing.value != null) return
+        draft.files = draft.files.filterNot { it.meta.id == id }
+        showDraft(chat, draft)
+    }
+
+    internal fun cancelImport() {
+        val chat = ui.selected ?: return
+        imports.remove(chat)?.cancel()
+        drafts[chat]?.let { showDraft(chat, it) }
+    }
+
+    // The system picker may background the Activity. Its result belongs only
+    // to the chat that launched it, even after rotation or a reconnect.
+    internal fun beginPick(kind: PickKind): Boolean {
+        val chat = ui.selected ?: return false
+        if (!ui.canPick || picker != null || editing.value != null) return false
+        if (ui.attachments.size >= MAX_FILES) {
+            notice(TOO_MANY)
+            return false
+        }
+        picker = chat to kind
+        return true
+    }
+
+    internal fun picked(kind: PickKind, sources: List<PickedFile>) {
+        val (chat, requested) = picker ?: return
+        if (kind != requested) return
+        picker = null
+        if (sources.isEmpty() || chat != ui.selected || !ui.canPick) return
+        if (sources.size + ui.attachments.size > MAX_FILES) {
+            notice(TOO_MANY)
+            return
+        }
+        val draft = drafts.getOrPut(chat, ::MessageDraft)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                // Only one batch allocates at a time. Existing drafts in
+                // other chats are never silently evicted to make room.
+                readLock.withLock {
+                    val available = freeDraftBytes()
+                    val files = draft.files
+                    val batch = runInterruptible(io) {
+                        readPicked(sources, kind, files, available)
+                    }
+                    ensureActive()
+                    if (drafts[chat] !== draft) return@withLock
+                    draft.files = files + batch.files
+                    if (ui.selected == chat && batch.warning != null) notice(batch.warning)
+                }
+            } finally {
+                if (imports[chat] == coroutineContext[Job]) {
+                    imports.remove(chat)
+                    if (drafts[chat] === draft) showDraft(chat, draft)
+                }
+            }
+        }
+        imports[chat] = job
+        showDraft(chat, draft)
+        job.start()
+    }
+
+    fun refreshOptions() {
+        val chat = ui.selected ?: return
+        val client = remote ?: return
+        val live = connectedScope ?: return
+        if (!ui.online || !ui.fresh || ui.sending == Action.SET_OPTION || ui.optionsStatus == OptionsStatus.LOADING) return
+        val destination = target.value
+        optionsJob?.cancel()
+        ui = ui.copy(optionsStatus = OptionsStatus.LOADING)
+        optionsJob = live.launch {
+            val settings = try {
+                Reply.options(client.call(Request.options(chat)), chat)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ensureActive()
+                if (error is ServerError && error.code == "unauthorized") throw error
+                if (ui.online && target.value == destination) {
+                    val unsupported = error is ServerError && error.code in setOf("unsupported", "invalid")
+                    ui = ui.copy(optionsStatus = if (unsupported) OptionsStatus.UNSUPPORTED else OptionsStatus.ERROR)
+                }
+                return@launch
+            }
+            ensureActive()
+            if (ui.online && target.value == destination) {
+                ui = ui.copy(options = settings, optionsStatus = OptionsStatus.READY)
+            }
+        }
+    }
+
+    fun setOption(id: String, value: String) {
+        val chat = ui.selected ?: return
+        if (!ui.idle || ui.optionsStatus != OptionsStatus.READY) return
+        val setting = ui.options.singleOrNull { it.id == id } ?: return
+        if (setting.value == value || setting.options.none { it.value == value }) return
+        optionsJob?.cancel()
+        mutate(Action.SET_OPTION, Request.setOption(chat, id, value)) { reply ->
+            val settings = Reply.options(reply, chat)
+            if (ui.selected == chat) ui = ui.copy(options = settings, optionsStatus = OptionsStatus.READY)
+        }
     }
 
     fun prompt(request: Pending?) {
@@ -337,23 +553,48 @@ class ClientSession(
     }
 
     fun create(project: String? = null) {
-        if (!ui.actionable || ui.selected != null) return
+        if (!ui.actionable || ui.selected != null && !directoryOpen.value) return
         if (project != null && ui.chats.none { it.project == project }) return
-        mutate(Action.CREATE, Request.create(project)) { select(Reply.created(it)) }
+        val destination = target.value
+        mutate(Action.CREATE, Request.create(project)) {
+            val chat = Reply.created(it)
+            if (target.value == destination) select(chat)
+        }
     }
 
-    fun send() {
+    fun send(confirmed: Boolean = false) {
         val chat = ui.selected ?: return
-        val draft = ui.draft
-        if (!ui.canSend || draft.isBlank()) return
-        val request = try { Request.send(chat, draft) } catch (error: ServerError) {
-            notice(error.description)
+        val draft = drafts[chat] ?: return
+        if (editing.value != null || draft.unconfirmed && !confirmed) return
+        val text = draft.text
+        val revision = draft.revision
+        val files = draft.files
+        if (!ui.canSend || text.isBlank() && files.isEmpty()) return
+        if (text.encodeToByteArray().size > MAX_TEXT) {
+            notice("Слишком длинное сообщение. Лимит — 32 000 байт.")
             return
         }
-        mutate(Action.SEND, request) {
-            if (drafts[chat] == draft) {
-                drafts.remove(chat)
-                if (ui.selected == chat) ui = ui.copy(draft = "")
+        draft.unconfirmed = true
+        showDraft(chat, draft)
+        mutate(Action.SEND, call = { client ->
+            if (files.isEmpty()) client.call(Request.send(chat, text)) else withContext(io) {
+                val frame = Request.sendFiles(chat, text, files)
+                try {
+                    ensureActive()
+                    client.callBinary(frame)
+                } finally {
+                    frame.fill(0)
+                }
+            }
+        }, rejected = {
+            draft.unconfirmed = false
+            if (drafts[chat] === draft) showDraft(chat, draft)
+        }) {
+            if (drafts[chat] === draft) {
+                if (draft.revision == revision) draft.text = ""
+                draft.files = draft.files.filterNot { it in files }
+                draft.unconfirmed = false
+                showDraft(chat, draft)
             }
         }
     }
@@ -393,27 +634,38 @@ class ClientSession(
         }
     }
 
-    private fun mutate(action: Action, request: JsonObject, success: (JsonObject) -> Unit) {
+    private fun mutate(action: Action, request: JsonObject, success: (JsonObject) -> Unit) =
+        mutate(action, call = { it.call(request) }, success = success)
+
+    private fun mutate(
+        action: Action, call: suspend (Remote) -> JsonObject,
+        rejected: () -> Unit = {}, success: (JsonObject) -> Unit,
+    ) {
         val client = remote ?: return
         val live = connectedScope ?: return
         if (!ui.actionable || !live.isActive) return
         ui = ui.copy(sending = action, notice = null)
         live.launch {
             try {
-                val reply = client.call(request)
+                val reply = call(client)
                 ensureActive()
                 if (!ui.online) return@launch
-                if (action != Action.CREATE) Reply.expect(reply, "ok")
+                if (action != Action.CREATE && action != Action.SET_OPTION) Reply.expect(reply, "ok")
                 success(reply)
                 ui = ui.copy(sending = null)
+                if (action == Action.SET_OPTION && ui.optionsStatus == OptionsStatus.IDLE) refreshOptions()
+            } catch (_: ProtocolError) {
+                // A malformed ACK does not prove whether the action ran.
+                throw java.io.IOException()
             } catch (error: ServerError) {
                 if (error.code == "unauthorized" || error.code == "unavailable") throw error
                 if (!ui.online) return@launch
+                rejected()
                 ui = ui.copy(sending = null, notice = error.description)
                 if (error.code in setOf("stale", "busy", "not_found")) {
                     prompt(null)
                     refresh()
-                }
+                } else if (action == Action.SET_OPTION) refreshOptions()
             }
         }
     }

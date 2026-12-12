@@ -4,7 +4,6 @@ import android.app.Application
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -82,7 +81,6 @@ private fun Proteus(client: ClientSession) {
         }
         if (ui.online && ui.fresh) ui.prompt?.let { PromptDialog(it, ui, client) }
     }
-    BackHandler(ui.selected != null && ui.prompt == null) { client.select(null) }
 }
 
 @Composable

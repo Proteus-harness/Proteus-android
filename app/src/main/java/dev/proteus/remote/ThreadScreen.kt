@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun ThreadScreen(ui: ClientState, client: ClientSession) {
+    val pick = attachmentPicker(client)
     val thread = ui.thread
     if (thread == null) {
         Working("Открываем чат…")
@@ -57,7 +58,7 @@ fun ThreadScreen(ui: ClientState, client: ClientSession) {
                     }
                 }
             } else {
-                Composer(ui, client, layout)
+                Composer(ui, client, layout, pick)
             }
         }
     }
@@ -256,58 +257,72 @@ private fun PendingActions(requests: List<Pending>, enabled: Boolean, layout: Th
 }
 
 @Composable
-private fun Composer(ui: ClientState, client: ClientSession, layout: ThreadLayout) {
+private fun Composer(
+    ui: ClientState, client: ClientSession, layout: ThreadLayout, pick: (PickKind) -> Unit,
+) {
     val focus = LocalFocusManager.current
     val bytes = remember(ui.draft) { ui.draft.encodeToByteArray().size }
     val tooLong = bytes > MAX_TEXT
+    var panel by remember(ui.selected) { mutableStateOf<ComposerPanel?>(null) }
+    fun open(next: ComposerPanel) {
+        focus.clearFocus()
+        if (next.setting != null) client.refreshOptions()
+        panel = next
+    }
     Surface(
         shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainer,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.padding(horizontal = 12.dp, vertical = layout.composerPaddingDp.dp).fillMaxWidth(),
     ) {
-        Row(Modifier.padding(end = 5.dp), verticalAlignment = Alignment.Bottom) {
-            TextField(
-                value = ui.draft, onValueChange = client::edit, modifier = Modifier.weight(1f), maxLines = layout.composerLines,
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                placeholder = {
-                    Text(
-                        "Сообщение для Proteus", maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                },
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                    unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                ),
-            )
-            Box(Modifier.padding(bottom = 4.dp)) {
-                if (layout.inlineStop && ui.thread?.runId != null) {
-                    StopButton(ui, client)
-                } else {
-                    FilledIconButton(
-                        onClick = {
-                            client.send()
-                            focus.clearFocus()
-                        },
-                        enabled = ui.canSend && !tooLong && ui.draft.isNotBlank(),
-                        modifier = Modifier.size(48.dp), shape = RoundedCornerShape(10.dp),
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                            disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                        ),
-                    ) {
-                        if (ui.sending == Action.SEND) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Icon(Icons.AutoMirrored.Rounded.Send, "Отправить задачу", Modifier.size(21.dp))
+        Column {
+            if (layout.heightDp >= 260 && ui.attachments.isNotEmpty()) AttachmentStrip(ui, client)
+            Row(Modifier.padding(end = 5.dp), verticalAlignment = Alignment.Bottom) {
+                AddButton(ui, client::cancelImport) { open(ComposerPanel.ATTACHMENTS) }
+                TextField(
+                    value = ui.draft, onValueChange = client::edit, modifier = Modifier.weight(1f), maxLines = layout.composerLines,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    placeholder = {
+                        Text(
+                            "Сообщение для Proteus", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                        unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                    ),
+                )
+                Box(Modifier.padding(bottom = 4.dp)) {
+                    if (layout.inlineStop && ui.thread?.runId != null) {
+                        StopButton(ui, client)
+                    } else {
+                        FilledIconButton(
+                            onClick = {
+                                focus.clearFocus()
+                                if (ui.unconfirmed) open(ComposerPanel.CONFIRM) else client.send()
+                            },
+                            enabled = ui.canSend && !tooLong && (ui.draft.isNotBlank() || ui.attachments.isNotEmpty()),
+                            modifier = Modifier.size(48.dp), shape = RoundedCornerShape(10.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                                disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                            ),
+                        ) {
+                            if (ui.sending == Action.SEND) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            else Icon(Icons.AutoMirrored.Rounded.Send, "Отправить задачу", Modifier.size(21.dp))
+                        }
                     }
                 }
             }
+            if (!layout.compact) ChatOptionsBar(ui, client, ::open)
         }
     }
+    panel?.let { visible -> ComposerDialog(visible, ui, client, pick, ::open) { panel = null } }
     if (bytes > MAX_TEXT * 9 / 10) {
         Text(
             "$bytes / $MAX_TEXT байт", Modifier.fillMaxWidth().padding(end = 18.dp, bottom = 8.dp),

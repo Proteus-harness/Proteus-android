@@ -14,6 +14,7 @@ fun interface Connector {
 
 interface Remote {
     suspend fun call(request: JsonObject): JsonObject
+    suspend fun callBinary(request: ByteArray): JsonObject
     suspend fun watch(chat: String, onUpdate: suspend (ChatState) -> Unit)
     suspend fun route(): Route
     suspend fun shutdown()
