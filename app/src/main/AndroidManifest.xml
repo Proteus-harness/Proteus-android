@@ -8,8 +8,8 @@
     <application
         android:name=".ProteusApplication"
         android:label="@string/app_name"
-        android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher"
+        android:icon="@drawable/ic_proteus"
+        android:roundIcon="@drawable/ic_proteus"
         android:theme="@style/AppTheme"
         android:allowBackup="false"
         android:fullBackupContent="false"
