@@ -166,7 +166,6 @@ private fun Header(ui: ClientState, client: ClientSession, forget: () -> Unit, o
             }
         }
         if (id == null && ui.online) {
-            IconButton(client::refresh, enabled = ui.actionable) { Icon(Icons.Rounded.Refresh, "Обновить список", Modifier.size(21.dp)) }
             IconButton({ client.create() }, enabled = ui.actionable) {
                 if (ui.sending == Action.CREATE) CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Rounded.Add, "Новый чат")
@@ -184,11 +183,6 @@ private fun Header(ui: ClientState, client: ClientSession, forget: () -> Unit, o
                     onClick = { menu = false; openAppearance() },
                 )
                 HorizontalDivider()
-                DropdownMenuItem(
-                    text = { Text("Переподключиться") },
-                    onClick = { menu = false; client.retry() },
-                    enabled = ui.sending == null,
-                )
                 DropdownMenuItem(
                     text = { Text("Отключиться") },
                     onClick = { menu = false; client.disconnect() },
