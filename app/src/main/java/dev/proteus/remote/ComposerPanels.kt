@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -11,23 +13,35 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -35,13 +49,93 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-internal enum class ComposerPanel(val setting: String? = null) {
-    ATTACHMENTS, MODEL("model"), EFFORT("reasoning_effort"), CONFIRM
+internal enum class ComposerPanel { ATTACHMENTS, OPTIONS, CONFIRM }
+
+// Only display names are localized. Option values belong to the desktop and
+// must round-trip exactly, including opaque IDs and the empty default value.
+internal object ComposerChoices {
+    const val MODEL = "model"
+    const val EFFORT = "reasoning_effort"
+    const val SEARCH_THRESHOLD = 8
+
+    // Leave 112 dp for typing and two 48 dp touch targets when space allows.
+    fun chipWidthDp(rowWidthDp: Int) = (rowWidthDp * .27f).toInt()
+        .coerceAtMost(rowWidthDp - 2 * 48 - 112).coerceIn(48, 108)
+
+    fun fields(settings: List<SessionSetting>) = listOfNotNull(
+        settings.firstOrNull { it.id == MODEL && it.options.isNotEmpty() },
+        settings.firstOrNull { it.id == EFFORT && it.options.isNotEmpty() },
+    )
+
+    fun title(id: String) = if (id == EFFORT) "Рассуждения" else "Модель чата"
+
+    fun label(id: String, option: SessionOption): String {
+        val name = option.name.trim()
+        val key = name.lowercase(Locale.ROOT)
+        if (key == "default" || key == "provider default" || key == "по умолчанию") return "По умолчанию"
+        if (id != EFFORT) return name.ifBlank { "Модель" }
+        return when (key) {
+            "auto", "automatic" -> "Авто"
+            "none", "off" -> "Без рассуждений"
+            "minimal" -> "Минимальный"
+            "low" -> "Низкий"
+            "medium" -> "Средний"
+            "high" -> "Высокий"
+            "xhigh", "extra high", "extra-high", "very high" -> "Очень высокий"
+            "max", "maximum" -> "Максимальный"
+            "ultra" -> "Ультра"
+            "persistent" -> "Постоянный"
+            else -> name.ifBlank { "По умолчанию" }
+        }
+    }
+
+    fun current(field: SessionSetting): String = field.options.firstOrNull { it.value == field.value }
+        ?.let { label(field.id, it) } ?: title(field.id)
+
+    fun detail(id: String, option: SessionOption): String? =
+        if (id == EFFORT || label(id, option) == "По умолчанию") null
+        else option.description?.trim()?.takeUnless {
+            it.isBlank() || it.startsWith("Let the provider choose", ignoreCase = true)
+        }
+
+    fun search(field: SessionSetting, query: String): List<SessionOption> {
+        val text = query.trim()
+        if (text.isEmpty()) return field.options
+        return field.options.filter {
+            label(field.id, it).contains(text, ignoreCase = true) || it.name.contains(text, ignoreCase = true) ||
+                detail(field.id, it)?.contains(text, ignoreCase = true) == true
+        }
+    }
+}
+
+@Composable
+internal fun ComposerInput(
+    value: String, change: (String) -> Unit, lines: Int, keyboard: KeyboardOptions, modifier: Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    BasicTextField(
+        value, change, modifier.heightIn(min = 48.dp), maxLines = lines,
+        keyboardOptions = keyboard,
+        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+        cursorBrush = SolidColor(colors.primary),
+        decorationBox = { input ->
+            Box(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 10.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (value.isEmpty()) Text(
+                    "Сообщение", style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                input()
+            }
+        },
+    )
 }
 
 @Composable
 internal fun AddButton(ui: ClientState, cancel: () -> Unit, open: () -> Unit) {
-    Box(Modifier.padding(start = 3.dp, bottom = 4.dp)) {
+    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
         IconButton(onClick = if (ui.importing) cancel else open, enabled = ui.importing || ui.canPick) {
             if (ui.importing) {
                 CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
@@ -65,17 +159,18 @@ internal fun AddButton(ui: ClientState, cancel: () -> Unit, open: () -> Unit) {
 @Composable
 internal fun AttachmentStrip(ui: ClientState, client: ClientSession) {
     LazyRow(
-        Modifier.fillMaxWidth().padding(top = 8.dp), contentPadding = PaddingValues(horizontal = 8.dp),
+        Modifier.fillMaxWidth().padding(top = 5.dp), contentPadding = PaddingValues(horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         items(ui.attachments, key = { it.id }) { file ->
-            AttachmentChip(file, ui.canPick, client, Modifier.width(208.dp))
+            AttachmentChip(file, ui.canPick, client, Modifier.width(if (file.image) 172.dp else 152.dp))
         }
     }
 }
 
 @Composable
 private fun AttachmentChip(file: Attachment, removable: Boolean, client: ClientSession, modifier: Modifier) {
+    val focus = LocalFocusManager.current
     val preview by produceState<ImageBitmap?>(null, file.id) {
         if (file.image) {
             val bytes = client.photoBytes(file.id) ?: return@produceState
@@ -97,22 +192,26 @@ private fun AttachmentChip(file: Attachment, removable: Boolean, client: ClientS
         Row(verticalAlignment = Alignment.CenterVertically) {
             val previewAction = if (file.image) {
                 Modifier.clickable(enabled = removable, role = Role.Button, onClickLabel = "Посмотреть и пометить фото") {
+                    focus.clearFocus()
                     client.previewPhoto(file.id)
                 }
             } else Modifier
             Row(
-                Modifier.weight(1f).then(previewAction).heightIn(min = 50.dp).padding(start = 8.dp),
+                Modifier.weight(1f).then(previewAction).heightIn(min = 48.dp).padding(start = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 preview?.let {
                     Image(
                         bitmap = it, contentDescription = null, contentScale = ContentScale.Crop,
-                        modifier = Modifier.padding(end = 8.dp).size(38.dp).clip(MaterialTheme.shapes.small),
+                        modifier = Modifier.padding(end = 8.dp).size(34.dp).clip(MaterialTheme.shapes.small),
                     )
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(file.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(file.name, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                    Text(
+                        label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             IconButton({ client.removeFile(file.id) }, enabled = removable) {
@@ -123,48 +222,49 @@ private fun AttachmentChip(file: Attachment, removable: Boolean, client: ClientS
 }
 
 @Composable
-internal fun ChatOptionsBar(ui: ClientState, client: ClientSession, open: (ComposerPanel) -> Unit) {
-    if (ui.optionsStatus == OptionsStatus.UNSUPPORTED) return
-    if (ui.optionsStatus == OptionsStatus.ERROR) {
-        TextButton(
-            onClick = client::refreshOptions, enabled = ui.actionable,
-            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
-        ) { Text("Обновить список моделей", style = MaterialTheme.typography.labelMedium) }
-        return
+internal fun ChatOptionsButton(ui: ClientState, maxWidth: Dp, open: () -> Unit) {
+    val status = ui.optionsStatus
+    if (status == OptionsStatus.UNSUPPORTED) return
+    val fields = remember(ui.options) { ComposerChoices.fields(ui.options) }
+    if (fields.isEmpty() && status != OptionsStatus.ERROR) return
+    val label = remember(fields) { fields.firstOrNull()?.let(ComposerChoices::current) ?: "Модель" }
+    val spoken = remember(fields, status) {
+        if (status == OptionsStatus.ERROR) "Не удалось загрузить настройки чата"
+        else fields.joinToString(". ") { ComposerChoices.title(it.id) + ", " + ComposerChoices.current(it) }
     }
-    if (ui.options.isEmpty()) return
-    val waiting = ui.optionsStatus == OptionsStatus.LOADING || ui.sending == Action.SET_OPTION
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val waiting = status == OptionsStatus.LOADING || ui.sending == Action.SET_OPTION
+    val enabled = ui.idle && !waiting
+    val colors = MaterialTheme.colorScheme
+    val foreground = if (enabled) colors.onSurface else colors.onSurfaceVariant
+    Box(
+        Modifier.widthIn(min = 48.dp, max = maxWidth).heightIn(min = 48.dp)
+            .clip(MaterialTheme.shapes.small)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Настройки чата", onClick = open)
+            .semantics { contentDescription = spoken },
+        contentAlignment = Alignment.Center,
     ) {
-        for (field in ui.options) {
-            val panel = ComposerPanel.entries.firstOrNull { it.setting == field.id } ?: continue
-            val current = field.selectedName
-            TextButton(
-                { open(panel) },
-                Modifier.weight(if (panel == ComposerPanel.MODEL) 1.4f else 1f)
-                    .semantics { contentDescription = field.name + ", " + current },
-                enabled = ui.idle && !waiting && field.options.isNotEmpty(),
-                shape = MaterialTheme.shapes.small,
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
-            ) {
-                Text(
-                    current, Modifier.weight(1f, fill = false),
-                    style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                if (field.options.isNotEmpty()) Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(17.dp))
+        Row(
+            Modifier.clearAndSetSemantics { }.background(colors.surfaceContainerHigh, MaterialTheme.shapes.small)
+                .padding(start = 7.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                label, Modifier.weight(1f, fill = false), color = foreground,
+                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+            )
+            Spacer(Modifier.width(2.dp))
+            when {
+                waiting -> CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp)
+                status == OptionsStatus.ERROR -> Icon(Icons.Rounded.Warning, null, Modifier.size(15.dp), colors.error)
+                else -> Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(15.dp), foreground)
             }
         }
-        if (waiting) CircularProgressIndicator(Modifier.padding(end = 6.dp).size(16.dp), strokeWidth = 2.dp)
     }
 }
 
 @Composable
 internal fun ComposerDialog(
-    panel: ComposerPanel, ui: ClientState, client: ClientSession,
-    pick: (PickKind) -> Unit, open: (ComposerPanel) -> Unit, dismiss: () -> Unit,
+    panel: ComposerPanel, ui: ClientState, client: ClientSession, pick: (PickKind) -> Unit, dismiss: () -> Unit,
 ) {
     if (panel == ComposerPanel.CONFIRM) {
         AlertDialog(
@@ -180,49 +280,22 @@ internal fun ComposerDialog(
         )
         return
     }
-    val setting = ui.options.firstOrNull { it.id == panel.setting }
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(
-            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp)
-                .widthIn(max = 520.dp).fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surfaceContainerLowest,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        ) {
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        if (panel == ComposerPanel.ATTACHMENTS) "Вложения" else setting?.name ?: "Настройки чата",
-                        Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    IconButton(dismiss) { Icon(Icons.Rounded.Close, "Закрыть") }
-                }
-                if (panel == ComposerPanel.ATTACHMENTS) {
-                    Column(
-                        Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        ui.attachments.forEach { file ->
-                            key(file.id) { AttachmentChip(file, ui.canPick, client, Modifier.fillMaxWidth()) }
-                        }
-                        if (ui.attachments.size < MAX_FILES) {
-                            fun choose(kind: PickKind) { dismiss(); pick(kind) }
-                            AddChoice("Фотографии", "До 5 МиБ на все фото. Модель получит изображения.") { choose(PickKind.PHOTO) }
-                            AddChoice("Уменьшить фото", "Создать JPEG-копии до 1600 пикселей. Оригиналы останутся на телефоне.") {
-                                choose(PickKind.REDUCED)
-                            }
-                            AddChoice(
-                                "Файлы",
-                                "До 5 МиБ каждый. В проекте на ПК файлы попадут в .proteus-attachments/. Модель сможет читать их инструментами. Короткий текст добавится в запрос.",
-                            ) { choose(PickKind.FILE) }
-                        } else Text(TOO_MANY, style = MaterialTheme.typography.bodySmall)
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        ChatOptionsBar(ui, client, open)
+        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.BottomCenter) {
+            Spacer(Modifier.matchParentSize().pointerInput(dismiss) { detectTapGestures { dismiss() } })
+            Surface(
+                modifier = Modifier.widthIn(max = 472.dp).padding(8.dp).fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Column(Modifier.padding(horizontal = 6.dp, vertical = 5.dp)) {
+                    if (panel == ComposerPanel.ATTACHMENTS) {
+                        AttachmentMenu(ui, client, pick, dismiss)
+                    } else {
+                        OptionsMenu(ui, client, dismiss)
                     }
-                } else {
-                    OptionList(ui, setting, client, dismiss)
                 }
             }
         }
@@ -230,72 +303,188 @@ internal fun ComposerDialog(
 }
 
 @Composable
-private fun AddChoice(title: String, description: String, select: () -> Unit) {
-    Column(
-        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
-            .background(MaterialTheme.colorScheme.surfaceContainer).clickable(role = Role.Button, onClick = select)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        Text(title, style = MaterialTheme.typography.titleSmall)
-        Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun ColumnScope.AttachmentMenu(
+    ui: ClientState, client: ClientSession, pick: (PickKind) -> Unit, dismiss: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            "Вложения", Modifier.padding(start = 10.dp), style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold, maxLines = 1,
+        )
+        Text(
+            ui.attachments.size.toString() + " из " + MAX_FILES, Modifier.weight(1f).padding(start = 8.dp),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        IconButton(dismiss) { Icon(Icons.Rounded.Close, "Закрыть") }
+    }
+    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).fillMaxWidth()) {
+        ui.attachments.forEach { file ->
+            key(file.id) { AttachmentChip(file, ui.canPick, client, Modifier.fillMaxWidth().padding(bottom = 4.dp)) }
+        }
+        if (ui.attachments.size < MAX_FILES) {
+            fun choose(kind: PickKind) {
+                dismiss()
+                pick(kind)
+            }
+            AddChoice("Фотографии", "До 5 МиБ на все фото") { choose(PickKind.PHOTO) }
+            AddChoice("Уменьшить фото", "JPEG до 1600 пикс.") { choose(PickKind.REDUCED) }
+            AddChoice("Файлы", "До 5 МиБ каждый") { choose(PickKind.FILE) }
+            HorizontalDivider(Modifier.padding(horizontal = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            Text(
+                "Модель видит фото и может читать файлы в .proteus-attachments/ проекта на ПК. Короткий текст добавится в запрос.",
+                Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else Text(
+            "Чтобы добавить ещё, уберите одно из вложений.", Modifier.padding(10.dp),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
 @Composable
-private fun ColumnScope.OptionList(
-    ui: ClientState, setting: SessionSetting?, client: ClientSession, dismiss: () -> Unit,
-) {
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    Text("Только для этого чата", style = MaterialTheme.typography.bodySmall, color = muted)
-    Spacer(Modifier.height(8.dp))
-    when {
-        ui.optionsStatus == OptionsStatus.LOADING -> {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text("Проверяем доступные варианты…", Modifier.padding(vertical = 12.dp), color = muted)
+private fun AddChoice(title: String, hint: String, select: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+            .clickable(role = Role.Button, onClick = select).heightIn(min = 48.dp)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            hint, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End,
+        )
+    }
+}
+
+@Composable
+private fun ColumnScope.OptionsMenu(ui: ClientState, client: ClientSession, dismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val fields = remember(ui.options) { ComposerChoices.fields(ui.options) }
+    var tab by remember { mutableStateOf(ComposerChoices.MODEL) }
+    val active = fields.firstOrNull { it.id == tab } ?: fields.firstOrNull()
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (fields.isEmpty()) {
+            Text("Настройки чата", Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.titleMedium)
         }
-        ui.optionsStatus == OptionsStatus.ERROR -> {
-            Text("Не удалось обновить варианты для этого чата.")
-            TextButton(onClick = client::refreshOptions, enabled = ui.actionable) { Text("Повторить") }
-        }
-        setting == null || ui.optionsStatus != OptionsStatus.READY || setting.options.isEmpty() ->
-            Text("Для этого чата выбор сейчас недоступен.", color = muted)
-        else -> {
-            var query by remember(setting.id) { mutableStateOf("") }
-            if (setting.options.size > 8) {
-                OutlinedTextField(
-                    query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
-                    placeholder = { Text("Поиск") }, shape = MaterialTheme.shapes.medium,
+        for (field in fields) {
+            val selected = field.id == active?.id
+            val title = ComposerChoices.title(field.id)
+            val value = remember(field) { ComposerChoices.current(field) }
+            Column(
+                Modifier.weight(1f).clip(MaterialTheme.shapes.small)
+                    .then(if (selected) Modifier.background(colors.surfaceContainerHigh) else Modifier)
+                    .then(if (fields.size > 1) Modifier.selectable(selected, role = Role.Tab) { tab = field.id } else Modifier)
+                    .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    title, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    value, style = MaterialTheme.typography.labelLarge, color = colors.onSurface,
+                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                 )
             }
-            val options = remember(setting, query) {
-                if (query.isBlank()) setting.options else setting.options.filter {
-                    it.name.contains(query.trim(), ignoreCase = true) ||
-                        it.description?.contains(query.trim(), ignoreCase = true) == true
-                }
+        }
+        IconButton(dismiss) { Icon(Icons.Rounded.Close, "Закрыть") }
+    }
+    if (ui.optionsStatus == OptionsStatus.LOADING) {
+        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+    }
+    when {
+        ui.optionsStatus == OptionsStatus.ERROR -> Row(
+            Modifier.fillMaxWidth().padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Не удалось загрузить настройки.", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            TextButton(client::refreshOptions, enabled = ui.actionable) { Text("Повторить") }
+        }
+        active == null || ui.optionsStatus == OptionsStatus.UNSUPPORTED -> {
+            if (ui.optionsStatus != OptionsStatus.LOADING) {
+                Text("В этом чате нет доступных вариантов.", Modifier.padding(10.dp), color = colors.onSurfaceVariant)
             }
-            if (options.isEmpty()) Text("Ничего не найдено", Modifier.padding(vertical = 12.dp), color = muted)
-            key(query) {
-                val state = rememberLazyListState(options.indexOfFirst { it.value == setting.value }.coerceAtLeast(0))
-                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = state) {
-                    items(options, key = { it.value }) { option ->
-                        val selected = option.value == setting.value
-                        Row(
-                            Modifier.fillMaxWidth().selectable(selected, enabled = ui.idle, role = Role.RadioButton) {
-                                if (!selected) client.setOption(setting.id, option.value)
-                                dismiss()
-                            }.padding(vertical = 8.dp).heightIn(min = 40.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioButton(selected, onClick = null, enabled = ui.idle)
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(option.name, style = MaterialTheme.typography.bodyLarge)
-                                option.description?.takeIf { it.isNotBlank() }?.let {
-                                    Text(it, style = MaterialTheme.typography.bodySmall, color = muted)
-                                }
-                            }
-                        }
+        }
+        else -> key(active.id) {
+            OptionsList(active, ui.idle && ui.optionsStatus == OptionsStatus.READY) { option ->
+                if (active.value != option.value) client.setOption(active.id, option.value)
+                dismiss()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.OptionsList(field: SessionSetting, enabled: Boolean, select: (SessionOption) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    var query by remember { mutableStateOf("") }
+    var detail by remember(field) { mutableStateOf<String?>(null) }
+    val search = field.options.size > ComposerChoices.SEARCH_THRESHOLD
+    if (search) {
+        Row(Modifier.fillMaxWidth().padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Search, null, Modifier.size(18.dp), colors.onSurfaceVariant)
+            Spacer(Modifier.width(4.dp))
+            BasicTextField(
+                query, { query = it }, Modifier.weight(1f).heightIn(min = 48.dp),
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface), singleLine = true,
+                cursorBrush = SolidColor(colors.primary),
+                decorationBox = { input ->
+                    Box(Modifier.padding(horizontal = 6.dp), contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) Text(
+                            if (field.id == ComposerChoices.MODEL) "Поиск моделей" else "Поиск",
+                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                        )
+                        input()
+                    }
+                },
+            )
+            if (query.isNotEmpty()) IconButton({ query = "" }) { Icon(Icons.Rounded.Close, "Очистить поиск") }
+        }
+    }
+    val options = remember(field, query) { ComposerChoices.search(field, if (search) query else "") }
+    if (options.isEmpty()) {
+        Text("Ничего не найдено", Modifier.padding(10.dp), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        return
+    }
+    key(query) {
+        val initial = remember(options, field.value) { (options.indexOfFirst { it.value == field.value } - 2).coerceAtLeast(0) }
+        val state = rememberLazyListState(initial)
+        LazyColumn(
+            Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 312.dp),
+            state = state, contentPadding = PaddingValues(top = 4.dp),
+        ) {
+            items(options, key = { it.value }) { option ->
+                val chosen = field.value == option.value
+                val expanded = option.value == detail
+                val name = ComposerChoices.label(field.id, option)
+                val description = ComposerChoices.detail(field.id, option)
+                Row(
+                    Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+                        .combinedClickable(
+                            enabled = enabled, role = Role.RadioButton, onClick = { select(option) },
+                            onLongClickLabel = "Показать подробности",
+                            onLongClick = { detail = if (expanded) null else option.value },
+                        )
+                        .semantics { selected = chosen }
+                        .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            name, style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = if (expanded) Int.MAX_VALUE else 1,
+                            overflow = if (expanded) TextOverflow.Clip else TextOverflow.MiddleEllipsis,
+                        )
+                        if (expanded && description != null) Text(
+                            description, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                        )
+                    }
+                    if (chosen) {
+                        Spacer(Modifier.width(8.dp))
+                        Icon(Icons.Rounded.Check, null, Modifier.size(19.dp), colors.primary)
                     }
                 }
             }

@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.graphics.createBitmap
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
@@ -122,7 +123,7 @@ internal fun displayPhoto(bytes: ByteArray): Bitmap {
 private fun jpegCopy(source: ImageDecoder.Source, budget: Int): ByteArray {
     val decoded = decode(source, 1600)
     val bitmap = if (!decoded.hasAlpha()) decoded else {
-        val opaque = Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+        val opaque = createBitmap(decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(opaque)
         canvas.drawColor(android.graphics.Color.WHITE)
         canvas.drawBitmap(decoded, 0f, 0f, null)

@@ -266,7 +266,7 @@ private fun Composer(
     var panel by remember(ui.selected) { mutableStateOf<ComposerPanel?>(null) }
     fun open(next: ComposerPanel) {
         focus.clearFocus()
-        if (next.setting != null) client.refreshOptions()
+        if (next == ComposerPanel.OPTIONS && ui.optionsStatus != OptionsStatus.ERROR) client.refreshOptions()
         panel = next
     }
     Surface(
@@ -277,25 +277,15 @@ private fun Composer(
     ) {
         Column {
             if (layout.heightDp >= 260 && ui.attachments.isNotEmpty()) AttachmentStrip(ui, client)
-            Row(Modifier.padding(end = 5.dp), verticalAlignment = Alignment.Bottom) {
-                AddButton(ui, client::cancelImport) { open(ComposerPanel.ATTACHMENTS) }
-                TextField(
-                    value = ui.draft, onValueChange = client::edit, modifier = Modifier.weight(1f), maxLines = layout.composerLines,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    placeholder = {
-                        Text(
-                            "Сообщение для Proteus", maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    },
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                        unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                    ),
-                )
-                Box(Modifier.padding(bottom = 4.dp)) {
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 3.dp)) {
+                val chipWidth = ComposerChoices.chipWidthDp(maxWidth.value.toInt()).dp
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                    AddButton(ui, client::cancelImport) { open(ComposerPanel.ATTACHMENTS) }
+                    ComposerInput(
+                        ui.draft, client::edit, layout.composerLines,
+                        KeyboardOptions(capitalization = KeyboardCapitalization.Sentences), Modifier.weight(1f),
+                    )
+                    ChatOptionsButton(ui, chipWidth) { open(ComposerPanel.OPTIONS) }
                     if (layout.inlineStop && ui.thread?.runId != null) {
                         StopButton(ui, client)
                     } else {
@@ -319,10 +309,9 @@ private fun Composer(
                     }
                 }
             }
-            if (!layout.compact) ChatOptionsBar(ui, client, ::open)
         }
     }
-    panel?.let { visible -> ComposerDialog(visible, ui, client, pick, ::open) { panel = null } }
+    panel?.let { visible -> ComposerDialog(visible, ui, client, pick) { panel = null } }
     if (bytes > MAX_TEXT * 9 / 10) {
         Text(
             "$bytes / $MAX_TEXT байт", Modifier.fillMaxWidth().padding(end = 18.dp, bottom = 8.dp),

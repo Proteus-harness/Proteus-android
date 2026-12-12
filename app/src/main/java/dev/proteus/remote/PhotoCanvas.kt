@@ -20,6 +20,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.createBitmap
 
 // Use one renderer for display and JPEG output. All paths are built once
 // per completed drawing, only the live, uncommitted stroke changes on drag.
@@ -70,7 +71,7 @@ private class PhotoPainting(private val photo: Bitmap, marks: List<PhotoStroke>)
 
 internal fun markedJpeg(photo: Bitmap, marks: List<PhotoStroke>, budget: Int): ByteArray {
     if (budget <= 0 || marks.isEmpty()) throw ImportError(LARGE_PHOTO)
-    val copy = Bitmap.createBitmap(photo.width, photo.height, Bitmap.Config.ARGB_8888)
+    val copy = createBitmap(photo.width, photo.height, Bitmap.Config.ARGB_8888)
     try {
         copy.eraseColor(android.graphics.Color.WHITE)
         val full = PhotoFrame(0f, 0f, copy.width.toFloat(), copy.height.toFloat())
