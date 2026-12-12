@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/Proteus-harness/Proteus-desktop",
+  "commit": "89abefead52cc763f051b9f246d13bf6fb0e7d12",
+  "sha256": {
+    "assets/icon.png": "bec15b3fa17df1f3fce610e17031d86d594af488bb663817b2eb29bf783b9340",
+    "src/ui/theme/proteus.json": "5affa94996d9f033f32215176e839d8ee1e26f868a800c83892c546f482524e8"
+  }
+}

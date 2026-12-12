@@ -1,0 +1,120 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val androidNdk = "23.2.8568313"
+
+android {
+    ndkVersion = androidNdk
+    namespace = "dev.proteus.remote"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "dev.proteus.remote"
+        minSdk = 29
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0"
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+    buildFeatures { compose = true }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
+
+    implementation(platform("androidx.compose:compose-bom:2025.10.01"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
+    implementation("androidx.activity:activity-compose:1.11.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4")
+
+    implementation("androidx.camera:camera-camera2:1.5.1")
+    implementation("androidx.camera:camera-lifecycle:1.5.1")
+    implementation("androidx.camera:camera-view:1.5.1")
+    implementation("com.google.zxing:core:3.5.4")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+}
+
+// Gradle tracks sources, not the contents of Cargo's potentially large target directory.
+val rust = rootProject.layout.projectDirectory.dir("native")
+val rustInputs = rust.asFileTree.matching {
+    include("src/**/*.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build.sh")
+}
+
+abstract class BuildIroh : DefaultTask() {
+    @get:Inject abstract val runner: ExecOperations
+    @get:Internal abstract val source: DirectoryProperty
+    @get:Internal abstract val ndk: DirectoryProperty
+    @get:OutputDirectory abstract val libraries: DirectoryProperty
+
+    @TaskAction
+    fun build() {
+        runner.exec {
+            workingDir(source)
+            commandLine("bash", "build.sh", "android", ndk.get().asFile, libraries.get().asFile)
+        }
+    }
+}
+
+// Use Desktop's actual pixel art and palette source. Neither the launcher nor
+// Compose maintains a second copy of the brand.
+abstract class DesktopResources : DefaultTask() {
+    @get:InputFile abstract val icon: RegularFileProperty
+    @get:InputFile abstract val palette: RegularFileProperty
+    @get:OutputDirectory abstract val resources: DirectoryProperty
+
+    @TaskAction
+    fun copyResources() {
+        val out = resources.get()
+        icon.get().asFile.copyTo(out.file("drawable-nodpi/ic_proteus.png").asFile, overwrite = true)
+        palette.get().asFile.copyTo(out.file("raw/proteus_themes.json").asFile, overwrite = true)
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val target = variant.name.replaceFirstChar { it.uppercase() }
+    val desktop = rootProject.layout.projectDirectory.dir("branding")
+    val artwork = tasks.register<DesktopResources>("copy${target}DesktopResources") {
+        icon.set(desktop.file("icon.png"))
+        palette.set(desktop.file("proteus.json"))
+    }
+    variant.sources.res?.addGeneratedSourceDirectory(artwork, DesktopResources::resources)
+    val task = tasks.register<BuildIroh>("build${target}Iroh") {
+        inputs.files(rustInputs)
+        inputs.property("ndkVersion", androidNdk)
+        source.set(rust)
+        ndk.set(androidComponents.sdkComponents.ndkDirectory)
+    }
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(task, BuildIroh::libraries)
+}
+
+val jvmDir = rust.dir("target/release")
+val jvmLib = jvmDir.file(System.mapLibraryName("proteus_phone"))
+val buildJvmIroh = tasks.register<Exec>("buildJvmIroh") {
+    inputs.files(rustInputs)
+    outputs.file(jvmLib)
+    workingDir(rust)
+    commandLine("bash", "build.sh", "jvm")
+}
+
+tasks.withType<Test>().configureEach {
+    dependsOn(buildJvmIroh)
+    inputs.file(jvmLib)
+    jvmArgs("--enable-native-access=ALL-UNNAMED", "-Djava.library.path=${jvmDir.asFile}")
+    // Never start the external Rust fixture test during a regular build.
+    if (providers.environmentVariable("PROTEUS_TEST_PAIRING_FILE").orNull.isNullOrEmpty()) {
+        exclude("**/DesktopInteropTest*")
+    } else {
+        outputs.upToDateWhen { false }
+    }
+}

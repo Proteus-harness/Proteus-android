@@ -1,0 +1,133 @@
+package dev.proteus.remote
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.IOException
+import java.net.URLEncoder
+import java.security.SecureRandom
+import java.util.UUID
+
+internal fun invitation(): String {
+    fun randomHex() = ByteArray(32).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
+    return "proteus://pair?v=1&peer=" + randomHex() + "&code=" + randomHex()
+}
+
+class ProtocolTest {
+    @Test fun ticketAcceptsExactlyTheSupportedFields() {
+        val input = invitation()
+        assertNull(PairTicket.parse(input).desktop.relay)
+        fun relay(value: String) = "$input&relay=" + URLEncoder.encode(value, "UTF-8")
+        for (url in listOf("https://euw1-1.relay.iroh.network./", "https://eu.iroh.link", "https://eu.iroh.computer:443/")) {
+            assertTrue(PairTicket.parse(relay(url)).desktop.relay == url)
+        }
+        val bad = listOf(
+            "$input&code=x", "$input&v=1", "$input&other=1", "$input#part", "$input&relay=",
+            input.replace("pair?", "pair/?"), input.replace("proteus:", "https:"),
+            input.replace("v=1", "v=2"), input.replace("peer=", "peer=A"),
+            input.dropLast(1), input.replace("pair?", "user@pair?"), input.replace("code=", "CODE="),
+            relay("http://eu.iroh.link/"), relay("https://eu.iroh.network.e.invalid/"),
+            relay("https://host.invalid@eu.iroh.link/"), relay("https://eu.iroh.link:9000/"),
+            relay("https://eu.iroh.link/a"), relay("https://eu.iroh.link/?a=1"),
+            relay("https://127.0.0.1/"), relay("https://fakeiroh.link/"), relay("https://[::1]/"),
+        )
+        bad.forEach { assertTrue(runCatching { PairTicket.parse(it) }.isFailure) }
+    }
+
+    @Test fun mutationIdsAreFreshAndPayloadLimitsCountUtf8Bytes() {
+        val full = "я".repeat(MAX_TEXT / 2)
+        val one = Request.send("t", full)
+        val two = Request.send("t", full)
+        val first = UUID.fromString(one.getValue("id").jsonPrimitive.content)
+        val second = UUID.fromString(two.getValue("id").jsonPrimitive.content)
+        assertNotEquals(first, second)
+        assertEquals(4, first.version())
+        assertEquals("too_large", assertThrows(ServerError::class.java) { Request.send("t", full + "а") }.code)
+        assertEquals("too_large", assertThrows(ServerError::class.java) {
+            Request.encode(Request.send("t", "\u0001".repeat(12_000)))
+        }.code)
+        assertThrows(ServerError::class.java) { Request.send("t", " \n") }
+        assertEquals(setOf("op", "id", "chat", "run_id"), Request.cancel("t", "r").keys)
+        assertEquals(setOf("op", "id", "chat", "request_id", "approved"), Request.approve("t", "p", true).keys)
+        assertEquals(setOf("op", "chat"), Request.watch("t").keys)
+        assertEquals(setOf("op", "id"), Request.create().keys)
+    }
+
+    @Test fun answerValidatesTheExactPendingQuestions() {
+        val one = Question("q", "", "", false, false, listOf(Choice("1", ""), Choice("2", "")))
+        val request = Pending.Input("p", "", listOf(one))
+        fun send(vararg answers: String) = Request.answer("t", request, mapOf("q" to answers.toList()))
+        assertThrows(ServerError::class.java) { send() }
+        assertThrows(ServerError::class.java) { send("3") }
+        assertThrows(ServerError::class.java) { send("1", "2") }
+        assertThrows(ServerError::class.java) { Request.answer("t", request, emptyMap()) }
+        assertEquals(JsonPrimitive("2"), send("2").getValue("answers").jsonObject.getValue("q").jsonArray.single())
+        val custom = request.copy(questions = listOf(one.copy(multiple = true, other = true)))
+        val answers = mapOf("q" to listOf("2", "3"))
+        assertEquals(2, Request.answer("t", custom, answers)["answers"]!!.jsonObject["q"]!!.jsonArray.size)
+        assertThrows(ServerError::class.java) { Request.answer("t", custom, mapOf("q" to listOf("3", "4"))) }
+    }
+
+    @Test fun watchRejectsStaleOrAmbiguousStateAndHidesSecretPrompts() {
+        val prompt = """{"id":"p","title":"","kind":"input","questions":[{"is_secret":true}]}"""
+        val response = """{"type":"state","chat":"t","title":"","run_id":null,"messages":[],"requests":[$prompt],"truncated":false}"""
+        val parsed = Reply.read(response)
+        assertTrue(Reply.state(parsed, "t").requests.single() is Pending.OnDesktop)
+        assertThrows(ProtocolError::class.java) { Reply.state(parsed, "u") }
+        assertThrows(ProtocolError::class.java) { Reply.state(Reply.read(response.replace("null", "\"\"")), "t") }
+        assertThrows(ProtocolError::class.java) { Reply.state(Reply.read(response.replace("false", "\"false\"")), "t") }
+        assertThrows(ProtocolError::class.java) { Reply.state(Reply.read(response.replace(prompt, "$prompt,$prompt")), "t") }
+        val malformed = assertThrows(ProtocolError::class.java) { Reply.read("{") }
+        assertNull(malformed.message)
+        assertNull(malformed.cause)
+        val unauthorized = assertThrows(ServerError::class.java) {
+            Reply.read("""{"type":"error","code":"unauthorized","message":"x"}""")
+        }
+        assertEquals("unauthorized", unauthorized.code)
+        assertNull(unauthorized.message)
+    }
+
+    @Test fun fragmentedUnicodeAndCombinedFrames() = runTest {
+        val first = "🟢"
+        val second = "2"
+        val bytes = "$first\n$second\n".encodeToByteArray()
+        val chunks = ArrayDeque(listOf(bytes.copyOfRange(0, 2), bytes.copyOfRange(2, bytes.size)))
+        val lines = Lines { chunks.removeFirstOrNull() ?: byteArrayOf() }
+        assertEquals(first, lines.next())
+        assertEquals(second, lines.next())
+        assertNull(lines.next())
+    }
+
+    @Test fun rejectsOverlongMalformedAndTruncatedResponses() = runTest {
+        fun source(bytes: ByteArray): Lines {
+            var consumed = false
+            return Lines { if (consumed) byteArrayOf() else bytes.also { consumed = true } }
+        }
+        val exact = ByteArray(MAX_LINE + 1) { 'a'.code.toByte() }.also { it[MAX_LINE] = 10 }
+        assertEquals(MAX_LINE, source(exact).next()!!.length)
+        assertTrue(runCatching { source(ByteArray(MAX_LINE + 1)).next() }.exceptionOrNull() is ProtocolError)
+        assertTrue(runCatching { source(byteArrayOf(-1, 10)).next() }.exceptionOrNull() is ProtocolError)
+        assertTrue(runCatching { source(byteArrayOf(1)).next() }.exceptionOrNull() is IOException)
+        val multiple = "{}\n{}\n".encodeToByteArray()
+        assertTrue(runCatching { source(multiple).single() }.exceptionOrNull() is ProtocolError)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun heartbeatExtendsWatchButMissingOneDisconnects() = runTest {
+        var sent = false
+        val lines = Lines {
+            if (sent) awaitCancellation()
+            kotlinx.coroutines.delay(15_000)
+            sent = true
+            "{\"type\":\"ping\"}\n".encodeToByteArray()
+        }
+        assertTrue(runCatching { lines.watch("t") { fail() } }.exceptionOrNull() is IOException)
+        assertEquals(50_000, testScheduler.currentTime)
+    }
+}

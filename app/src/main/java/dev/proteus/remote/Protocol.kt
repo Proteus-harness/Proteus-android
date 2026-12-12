@@ -1,0 +1,216 @@
+package dev.proteus.remote
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
+import java.util.UUID
+
+const val ALPN = "proteus/remote/1"
+const val MAX_REQUEST = 64 * 1024
+const val MAX_LINE = 4 * 1024 * 1024
+const val MAX_TEXT = 32_000
+
+data class ChatSummary(
+    val id: String, val title: String, val workspace: String,
+    val running: Boolean, val pending: Int, val updated: Long,
+    val project: String? = null, val hue: Int? = null,
+)
+
+data class ChatState(
+    val chat: String, val title: String, val runId: String?, val messages: List<Message>,
+    val requests: List<Pending>, val truncated: Boolean,
+)
+
+data class Message(val id: String, val role: String, val text: String, val streaming: Boolean)
+
+sealed class Pending {
+    abstract val id: String
+    abstract val title: String
+
+    data class Approval(override val id: String, override val title: String, val detail: String) : Pending()
+    data class Input(override val id: String, override val title: String, val questions: List<Question>) : Pending()
+    data class OnDesktop(override val id: String, override val title: String) : Pending()
+}
+
+data class Question(
+    val id: String, val header: String, val question: String, val multiple: Boolean,
+    val other: Boolean, val options: List<Choice>,
+) {
+    val allowsText get() = other || options.isEmpty()
+}
+
+data class Choice(val label: String, val description: String)
+
+class ServerError(val code: String) : Exception() {
+    val description: String get() = when (code) {
+        "unauthorized" -> "Доступ не подтверждён. Проверьте подключённые устройства на компьютере."
+        "expired" -> "Код истёк или уже использован. Получите новый код на компьютере."
+        "invalid" -> "Проверьте данные и повторите попытку."
+        "not_found" -> "Чат или запрос больше не доступен."
+        "busy" -> "В этом чате уже выполняется задача."
+        "stale" -> "Состояние чата изменилось. Проверьте последние сообщения."
+        "unavailable" -> "Компьютер временно недоступен."
+        "unsupported" -> "Версии Proteus несовместимы. Обновите приложения."
+        "too_large" -> "Слишком много данных. Сократите текст или откройте чат на компьютере."
+        else -> "Компьютер отклонил запрос."
+    }
+}
+
+class ProtocolError : Exception()
+
+object Request {
+    private fun build(op: String, mutation: Boolean = false, fields: JsonObjectBuilder.() -> Unit = {}) =
+        buildJsonObject {
+            put("op", op)
+            if (mutation) put("id", UUID.randomUUID().toString())
+            fields()
+        }
+
+    fun pair(code: String, name: String) = build("pair") {
+        put("code", code)
+        put("name", name)
+    }
+    fun list() = build("list")
+    fun create(project: String? = null) = build("new", true) {
+        if (project != null) put("project", UUID.fromString(project).toString())
+    }
+    fun watch(chat: String) = build("watch") { put("chat", chat) }
+    fun forget() = build("forget")
+    fun send(chat: String, text: String): JsonObject {
+        if (text.isBlank()) throw ServerError("invalid")
+        if (text.encodeToByteArray().size > MAX_TEXT) throw ServerError("too_large")
+        return build("send", true) {
+            put("chat", chat)
+            put("text", text)
+        }
+    }
+
+    fun cancel(chat: String, run: String) = build("cancel", true) {
+        put("chat", chat)
+        put("run_id", run)
+    }
+
+    fun approve(chat: String, request: String, approved: Boolean) = build("approve", true) {
+        put("chat", chat)
+        put("request_id", request)
+        put("approved", approved)
+    }
+
+    fun answer(chat: String, request: Pending.Input, answers: Map<String, List<String>>): JsonObject {
+        if (answers.keys != request.questions.map { it.id }.toSet()) throw ServerError("invalid")
+        return build("answer", true) {
+            put("chat", chat)
+            put("request_id", request.id)
+            put("answers", buildJsonObject {
+                request.questions.forEach { q ->
+                    val values = answers.getValue(q.id)
+                    val custom = values.count { value -> q.options.none { it.label == value } }
+                    if (values.isEmpty() || values.any { it.isBlank() } || values.distinct().size != values.size ||
+                        (!q.multiple && values.size > 1) || custom > (if (q.allowsText) 1 else 0)
+                    ) throw ServerError("invalid")
+                    put(q.id, JsonArray(values.map { JsonPrimitive(it) }))
+                }
+            })
+        }
+    }
+
+    fun encode(json: JsonObject): ByteArray = json.toString().encodeToByteArray().also {
+        if (it.size > MAX_REQUEST) throw ServerError("too_large")
+    }
+}
+
+object Reply {
+    // Never propagate a parser exception containing a fragment of a user's transcript.
+    private inline fun <T> parse(block: () -> T): T = try {
+        block()
+    } catch (error: ServerError) {
+        throw error
+    } catch (_: Exception) {
+        throw ProtocolError()
+    }
+
+    private fun JsonObject.string(key: String): String =
+        (getValue(key) as JsonPrimitive).also { require(it.isString) }.content
+
+    private fun JsonObject.id(key: String = "id") = string(key).also { require(it.isNotEmpty()) }
+    private fun JsonObject.numberOrFlag(key: String) =
+        (getValue(key) as JsonPrimitive).also { require(!it.isString && it != JsonNull) }
+    private fun JsonObject.flag(key: String) = numberOrFlag(key).boolean
+    private fun JsonObject.rows(key: String) = (getValue(key) as JsonArray).map { it as JsonObject }
+
+    fun read(line: String): JsonObject = parse {
+        val obj = Json.parseToJsonElement(line) as JsonObject
+        if (obj.string("type") == "error") throw ServerError(obj.string("code"))
+        obj
+    }
+
+    fun type(obj: JsonObject) = parse { obj.string("type") }
+    fun expect(obj: JsonObject, expected: String) {
+        if (type(obj) != expected) throw ProtocolError()
+    }
+
+    fun created(obj: JsonObject): String = parse {
+        expect(obj, "created")
+        obj.id("chat")
+    }
+
+    fun list(obj: JsonObject): List<ChatSummary> = parse {
+        expect(obj, "chats")
+        obj.rows("chats").map {
+            ChatSummary(
+                it.id(), it.string("title"), it.string("workspace"), it.flag("running"),
+                it.numberOrFlag("pending").int, it.numberOrFlag("updated_at_ms").long,
+                project = if ("project" in it) UUID.fromString(it.id("project")).toString() else null,
+                hue = if ("hue" in it) it.numberOrFlag("hue").int.also { angle -> require(angle in 0..359) } else null,
+            )
+        }.also { rows -> require(rows.distinctBy { it.id }.size == rows.size) }
+    }
+
+    fun state(obj: JsonObject, chat: String): ChatState = parse {
+        expect(obj, "state")
+        require(obj.id("chat") == chat)
+        val messages = obj.rows("messages")
+        require(messages.size <= 100)
+        ChatState(
+            chat, obj.string("title"),
+            if (obj.getValue("run_id") == JsonNull) null else obj.id("run_id"),
+            messages.map { Message(it.id(), it.string("role"), it.string("text"), it.flag("streaming")) },
+            obj.rows("requests").map { request(it) }
+                .also { rows -> require(rows.distinctBy { it.id }.size == rows.size) },
+            obj.flag("truncated"),
+        )
+    }
+
+    private fun JsonObject.secret() = listOf("secret", "is_secret").any { containsKey(it) && flag(it) }
+
+    private fun request(obj: JsonObject): Pending {
+        val id = obj.id()
+        val title = obj.string("title")
+        val onDesktop = Pending.OnDesktop(id, title)
+        if (obj.secret()) return onDesktop
+        return when (obj.string("kind")) {
+            "approval" -> Pending.Approval(id, title, obj.string("detail"))
+            "input" -> {
+                val questions = obj.rows("questions")
+                if (questions.isEmpty() || questions.any { it.secret() }) return onDesktop
+                val parsed = questions.map { q ->
+                    Question(
+                        q.id(), q.string("header"), q.string("question"), q.flag("multi_select"),
+                        q.flag("is_other"), q.rows("options").map { Choice(it.id("label"), it.string("description")) },
+                    )
+                }
+                require(parsed.distinctBy { it.id }.size == parsed.size)
+                Pending.Input(id, title, parsed)
+            }
+            else -> onDesktop
+        }
+    }
+}
