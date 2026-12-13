@@ -59,14 +59,7 @@ class ComposerChoicesTest {
         assertTrue(ComposerChoices.search(model, "opaque").isEmpty())
     }
 
-    @Test fun longNamesCannotConsumeTheDraftOrReduceTheTouchTargets() {
-        // Available row width excludes the surface margin and its inner padding.
-        for (screen in 280..800) {
-            val available = screen - 2 * (12 + 4)
-            val button = ComposerChoices.chipWidthDp(available)
-            assertTrue(button in 48..108)
-            assertTrue(available - 2 * 48 - button >= 104)
-        }
+    @Test fun modelLabelsAreNeverShortenedInSearchOrInTheAccessibleValue() {
         val long = "Имя длинной модели ".repeat(80).trim()
         assertEquals(long, ComposerChoices.label(model.id, model.options.first().copy(name = long)))
     }

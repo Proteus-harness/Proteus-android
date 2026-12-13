@@ -1,382 +1,237 @@
 package dev.proteus.remote
 
+// Adapted from OpenCode Android (MIT): HomeView, SessionDrawerContainer,
+// SessionDrawerController, DrawerButton and SessionViewHeader.
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 import kotlinx.coroutines.launch
 
 @Composable
 fun Workspace(ui: ClientState, client: ClientSession) {
     var confirm by rememberSaveable { mutableStateOf(false) }
-    var search by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf(ChatFilter.ALL) }
-    val listState = rememberLazyListState()
-    val folded = remember { mutableStateMapOf<String, Boolean>() }
-    val directory = remember(ui.chats, search, filter) { Directory(ui.chats, search, filter) }
-    LaunchedEffect(directory.visible, filter) { if (filter != directory.visible) filter = directory.visible }
+    var sidebar by rememberSaveable { mutableStateOf(true) }
+    val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
-    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val listState = rememberLazyListState()
     val selected = ui.selected
-    fun close() {
-        focus.clearFocus()
-        scope.launch { drawer.close() }
-    }
-    val chats = @Composable {
-        Chats(
-            ui, listState, directory, search, folded, change = { search = it },
-            changeFilter = { filter = it },
-            select = { chat ->
-                if (selected != null) close() else focus.clearFocus()
-                client.select(chat)
-            },
-            create = { project ->
-                client.create(project)
-                if (selected != null) close() else focus.clearFocus()
-            },
-        )
-    }
     if (confirm) ForgetDialog(client) { confirm = false }
-    if (selected == null) {
-        Header(ui, client, { confirm = true })
-        if (ui.chats.isEmpty() && !ui.online) {
-            Working(if (ui.phase == Phase.RECONNECTING) "Восстанавливаем соединение…" else "Ищем компьютер…")
-        } else chats()
-        return
-    }
-    val showing = drawer.isOpen || drawer.targetValue == DrawerValue.Open
-    DisposableEffect(showing) {
-        if (showing) {
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // The keyboard shrinks the safe drawing area, not the window. Replacing
+        // the sidebar during text entry would dispose its search field and focus.
+        val wide = maxWidth >= 840.dp && LocalConfiguration.current.screenHeightDp >= 480
+        val modal = !wide && selected != null
+        val showing = selected == null || if (wide) sidebar else drawer.isOpen || drawer.targetValue == DrawerValue.Open
+        // OpenCode's phone drawer leaves a 56 dp tap target on the session.
+        val drawerWidth = minOf(360.dp, (maxWidth - 56.dp).coerceAtLeast(0.dp))
+        fun close() {
             focus.clearFocus()
-            client.showDirectory(true)
+            if (modal) scope.launch { drawer.close() }
         }
-        onDispose { if (showing) client.showDirectory(false) }
-    }
-    BackHandler(ui.prompt == null && !showing) { client.select(null) }
-    ModalNavigationDrawer(
-        drawerState = drawer, gesturesEnabled = ui.prompt == null,
-        drawerContent = {
-            ModalDrawerSheet(
-                drawerState = drawer, modifier = Modifier.fillMaxWidth(0.91f),
-                drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                windowInsets = WindowInsets(0),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Brand(26.dp)
-                    Text("Сессии", Modifier.weight(1f).padding(start = 12.dp),
-                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    IconButton({ client.create(); close() }, enabled = showing && ui.actionable) {
-                        Icon(Icons.Rounded.Add, "Новый чат")
+        DisposableEffect(showing, selected != null) {
+            if (showing && selected != null) client.showDirectory(true)
+            onDispose { client.showDirectory(false) }
+        }
+        LaunchedEffect(modal, showing) {
+            if (!modal && drawer.currentValue != DrawerValue.Closed) drawer.snapTo(DrawerValue.Closed)
+            if (modal && showing) focus.clearFocus()
+        }
+        BackHandler(selected != null && ui.prompt == null && !(modal && showing)) { client.select(null) }
+
+        val directory = @Composable {
+            SessionDrawer(
+                ui = ui, listState = listState, showing = showing,
+                select = { id -> close(); client.select(id) },
+                create = { project -> client.create(project); close() },
+                disconnect = client::disconnect, forget = { confirm = true },
+            )
+        }
+        val detail = @Composable {
+            Column(Modifier.fillMaxSize()) {
+                if (selected != null) {
+                    SessionHeader(ui, client, if (wide) sidebar else null) {
+                        focus.clearFocus()
+                        if (wide) sidebar = !sidebar else scope.launch { drawer.open() }
                     }
-                    IconButton({ close() }) { Icon(Icons.Rounded.Close, "Закрыть список чатов") }
+                    key(selected) { ThreadScreen(ui, client) }
+                } else {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        EmptyState("Proteus", "Выберите чат или создайте новый.")
+                    }
                 }
-                HorizontalDivider()
-                chats()
             }
-        },
-    ) {
-        Column(Modifier.fillMaxSize()) {
-            Header(ui, client, { confirm = true }) {
-                focus.clearFocus()
-                scope.launch { drawer.open() }
+        }
+        when {
+            wide -> Row(Modifier.fillMaxSize()) {
+                if (showing) {
+                    Box(Modifier.width(320.dp).fillMaxHeight()) { directory() }
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                Box(Modifier.weight(1f)) { detail() }
             }
-            key(selected) { ThreadScreen(ui, client) }
+            !modal -> directory()
+            else -> ModalNavigationDrawer(
+                drawerState = drawer,
+                gesturesEnabled = ui.prompt == null,
+                scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f),
+                drawerContent = {
+                    ModalDrawerSheet(
+                        drawerState = drawer,
+                        modifier = Modifier.width(drawerWidth),
+                        drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp),
+                        drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        windowInsets = WindowInsets(0),
+                    ) { directory() }
+                },
+            ) { detail() }
         }
     }
 }
 
+internal fun ClientState.connectionLabel() = when {
+    phase == Phase.RECONNECTING -> "Восстанавливаем связь…"
+    !online -> "Подключение…"
+    route == Route.DIRECT -> "Напрямую · P2P"
+    route == Route.RELAY -> "Через ретранслятор"
+    else -> "Соединение установлено"
+}
+
 @Composable
-private fun Header(ui: ClientState, client: ClientSession, forget: () -> Unit, open: () -> Unit = {}) {
-    var menu by remember { mutableStateOf(false) }
-    val openAppearance = LocalOpenAppearance.current
-    val id = ui.selected
-    val title = if (id == null) "Сессии" else {
-        ui.thread?.title?.ifBlank { null } ?: ui.chats.find { it.id == id }?.title?.ifBlank { null } ?: "Новый чат"
+private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boolean?, open: () -> Unit) {
+    val id = ui.selected ?: return
+    var menu by remember(id) { mutableStateOf(false) }
+    var info by rememberSaveable(id) { mutableStateOf(false) }
+    val chat = ui.chats.firstOrNull { it.id == id }
+    val title = ui.thread?.title?.takeIf { it.isNotBlank() } ?: chat?.displayTitle ?: "Новый чат"
+    val project = chat?.workspace?.takeIf { it.isNotBlank() }
+    val needsReply = ui.chats.any { it.id != id && it.pending > 0 }
+    val context = LocalContext.current
+    val settings = LocalOpenSettings.current
+    fun copyId() {
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        manager.setPrimaryClip(ClipData.newPlainText("ID чата", id))
+        if (Build.VERSION.SDK_INT < 33) Toast.makeText(context, "ID скопирован", Toast.LENGTH_SHORT).show()
     }
+
     Row(
-        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest)
-            .heightIn(min = 56.dp).padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        Modifier.fillMaxWidth().padding(horizontal = 4.dp).heightIn(min = 64.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (id == null) {
-            Spacer(Modifier.width(12.dp))
-            Brand(28.dp)
-            Spacer(Modifier.width(12.dp))
-        } else {
-            IconButton(open) { Icon(Icons.Rounded.Menu, "Открыть список чатов") }
+        Box(Modifier.size(48.dp)) {
+            IconButton(
+                onClick = open,
+                modifier = Modifier.semantics { if (needsReply) stateDescription = "Другой чат ждёт ответа" },
+            ) {
+                Icon(Icons.Rounded.Menu, when (sidebar) {
+                    true -> "Скрыть список чатов"
+                    false -> "Показать список чатов"
+                    null -> "Открыть список чатов"
+                })
+            }
+            if (needsReply) Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(8.dp)
+                .background(AttentionColor, CircleShape))
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold,
-                style = MaterialTheme.typography.titleMedium,
+        Column(
+            Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
+                .clickable(role = Role.Button, onClickLabel = "Сведения о чате") { info = true }
+                .testTag("session-title").heightIn(min = 48.dp).padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+            val subtitle = if (ui.online) project else ui.connectionLabel()
+            if (subtitle != null) Text(
+                subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            val status = when {
-                ui.phase == Phase.RECONNECTING -> "Восстанавливаем связь…"
-                !ui.online -> "Подключение…"
-                ui.route == Route.DIRECT -> "Напрямую · P2P"
-                ui.route == Route.RELAY -> "Через ретранслятор"
-                else -> "Соединение установлено"
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val color = when {
-                    !ui.online -> MaterialTheme.colorScheme.onSurfaceVariant
-                    ui.route == Route.RELAY -> MaterialTheme.colorScheme.secondary
-                    else -> MaterialTheme.colorScheme.tertiary
-                }
-                Box(Modifier.size(7.dp).background(color, CircleShape))
-                Spacer(Modifier.width(6.dp))
-                Text(status, style = MaterialTheme.typography.labelMedium, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        if (id == null && ui.online) {
-            IconButton({ client.create() }, enabled = ui.actionable) {
-                if (ui.sending == Action.CREATE) CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
-                else Icon(Icons.Rounded.Add, "Новый чат")
-            }
         }
         Box {
-            IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "Соединение") }
-            DropdownMenu(
-                expanded = menu, onDismissRequest = { menu = false },
-                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            ) {
+            IconButton({ menu = true }, Modifier.testTag("session-menu")) {
+                Icon(Icons.Rounded.MoreVert, "Действия чата")
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(
-                    text = { Text("Тема") },
-                    leadingIcon = { Icon(painterResource(R.drawable.ic_appearance), null, Modifier.size(20.dp)) },
-                    onClick = { menu = false; openAppearance() },
+                    text = { Text("Сведения о чате") }, leadingIcon = { Icon(Icons.Rounded.Info, null) },
+                    onClick = { menu = false; info = true },
+                )
+                DropdownMenuItem(
+                    text = { Text("Скопировать ID чата") },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_clipboard), null, Modifier.size(22.dp)) },
+                    onClick = { menu = false; copyId() },
+                )
+                DropdownMenuItem(
+                    text = { Text("Обновить чат") }, leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
+                    enabled = ui.online && ui.sending == null, onClick = { menu = false; client.refresh() },
                 )
                 HorizontalDivider()
                 DropdownMenuItem(
-                    text = { Text("Отключиться") },
-                    onClick = { menu = false; client.disconnect() },
-                    enabled = ui.sending == null,
-                )
-                HorizontalDivider()
-                DropdownMenuItem(
-                    text = { Text("Забыть компьютер", color = MaterialTheme.colorScheme.error) },
-                    onClick = { menu = false; forget() },
-                    enabled = ui.sending == null,
+                    text = { Text("Настройки") }, leadingIcon = { Icon(Icons.Rounded.Settings, null) },
+                    onClick = { menu = false; settings() },
                 )
             }
         }
     }
-    if (!ui.online || !ui.fresh) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
-}
+    if (!ui.online || !ui.fresh) LinearProgressIndicator(Modifier.fillMaxWidth())
 
-@Composable
-private fun Chats(
-    ui: ClientState,
-    listState: LazyListState,
-    directory: Directory,
-    search: String,
-    folded: MutableMap<String, Boolean>,
-    change: (String) -> Unit,
-    changeFilter: (ChatFilter) -> Unit,
-    select: (String) -> Unit,
-    create: (String?) -> Unit,
-) {
-    val groups = directory.groups
-    val canFold = search.isBlank() && directory.visible == ChatFilter.ALL
-    val focus = LocalFocusManager.current
-    val scope = rememberCoroutineScope()
-    fun top() { scope.launch { listState.scrollToItem(0) } }
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerLow)) {
-        if (ui.chats.isNotEmpty() || search.isNotEmpty()) {
-            TextField(
-                value = search, onValueChange = { change(it); top() }, singleLine = true,
-                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                shape = RoundedCornerShape(10.dp),
-                colors = TextFieldDefaults.colors(
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                    unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                ),
-                leadingIcon = { Icon(Icons.Rounded.Search, null, Modifier.size(20.dp)) },
-                trailingIcon = {
-                    if (search.isNotEmpty()) {
-                        IconButton({ change(""); top() }) { Icon(Icons.Rounded.Close, "Очистить поиск") }
-                    }
-                },
-                placeholder = { Text("Поиск по чатам и проектам", fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            )
-        }
-        if (directory.pending > 0 || directory.running > 0) {
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ChatFilter.entries.forEach { item ->
-                    val count = directory.count(item)
-                    if (count > 0) FilterChip(
-                        selected = directory.visible == item,
-                        onClick = { focus.clearFocus(); changeFilter(item); top() },
-                        label = { Text("${item.title}  $count", maxLines = 1, style = MaterialTheme.typography.labelMedium) },
-                    )
-                }
+    if (info) AlertDialog(
+        onDismissRequest = { info = false },
+        title = { Text("Сведения о чате") },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SelectionContainer { Text(title, fontWeight = FontWeight.Medium) }
+                if (project != null) Text("Проект · $project")
+                Text(ui.connectionLabel())
+                if (ui.online && ui.fresh) Text(when {
+                    ui.thread?.requests?.isNotEmpty() == true -> "Ждёт ответа"
+                    ui.thread?.runId != null -> "В работе"
+                    else -> "Нет активных задач"
+                })
+                SelectionContainer { Text(id, style = MaterialTheme.typography.bodySmall) }
             }
-        }
-        if (groups.isEmpty()) {
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    EmptyState(
-                        if (ui.chats.isEmpty()) "Здесь будут ваши чаты" else "Ничего не найдено",
-                        if (ui.chats.isEmpty()) "Создайте чат в текущем проекте компьютера." else "Попробуйте другое название.",
-                    )
-                    if (ui.chats.isEmpty()) {
-                        Button(onClick = { create(null) }, shape = MaterialTheme.shapes.medium, enabled = ui.actionable) {
-                            Icon(Icons.Rounded.Add, null)
-                            Text("Новый чат", Modifier.padding(start = 8.dp))
-                        }
-                    }
-                }
-            }
-        } else {
-            LazyColumn(
-                Modifier.fillMaxWidth().weight(1f), state = listState,
-                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 16.dp),
-            ) {
-                groups.forEach { (key, rows) ->
-                    val first = rows.first()
-                    val collapsed = canFold && folded[key] == true
-                    item(key = "project:$key", contentType = "project") {
-                        ProjectRow(first, rows.size, collapsed, ui.actionable,
-                            toggle = if (canFold) ({ folded[key] = !collapsed }) else null,
-                            create = { create(first.project) },
-                        )
-                    }
-                    if (!collapsed) {
-                        items(rows, key = { "chat:${it.id}" }, contentType = { "chat" }) { chat ->
-                            ChatRow(chat, selected = chat.id == ui.selected) { select(chat.id) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ProjectRow(
-    first: ChatSummary, count: Int, collapsed: Boolean, actionable: Boolean,
-    toggle: (() -> Unit)?, create: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val project = first.workspace.ifBlank { "Без проекта" }
-    val tint = first.hue?.let { angle ->
-        val base = scheme.surfaceContainerLow.luminance()
-        val ink = Color.hsl(angle.toFloat(), 0.65f, if (base < 0.5f) 0.68f else 0.40f)
-        val lum = ink.luminance()
-        if ((maxOf(lum, base) + 0.05f) / (minOf(lum, base) + 0.05f) >= 4.5f) ink
-        else lerp(ink, scheme.onSurface, 0.45f)
-    } ?: scheme.secondary
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Row(
-            Modifier.weight(1f).heightIn(min = 48.dp)
-                .then(if (toggle != null) Modifier.clickable(onClickLabel = if (collapsed) "Развернуть" else "Свернуть", onClick = toggle) else Modifier)
-                .padding(start = 4.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (toggle != null) {
-                Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(17.dp).rotate(if (collapsed) -90f else 0f), tint = scheme.onSurfaceVariant)
-            }
-            Spacer(Modifier.width(5.dp))
-            Icon(painterResource(R.drawable.ic_folder), null, Modifier.size(19.dp), tint = tint)
-            Spacer(Modifier.width(9.dp))
-            Text(project, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Text(count.toString(), Modifier.padding(start = 9.dp), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
-        }
-        if (first.project != null) {
-            IconButton(create, enabled = actionable) {
-                Icon(Icons.Rounded.Add, "Новый чат в проекте $project", Modifier.size(21.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun ChatRow(chat: ChatSummary, selected: Boolean, select: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.medium)
-            .background(if (selected) scheme.surfaceContainerHigh else Color.Transparent).clickable(onClick = select)
-            .padding(start = 38.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                chat.title.ifBlank { "Новый чат" }, style = MaterialTheme.typography.bodyLarge,
-                fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            )
-            if (chat.running || chat.pending > 0) {
-                Text(
-                    if (chat.pending > 0) "Ждёт ответа · ${chat.pending}" else "В работе",
-                    color = if (chat.pending > 0) scheme.secondary else scheme.tertiary,
-                    style = MaterialTheme.typography.labelMedium,
-                )
-            }
-        }
-        Spacer(Modifier.width(10.dp))
-        Text(timestamp(chat.updated), color = scheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
-    }
-}
-
-private fun timestamp(millis: Long): String {
-    if (millis <= 0) return ""
-    val date = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault())
-    val today = LocalDate.now()
-    if (date.toLocalDate() == today.minusDays(1)) return "Вчера"
-    val pattern = when {
-        date.toLocalDate() == today -> "HH:mm"
-        date.year == today.year -> "d MMM"
-        else -> "dd.MM.yy"
-    }
-    return date.format(DateTimeFormatter.ofPattern(pattern, Locale.forLanguageTag("ru")))
+        },
+        confirmButton = { TextButton({ info = false }) { Text("Закрыть") } },
+        dismissButton = { TextButton({ copyId() }) { Text("Скопировать ID") } },
+    )
 }
 
 @Composable
 fun EmptyState(title: String, text: String) {
     Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Icon(painterResource(R.drawable.ic_chat), null, Modifier.size(38.dp), tint = MaterialTheme.colorScheme.primary)
+        Brand(36.dp)
         Spacer(Modifier.height(12.dp))
         Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
         Spacer(Modifier.height(6.dp))

@@ -1,3 +1,4 @@
+// ConnectionView and PairingActionButton adapted from OpenCode Android, app/AppView.kt (MIT).
 package dev.proteus.remote
 
 import android.Manifest
@@ -6,7 +7,9 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -17,15 +20,17 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
 @Composable
 fun ConnectScreen(ui: ClientState, client: ClientSession) {
@@ -57,66 +62,47 @@ fun ConnectScreen(ui: ClientState, client: ClientSession) {
         Working("Подключаем телефон…")
         return
     }
-    val review = ui.invitationPeer != null
-    BackHandler(enabled = review && !manual) { client.dismissInvitation() }
+    val peer = ui.invitationPeer
+    val colors = MaterialTheme.colorScheme
+    BackHandler(enabled = peer != null && !manual) { client.dismissInvitation() }
     Intro(
-        title = if (review) "Проверьте компьютер" else "Подключить компьютер",
-        description = if (review) "Сверьте код с тем, что показан рядом с QR-кодом в Proteus."
-            else "На компьютере откройте настройки Proteus и включите доступ с телефона.",
-    ) {
-        val peer = ui.invitationPeer
-        if (peer != null) {
-            Surface(
-                shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+        title = if (peer != null) "Проверьте компьютер" else "Подключить компьютер",
+        description = if (peer != null) "Сверьте код с тем, что показан рядом с QR-кодом в Proteus."
+            else "На компьютере откройте проект в Proteus и выберите «Настройки → Телефон → Включить доступ».",
+        details = {
+            if (peer != null) {
+                Surface(
+                    shape = OpenCodeShape.card, color = colors.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        peer.take(12) + "…" + peer.takeLast(12), Modifier.padding(16.dp),
+                        fontFamily = OpenCodeFonts.monospace, style = OpenCodeTextStyles.subheadline,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 Text(
-                    peer.take(12) + "…" + peer.takeLast(12), Modifier.padding(16.dp),
-                    fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium,
-                    textAlign = TextAlign.Center,
+                    "Телефон получит доступ к чатам, запуску задач и подтверждению действий.",
+                    style = OpenCodeTextStyles.body, color = colors.onSurfaceVariant,
                 )
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Lock, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Одноразовый код действует 5 минут", style = OpenCodeTextStyles.footnote, color = colors.onSurfaceVariant)
+                }
             }
-            Spacer(Modifier.height(14.dp))
-            Text(
-                "Телефон получит доступ к чатам, запуску задач и подтверждению действий.",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(22.dp))
-            Button(
-                onClick = client::pair, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-                shape = MaterialTheme.shapes.medium,
-            ) { Text("Подключить") }
-            TextButton(onClick = client::dismissInvitation, modifier = Modifier.fillMaxWidth()) { Text("Отмена") }
+        },
+    ) {
+        if (peer != null) {
+            PairingActionButton(client::dismissInvitation, colors.surfaceContainerHighest, colors.onSurface,
+                border = BorderStroke(1.dp, colors.outlineVariant)) { Text("Отмена", style = PairingActionLabel) }
+            PairingActionButton(client::pair, colors.onSurface, colors.surface) { Text("Подключить", style = PairingActionLabel) }
         } else {
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 24.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(painterResource(R.drawable.ic_settings), null, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("Настройки", style = MaterialTheme.typography.labelLarge)
-                Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 18.sp)
-                Text("Телефон", style = MaterialTheme.typography.labelLarge)
+            TextButton(onClick = { manual = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("Ввести вручную", color = colors.onSurface, style = PairingActionLabel)
             }
-            Button(
-                onClick = {
-                    client.notice(null)
-                    if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                        scanner = true
-                    } else permission.launch(Manifest.permission.CAMERA)
-                },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Icon(painterResource(R.drawable.ic_scan), null)
-                Spacer(Modifier.width(10.dp))
-                Text("Сканировать QR-код", fontSize = 16.sp)
-            }
-            Spacer(Modifier.height(10.dp))
-            Button(
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                ),
+            PairingActionButton(
                 onClick = {
                     val text = runCatching {
                         val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
@@ -124,23 +110,25 @@ fun ConnectScreen(ui: ClientState, client: ClientSession) {
                     }.getOrNull()
                     if (text.isNullOrBlank()) manual = true else client.review(text)
                 },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-                shape = MaterialTheme.shapes.medium,
+                container = colors.surfaceContainerHighest, content = colors.onSurface,
+                border = BorderStroke(1.dp, colors.outlineVariant),
             ) {
-                Icon(painterResource(R.drawable.ic_clipboard), null)
-                Spacer(Modifier.width(10.dp))
-                Text("Вставить код", fontSize = 16.sp)
+                Icon(painterResource(R.drawable.ic_clipboard), null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Вставить код", style = PairingActionLabel, textAlign = TextAlign.Center)
             }
-            TextButton(onClick = { manual = true }, modifier = Modifier.fillMaxWidth()) {
-                Text("Ввести вручную", color = MaterialTheme.colorScheme.secondary)
-            }
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Spacer(Modifier.height(16.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Lock, null, Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.width(6.dp))
-                Text("Одноразовый код действует 5 минут", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            PairingActionButton(
+                onClick = {
+                    client.notice(null)
+                    if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        scanner = true
+                    } else permission.launch(Manifest.permission.CAMERA)
+                },
+                container = colors.onSurface, content = colors.surface,
+            ) {
+                Icon(painterResource(R.drawable.ic_scan), null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Сканировать QR-код", style = PairingActionLabel, textAlign = TextAlign.Center)
             }
         }
     }
@@ -175,8 +163,10 @@ fun OfflineScreen(client: ClientSession) {
         title = "Нет соединения",
         description = "Проверьте, открыт ли Proteus Desktop и включён ли удалённый доступ.",
     ) {
-        Button(client::retry, Modifier.fillMaxWidth().heightIn(min = 50.dp), shape = MaterialTheme.shapes.medium) { Text("Подключиться") }
         TextButton({ confirm = true }, modifier = Modifier.fillMaxWidth()) { Text("Забыть компьютер", color = MaterialTheme.colorScheme.error) }
+        PairingActionButton(client::retry, MaterialTheme.colorScheme.onSurface, MaterialTheme.colorScheme.surface) {
+            Text("Подключиться", style = PairingActionLabel)
+        }
     }
     if (confirm) ForgetDialog(client) { confirm = false }
 }
@@ -195,32 +185,88 @@ fun ForgetDialog(client: ClientSession, dismiss: () -> Unit) {
 }
 
 @Composable
-private fun Intro(title: String, description: String, actions: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxSize()) {
-        Surface(color = MaterialTheme.colorScheme.surfaceContainerLowest) {
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(start = 16.dp, end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Brand(28.dp)
-                Spacer(Modifier.width(10.dp))
-                Text("Proteus", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                IconButton(LocalOpenAppearance.current) {
-                    Icon(painterResource(R.drawable.ic_appearance), "Тема", Modifier.size(22.dp))
+private fun Intro(
+    title: String, description: String,
+    details: @Composable ColumnScope.() -> Unit = {},
+    actions: @Composable ColumnScope.() -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val roomy = maxWidth >= 600.dp && maxHeight >= 480.dp
+        val flowing = LocalDensity.current.fontScale > 1.5f || maxHeight < 480.dp
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    title, style = OpenCodeTextStyles.headline, textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 52.dp).semantics { heading() },
+                )
+                IconButton(LocalOpenSettings.current, modifier = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) {
+                    Icon(painterResource(R.drawable.ic_settings), "Настройки", Modifier.size(22.dp))
                 }
             }
-        }
-        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             Column(
-                Modifier.widthIn(max = 460.dp).fillMaxWidth().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 24.dp, vertical = 24.dp),
+                Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = if (roomy) Arrangement.Center else Arrangement.Top,
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(10.dp))
-                Text(description, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(16.dp))
-                actions()
+                Column(
+                    Modifier.weight(1f, fill = !roomy).fillMaxWidth().verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Column(
+                        Modifier.widthIn(max = COLUMN_WIDTH).fillMaxWidth().padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Brand(36.dp)
+                            Text("Proteus", style = OpenCodeTextStyles.largeTitle, fontWeight = FontWeight.Bold)
+                        }
+                        Text(description, style = OpenCodeTextStyles.body, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        details()
+                        if (flowing) Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = actions)
+                    }
+                }
+                if (!flowing) Column(
+                    modifier = Modifier.widthIn(max = COLUMN_WIDTH).fillMaxWidth().padding(horizontal = 24.dp)
+                        .padding(top = 12.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp), content = actions,
+                )
             }
         }
     }
 }
+
+private val COLUMN_WIDTH = 520.dp
+
+@Composable
+private fun PairingActionButton(
+    onClick: () -> Unit,
+    container: Color,
+    content: Color,
+    enabled: Boolean = true,
+    border: BorderStroke? = null,
+    label: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        // The desktop's button: small radius, not a 16 dp card.
+        shape = RoundedCornerShape(OpenCodeRadius.fill),
+        border = border,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = container,
+            contentColor = content,
+            // The progress state keeps its fill: the label says what's happening.
+            disabledContainerColor = container,
+            disabledContentColor = content,
+        ),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        content = label,
+    )
+}
+
+/**
+ * The pairing buttons' label. Semibold, a step above the desktop's medium button text: on these
+ * full-width buttons, the screen's two main actions, medium read as softer than the copy above.
+ */
+private val PairingActionLabel get() = OpenCodeTextStyles.callout.copy(fontWeight = FontWeight.SemiBold)

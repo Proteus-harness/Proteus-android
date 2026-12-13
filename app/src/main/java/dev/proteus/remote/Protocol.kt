@@ -29,7 +29,10 @@ data class ChatState(
     val requests: List<Pending>, val truncated: Boolean,
 )
 
-data class Message(val id: String, val role: String, val text: String, val streaming: Boolean)
+data class Message(
+    val id: String, val role: String, val text: String, val streaming: Boolean,
+    val timestampMs: Long? = null, val toolName: String? = null, val toolStatus: String? = null,
+)
 
 sealed class Pending {
     abstract val id: String
@@ -252,7 +255,14 @@ object Reply {
         ChatState(
             chat, obj.string("title"),
             if (obj.getValue("run_id") == JsonNull) null else obj.id("run_id"),
-            messages.map { Message(it.id(), it.string("role"), it.string("text"), it.flag("streaming")) },
+            messages.map { row ->
+                Message(
+                    row.id(), row.string("role"), row.string("text"), row.flag("streaming"),
+                    timestampMs = row["timestamp_ms"]?.let { row.numberOrFlag("timestamp_ms").long },
+                    toolName = row["tool_name"]?.let { row.string("tool_name") },
+                    toolStatus = row["tool_status"]?.let { row.string("tool_status") },
+                )
+            },
             obj.rows("requests").map { request(it) }
                 .also { rows -> require(rows.distinctBy { it.id }.size == rows.size) },
             obj.flag("truncated"),

@@ -1,0 +1,77 @@
+package dev.proteus.remote
+
+import androidx.compose.ui.graphics.toArgb
+import org.junit.Assert.*
+import org.junit.Test
+
+class MobileSettingsTest {
+    @Test
+    fun defaultsFollowSystemWithOpenCodeWhileOldDesktopChoicesStayIntact() {
+        val settings = MobileSettings.read(emptyMap<String, Any>())
+        assertEquals("oc-2", settings.theme)
+        assertFalse(settings.mode.resolveIsDark(false))
+        assertTrue(settings.mode.resolveIsDark(true))
+        assertFalse(settings.returnKeySends)
+        assertTrue(settings.autoScroll)
+        assertEquals(ToolVisibility.COMPACT, settings.tools)
+        for (appearance in Appearance.entries) {
+            val migrated = MobileSettings.read(mapOf("palette" to appearance.name))
+            for (systemDark in listOf(false, true)) {
+                val dark = migrated.mode.resolveIsDark(systemDark)
+                assertEquals(appearance.resolved(systemDark), proteusVariant(migrated.theme, dark))
+            }
+            assertFalse(migrated.values().containsKey("palette"))
+            assertEquals(migrated, MobileSettings.read(migrated.values()))
+        }
+    }
+
+    @Test
+    fun independentSettingsRoundTripAndIgnoreMalformedOrUnknownEntries() {
+        val changed = MobileSettings(
+            theme = AppTheme.Nord.id,
+            mode = AppearanceColorScheme.Dark,
+            textScale = TextScale.EXTRA_LARGE,
+            highContrast = true,
+            returnKeySends = true,
+            autoScroll = false,
+            tools = ToolVisibility.HIDDEN,
+            groupByProject = false,
+            showProjectIcons = false,
+            showTimestamps = false,
+            keepScreenOn = true,
+        )
+        assertEquals(changed, MobileSettings.read(changed.values()))
+        val edited = changed.values() + mapOf(
+            "theme" to "unknown", "mode" to true, "tools" to "future", "textScale" to -3, "extra" to 52,
+        )
+        assertEquals(
+            changed.copy(
+                theme = AppTheme.OpenCode.id, mode = AppearanceColorScheme.System,
+                tools = ToolVisibility.COMPACT, textScale = TextScale.NORMAL,
+            ),
+            MobileSettings.read(edited),
+        )
+    }
+
+    @Test
+    fun everyThemeHasTwoRenderableVariantsAndSearchUnderstandsStableIds() {
+        assertEquals(AppTheme.entries.size + 2, mobileThemes.size)
+        assertEquals("Tokyo Night", themesMatching("  tOkYonIGht  ").values.single())
+        assertEquals(mobileThemes, themesMatching(" "))
+        assertEquals("Proteus Slate", themesMatching("proteus-slate").values.single())
+        for (theme in AppTheme.entries) {
+            assertEquals(theme, ThemePalette.definition(theme).id)
+            for (dark in listOf(false, true)) {
+                for (contrast in listOf(false, true)) {
+                    val colors = OpenCodeColors.resolve(theme, dark, contrast)
+                    val scheme = colors.toColorScheme()
+                    assertEquals(colors.canvas, scheme.surface)
+                    assertNotEquals(scheme.onSurface, scheme.surface)
+                    assertNotEquals(scheme.onPrimary, scheme.primary)
+                }
+            }
+        }
+        assertEquals(0xff161616.toInt(), OpenCodeColors.resolve(AppTheme.OpenCode, true).canvas.toArgb())
+        assertEquals(0xffffffff.toInt(), OpenCodeColors.resolve(AppTheme.OpenCode, false).canvas.toArgb())
+    }
+}

@@ -1,6 +1,7 @@
 package dev.proteus.remote
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -14,7 +15,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -32,17 +36,21 @@ fun PromptDialog(pending: Pending, ui: ClientState, client: ClientSession) {
     }
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         BoxWithConstraints(
-            Modifier.windowInsetsPadding(WindowInsets.safeDrawing).widthIn(max = 560.dp).fillMaxWidth(),
+            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
+            contentAlignment = Alignment.BottomCenter,
         ) {
             val compact = maxHeight < 320.dp
+            Spacer(Modifier.matchParentSize().clickable(
+                enabled = ui.sending == null, onClickLabel = "Закрыть", onClick = dismiss,
+            ))
             Surface(
-                modifier = Modifier.padding(if (compact) 6.dp else 14.dp).fillMaxWidth(),
+                modifier = Modifier.widthIn(max = 560.dp).padding(8.dp).fillMaxWidth(),
                 color = MaterialTheme.colorScheme.surfaceContainerLowest,
                 contentColor = MaterialTheme.colorScheme.onSurface,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
-                Column(Modifier.padding(horizontal = if (compact) 12.dp else 18.dp, vertical = if (compact) 4.dp else 12.dp)) {
+                Column(Modifier.padding(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 4.dp else 8.dp)) {
                     if (!compact) PromptHeader(heading, ui.sending == null, dismiss)
                     // Keep the decision buttons outside the scrolling content.
                     // With a short IME viewport even the header can scroll away.
@@ -63,7 +71,7 @@ fun PromptDialog(pending: Pending, ui: ClientState, client: ClientSession) {
                             else -> Unit
                         }
                     }
-                    Spacer(Modifier.height(if (compact) 4.dp else 16.dp))
+                    Spacer(Modifier.height(if (compact) 4.dp else 12.dp))
                     PromptButtons(pending, ui, client)
                 }
             }
@@ -106,7 +114,7 @@ private fun ApprovalDetails(pending: Pending.Approval) {
                 if (pending.title.isNotBlank()) {
                     Text(pending.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 }
-                Text(pending.detail, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                Text(pending.detail, style = MaterialTheme.typography.bodySmall, fontFamily = OpenCodeFonts.monospace)
             }
         }
     }
@@ -186,7 +194,11 @@ private fun QuestionField(
 @Composable
 private fun OptionRow(option: Choice, checked: Boolean, multiple: Boolean, enabled: Boolean, click: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = click).heightIn(min = 50.dp).padding(vertical = 7.dp),
+        Modifier.fillMaxWidth().padding(vertical = 2.dp).clip(RoundedCornerShape(10.dp))
+            .then(if (checked) Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh) else Modifier)
+            .clickable(enabled = enabled, role = if (multiple) Role.Checkbox else Role.RadioButton, onClick = click)
+            .semantics { selected = checked }
+            .heightIn(min = 50.dp).padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (multiple) Checkbox(checked, onCheckedChange = null, enabled = enabled)

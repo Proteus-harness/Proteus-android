@@ -20,6 +20,24 @@ internal fun invitation(): String {
 }
 
 class ProtocolTest {
+    @Test
+    fun messageMetadataIsOptionalAcrossDesktopVersions() {
+        fun parse(extra: String): Message {
+            val row = """{"id":"m","role":"tool","text":"run","streaming":false$extra}"""
+            return Reply.state(Reply.read(
+                """{"type":"state","chat":"t","title":"","run_id":null,"messages":[$row],"requests":[],"truncated":false}"""
+            ), "t").messages.single()
+        }
+        val plain = parse("")
+        assertNull(plain.timestampMs)
+        assertNull(plain.toolName)
+        assertNull(plain.toolStatus)
+        val step = parse(""","timestamp_ms":1793295600000,"tool_name":"exec","tool_status":"running" """)
+        assertEquals(1793295600000L, step.timestampMs)
+        assertEquals("exec", step.toolName)
+        assertEquals("running", step.toolStatus)
+    }
+
     @Test fun ticketAcceptsExactlyTheSupportedFields() {
         val input = invitation()
         assertNull(PairTicket.parse(input).desktop.relay)

@@ -12,10 +12,23 @@ internal enum class ChatFilter(val title: String) {
     }
 }
 
-internal class Directory(rows: List<ChatSummary>, search: String, filter: ChatFilter) {
+// Adapted from OpenCode Android's DrawerListModel and SessionDirectory (MIT).
+// Project identity comes from Desktop. Duplicate display names must stay separate.
+internal val ChatSummary.groupKey: String get() = project ?: "legacy:$workspace"
+internal val ChatSummary.projectName: String get() = workspace.ifBlank { "Без проекта" }
+internal val ChatSummary.displayTitle: String get() = title.ifBlank { "Новый чат" }
+
+internal class Directory(
+    rows: List<ChatSummary>,
+    search: String,
+    filter: ChatFilter,
+    projectKey: String? = null,
+) {
+    val project = projectKey?.let { key -> rows.firstOrNull { it.groupKey == key } }
+    private val scoped = if (project == null) rows else rows.filter { it.groupKey == projectKey }
     private val matching = search.trim().let { query ->
-        if (query.isEmpty()) rows else rows.filter {
-            it.title.contains(query, true) || it.workspace.contains(query, true)
+        if (query.isEmpty()) scoped else scoped.filter {
+            it.displayTitle.contains(query, true) || it.projectName.contains(query, true)
         }
     }
     val pending = matching.count(ChatFilter.PENDING::matches)
@@ -23,9 +36,11 @@ internal class Directory(rows: List<ChatSummary>, search: String, filter: ChatFi
     // If the last question was answered, return to all chats, including on a
     // remote refresh. An invisible empty filter should never trap navigation.
     val visible = if (count(filter) == 0) ChatFilter.ALL else filter
-    val groups = matching.filter(visible::matches)
-        .sortedByDescending { it.updated }
-        .groupBy { it.project ?: "legacy:${it.workspace}" }
+    val recent = matching.filter(visible::matches).sortedByDescending { it.updated }
+    val groups = recent.groupBy { it.groupKey }
+
+    // Search and action queues show every match. Only a project overview is shortened.
+    val previewLimit = if (project == null && search.isBlank() && visible == ChatFilter.ALL) 3 else Int.MAX_VALUE
 
     fun count(filter: ChatFilter) = when (filter) {
         ChatFilter.ALL -> matching.size

@@ -7,6 +7,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -25,7 +26,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -54,7 +54,7 @@ internal fun AssistantMarkdown(text: String, streaming: Boolean) {
                         val previous = blocks[index - 1]
                         val tight = previous.end == block.start && block is MarkdownBlock.Prose &&
                             previous is MarkdownBlock.Prose && previous.bullet.isNotEmpty() && block.bullet.isNotEmpty()
-                        Spacer(Modifier.height(if (tight) 3.dp else 10.dp))
+                        Spacer(Modifier.height(if (tight) 4.dp else 16.dp))
                     }
                     when (block) {
                         is MarkdownBlock.Rule -> HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -82,7 +82,7 @@ private fun Paragraph(block: MarkdownBlock.Prose, streaming: Boolean) {
                     Mark.ITALIC -> SpanStyle(fontStyle = FontStyle.Italic)
                     Mark.STRIKE -> SpanStyle(textDecoration = TextDecoration.LineThrough)
                     Mark.CODE -> SpanStyle(
-                        fontFamily = FontFamily.Monospace, fontSize = 0.92.em,
+                        fontFamily = OpenCodeFonts.monospace, fontSize = 0.92.em,
                         background = colors.surfaceContainerHigh, color = colors.onSurface,
                     )
                     Mark.LINK -> SpanStyle(color = colors.secondary, textDecoration = TextDecoration.Underline)
@@ -93,10 +93,10 @@ private fun Paragraph(block: MarkdownBlock.Prose, streaming: Boolean) {
         }
     }
     val style = when (block.heading) {
-        0 -> type.bodyLarge
-        1 -> type.titleLarge.copy(fontWeight = FontWeight.Bold)
-        2 -> type.titleMedium.copy(fontSize = 19.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold)
-        else -> type.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+        0 -> type.bodyLarge.copy(lineHeight = 19.5.sp)
+        1 -> type.titleLarge.copy(fontSize = 19.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold)
+        2 -> type.titleMedium.copy(fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.Bold)
+        else -> type.bodyLarge.copy(fontWeight = FontWeight.Bold)
     }
     val indent = if (block.bullet.isEmpty()) TextIndent.None
         else TextIndent(restLine = (block.bullet.length * 0.58f).em)
@@ -126,10 +126,10 @@ private fun CodeBlock(block: MarkdownBlock.Code, streaming: Boolean) {
     }
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(8.dp),
         color = colors.surfaceContainer,
         contentColor = colors.onSurface,
-        border = BorderStroke(1.dp, colors.outlineVariant),
+        border = BorderStroke(0.5.dp, colors.outlineVariant),
     ) {
         Column {
             DisableSelection {
@@ -147,7 +147,7 @@ private fun CodeBlock(block: MarkdownBlock.Code, streaming: Boolean) {
             }
             HorizontalDivider(color = colors.outlineVariant)
             MarkdownBody(
-                text, MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                text, MaterialTheme.typography.bodyMedium.copy(fontFamily = OpenCodeFonts.monospace),
                 streaming, Modifier.fillMaxWidth().padding(vertical = 10.dp), code = true,
             )
         }
@@ -204,7 +204,11 @@ private fun MarkdownBody(
         } else Modifier
         Text(
             shown, layout, style = style,
-            color = if (muted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+            color = when {
+                muted -> MaterialTheme.colorScheme.onSurfaceVariant
+                code || LocalAppSettings.current.highContrast -> MaterialTheme.colorScheme.onSurface
+                else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.92f)
+            },
         )
         if (pages.size > 1) DisableSelection {
             Row(

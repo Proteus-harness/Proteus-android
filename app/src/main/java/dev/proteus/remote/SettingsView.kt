@@ -1,0 +1,237 @@
+// Adapted from anomalyco/opencode-mobile, android/feature/settings/{SettingsView,SessionsSettingsView}.kt (MIT).
+package dev.proteus.remote
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.List
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+
+private enum class SettingsPage(val title: String) {
+    ROOT("Настройки"), APPEARANCE("Оформление"), THEMES("Темы"), SESSIONS("Чаты"), CONNECTION("Подключение")
+}
+
+@Composable
+internal fun SettingsView(
+    ui: ClientState,
+    settings: MobileSettings,
+    colors: SettingsColors,
+    palettes: Map<Appearance, ColorScheme>,
+    dark: Boolean,
+    update: (MobileSettings) -> Unit,
+    dismiss: () -> Unit,
+) {
+    var page by rememberSaveable { mutableStateOf(SettingsPage.ROOT) }
+    var confirmReset by rememberSaveable { mutableStateOf(false) }
+    val state = rememberSaveableStateHolder()
+    val back: () -> Unit = {
+        when (page) {
+            SettingsPage.ROOT -> dismiss()
+            SettingsPage.THEMES -> page = SettingsPage.APPEARANCE
+            else -> page = SettingsPage.ROOT
+        }
+    }
+    // A separate modal window keeps the live session, scroll position and draft composed.
+    Dialog(
+        onDismissRequest = back,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        val view = LocalView.current
+        SideEffect {
+            (view.parent as? DialogWindowProvider)?.window?.let { window ->
+                WindowCompat.getInsetsController(window, view).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
+            }
+        }
+        CompositionLocalProvider(LocalSettingsColors provides colors, LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+            Box(
+                Modifier.fillMaxSize().background(colors.canvas).windowInsetsPadding(WindowInsets.safeDrawing),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                state.SaveableStateProvider(page.name) {
+                    when (page) {
+                        SettingsPage.THEMES -> ThemesSettingsView(settings, palettes, dark, update, back)
+                        else -> SettingsPageScaffold(page.title, back) {
+                            when (page) {
+                                SettingsPage.ROOT -> rootSections(ui, settings, { page = it }, { confirmReset = true })
+                                SettingsPage.APPEARANCE -> appearanceSections(settings, palettes, dark, update) {
+                                    page = SettingsPage.THEMES
+                                }
+                                SettingsPage.SESSIONS -> sessionsSections(settings, update)
+                                SettingsPage.CONNECTION -> connectionSections(ui)
+                                SettingsPage.THEMES -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (confirmReset) {
+            AlertDialog(
+                onDismissRequest = { confirmReset = false },
+                title = { Text("Сбросить настройки?") },
+                text = { Text("Оформление и настройки чатов вернутся к исходным значениям. Привязка компьютера сохранится.") },
+                confirmButton = {
+                    TextButton(onClick = { confirmReset = false; update(MobileSettings()) }) { Text("Сбросить") }
+                },
+                dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Отмена") } },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SettingsPageScaffold(
+    title: String,
+    back: () -> Unit,
+    aboveList: (@Composable () -> Unit)? = null,
+    content: LazyListScope.() -> Unit,
+) {
+    val canvas = LocalSettingsColors.current.canvas
+    val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    Column(
+        Modifier.widthIn(max = 720.dp).fillMaxSize().semantics { paneTitle = title }
+            .nestedScroll(scroll.nestedScrollConnection),
+    ) {
+        val barColors = TopAppBarDefaults.topAppBarColors(containerColor = canvas, scrolledContainerColor = canvas)
+        val pageHeading = @Composable { Text(title, Modifier.semantics { heading() }) }
+        val navigation = @Composable {
+            IconButton(onClick = back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Назад") }
+        }
+        if (aboveList == null) {
+            LargeTopAppBar(
+                title = pageHeading, navigationIcon = navigation, colors = barColors,
+                windowInsets = WindowInsets(0), scrollBehavior = scroll,
+            )
+        } else {
+            CenterAlignedTopAppBar(
+                title = pageHeading, navigationIcon = navigation, colors = barColors, windowInsets = WindowInsets(0),
+            )
+            aboveList()
+        }
+        LazyColumn(
+            Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(bottom = 24.dp), content = content,
+        )
+    }
+}
+
+private fun ClientState.settingsConnectionLabel() = when (phase) {
+    Phase.READY, Phase.CONNECTING, Phase.RECONNECTING -> connectionLabel()
+    Phase.OFFLINE -> "Нет подключения"
+    Phase.PAIRING -> "Привязка…"
+    Phase.FORGETTING -> "Удаление привязки…"
+    Phase.LOADING -> "Загрузка…"
+    Phase.UNPAIRED -> "Компьютер не привязан"
+}
+
+private fun LazyListScope.rootSections(
+    ui: ClientState, settings: MobileSettings, open: (SettingsPage) -> Unit, reset: () -> Unit,
+) {
+    settingsSection("connection") {
+        SettingsRowFrame(Modifier.clickable(role = Role.Button) { open(SettingsPage.CONNECTION) }) {
+            Brand(36.dp)
+            SettingsRowText("Proteus Desktop", ui.settingsConnectionLabel())
+            Box(
+                Modifier.size(9.dp).background(
+                    if (ui.online) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline,
+                    OpenCodeShape.circle,
+                )
+            )
+        }
+    }
+    settingsSection("preferences") {
+        SettingsRow("Оформление", Icons.Rounded.Edit, mobileThemes[settings.theme]) { open(SettingsPage.APPEARANCE) }
+        SettingsDivider(inset = true)
+        SettingsRow("Чаты", Icons.AutoMirrored.Rounded.List, "Ввод, сообщения и инструменты") { open(SettingsPage.SESSIONS) }
+    }
+    settingsSection("reset", footer = "Изменения сохраняются только на этом устройстве.") {
+        SettingsRow("Сбросить настройки", Icons.Rounded.Refresh, click = reset)
+    }
+    item("version") {
+        val context = LocalContext.current
+        val version = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
+        Text(
+            "Proteus · $version", style = OpenCodeTextStyles.footnote,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+        )
+    }
+}
+
+private fun LazyListScope.connectionSections(ui: ClientState) {
+    settingsSection("status", "Proteus Desktop") {
+        SettingsRowFrame { SettingsRowText("Соединение", ui.settingsConnectionLabel()) }
+        SettingsDivider()
+        SettingsRowFrame { SettingsRowText("Привязка", if (ui.paired) "Сохранена на телефоне" else "Нет") }
+        if (ui.online) {
+            SettingsDivider()
+            SettingsRowFrame { SettingsRowText("Доступно чатов", ui.chats.size.toString()) }
+        }
+    }
+    settingsSection("route", "Передача данных") {
+        SettingsRowFrame {
+            SettingsRowText(
+                "Подключение через iroh",
+                "Если прямая связь недоступна, устройства передают зашифрованные данные через ретранслятор.",
+            )
+        }
+        SettingsDivider()
+        SettingsRowFrame {
+            SettingsRowText(
+                "Фоновый режим",
+                "При сворачивании приложения телефон отключается. Задачи продолжают выполняться на компьютере.",
+            )
+        }
+    }
+}
+
+private fun LazyListScope.sessionsSections(settings: MobileSettings, update: (MobileSettings) -> Unit) {
+    settingsSection("composer", "Ввод", "По умолчанию Enter переносит строку.") {
+        SettingsToggleRow("Отправлять по Enter", settings.returnKeySends) { update(settings.copy(returnKeySends = it)) }
+    }
+    settingsSection("transcript", "Переписка") {
+        SettingsMenuRow("Вызовы инструментов", settings.tools, ToolVisibility.entries, { it.title }) {
+            update(settings.copy(tools = it))
+        }
+        SettingsDivider()
+        SettingsToggleRow("Отметки времени", settings.showTimestamps) { update(settings.copy(showTimestamps = it)) }
+        SettingsDivider()
+        SettingsToggleRow("Прокручивать к новым сообщениям", settings.autoScroll) { update(settings.copy(autoScroll = it)) }
+        SettingsDivider()
+        SettingsToggleRow("Не гасить экран во время ответа", settings.keepScreenOn) { update(settings.copy(keepScreenOn = it)) }
+    }
+    settingsSection("list", "Список чатов") {
+        SettingsToggleRow("Группировать по проектам", settings.groupByProject) { update(settings.copy(groupByProject = it)) }
+        if (!settings.groupByProject) {
+            SettingsDivider()
+            SettingsToggleRow("Значки проектов", settings.showProjectIcons) { update(settings.copy(showProjectIcons = it)) }
+        }
+    }
+}

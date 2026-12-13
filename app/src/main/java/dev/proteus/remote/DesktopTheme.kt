@@ -1,22 +1,17 @@
 package dev.proteus.remote
 
 import android.content.Context
-import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.unit.dp
-import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import kotlinx.serialization.json.*
 
@@ -91,69 +86,97 @@ internal fun desktopColors(source: String): Map<Appearance, ColorScheme> {
     }
 }
 
-internal val LocalOpenAppearance = staticCompositionLocalOf<() -> Unit> { {} }
+internal fun proteusVariant(id: String, dark: Boolean): Appearance? = when (id) {
+    GRAPHITE_ID -> if (dark) Appearance.GRAPHITE else Appearance.LIGHT
+    SLATE_ID -> if (dark) Appearance.SLATE else Appearance.LIGHT
+    else -> null
+}
+
+@Immutable
+internal data class SettingsColors(
+    val canvas: Color,
+    val card: Color,
+    val selection: Color,
+    val onSelection: Color,
+    val divider: Color,
+)
 
 @Composable
-internal fun DesktopTheme(content: @Composable () -> Unit) {
+internal fun DesktopTheme(ui: ClientState, content: @Composable () -> Unit) {
     val context = LocalContext.current
-    val preferences = remember { context.getSharedPreferences("appearance", Context.MODE_PRIVATE) }
-    var chosen by remember { mutableStateOf(Appearance.fromSetting(preferences.getString("palette", null))) }
-    var show by remember { mutableStateOf(false) }
+    val store = remember(context) {
+        MobileSettingsStore(context.getSharedPreferences("appearance", Context.MODE_PRIVATE))
+    }
+    var settings by remember(store) { mutableStateOf(store.read()) }
+    var show by rememberSaveable { mutableStateOf(false) }
     val resources = LocalResources.current
     val palettes = remember(resources) {
         resources.openRawResource(R.raw.proteus_themes).bufferedReader().use { desktopColors(it.readText()) }
     }
-    val dark = isSystemInDarkTheme()
-    val current = chosen.resolved(dark)
+    val dark = settings.mode.resolveIsDark(isSystemInDarkTheme())
+    val (scheme, groups) = remember(settings.theme, settings.highContrast, dark, palettes) {
+        val desktop = proteusVariant(settings.theme, dark)
+        if (desktop != null) {
+            val base = palettes.getValue(desktop)
+            val colors = if (settings.highContrast) {
+                base.copy(onSurfaceVariant = base.onSurface, outlineVariant = base.outline)
+            } else base
+            colors to SettingsColors(
+                colors.surfaceContainerLow, colors.surface, colors.primary, colors.onPrimary, colors.outlineVariant,
+            )
+        } else {
+            val theme = AppTheme.fromRawValue(settings.theme) ?: AppTheme.OpenCode
+            val colors = OpenCodeColors.resolve(theme, dark, settings.highContrast)
+            colors.toColorScheme() to SettingsColors(
+                colors.groupedCanvas, colors.groupedCard, colors.selection, colors.onSelection, colors.rowDivider,
+            )
+        }
+    }
     val view = LocalView.current
     SideEffect {
         (context as? MainActivity)?.let {
             WindowCompat.getInsetsController(it.window, view).apply {
-                isAppearanceLightStatusBars = current == Appearance.LIGHT
-                isAppearanceLightNavigationBars = current == Appearance.LIGHT
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
             }
         }
     }
-    val shape = RoundedCornerShape(10.dp)
-    MaterialTheme(
-        colorScheme = palettes.getValue(current),
-        shapes = Shapes(
-            extraSmall = RoundedCornerShape(6.dp), small = RoundedCornerShape(8.dp),
-            medium = shape, large = RoundedCornerShape(12.dp), extraLarge = RoundedCornerShape(16.dp),
-        ),
+    val keepAwake = settings.keepScreenOn && ui.online && ui.thread?.runId != null
+    DisposableEffect(view, keepAwake) {
+        val previous = view.keepScreenOn
+        if (keepAwake) view.keepScreenOn = true
+        onDispose { if (keepAwake) view.keepScreenOn = previous }
+    }
+    val density = LocalDensity.current
+    val scaled = remember(density, settings.textScale) {
+        Density(density.density, density.fontScale * settings.textScale.percent / 100f)
+    }
+    val focus = LocalFocusManager.current
+    val open = remember(focus) { { focus.clearFocus(); show = true } }
+    val update: (MobileSettings) -> Unit = remember(store) {
+        { next ->
+            if (settings != next) {
+                store.write(next)
+                settings = next
+            }
+        }
+    }
+    val group: (Boolean) -> Unit = remember(update) { { update(settings.copy(groupByProject = it)) } }
+    CompositionLocalProvider(
+        LocalSetGroupByProject provides group,
+        LocalDensity provides scaled,
+        LocalOpenSettings provides open,
+        LocalAppSettings provides settings,
     ) {
-        CompositionLocalProvider(LocalOpenAppearance provides { show = true }) { content() }
-        if (show) {
-            AlertDialog(
-                onDismissRequest = { show = false }, title = { Text("Тема") },
-                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                text = {
-                    Column {
-                        Appearance.entries.forEach { item ->
-                            val colors = palettes.getValue(item.resolved(dark))
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                                    .selectable(chosen == item, role = Role.RadioButton) {
-                                        chosen = item
-                                        preferences.edit { putString("palette", item.name) }
-                                        show = false
-                                    },
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                RadioButton(selected = chosen == item, onClick = null)
-                                Spacer(Modifier.width(12.dp))
-                                Text(item.label, Modifier.weight(1f))
-                                Row(Modifier.background(colors.surface, shape).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    listOf(colors.primary, colors.secondary, colors.tertiary).forEach {
-                                        Box(Modifier.size(9.dp).background(it, RoundedCornerShape(2.dp)))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = { TextButton({ show = false }) { Text("Закрыть") } },
-            )
+        MaterialTheme(colorScheme = scheme, shapes = OpenCodeShapes, typography = OpenCodeTypography) {
+            content()
+            if (show) {
+                SettingsView(
+                    ui, settings, groups, palettes, dark,
+                    update = update,
+                    dismiss = { show = false },
+                )
+            }
         }
     }
 }

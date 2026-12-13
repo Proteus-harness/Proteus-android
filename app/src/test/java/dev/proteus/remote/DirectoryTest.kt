@@ -30,4 +30,35 @@ class DirectoryTest {
         assertEquals(4, answered.groups.values.flatten().size)
         assertTrue(Directory(rows, "ничего", ChatFilter.RUNNING).groups.isEmpty())
     }
+
+    @Test fun projectScopeKeepsIdentityAcrossSearchAndIgnoresAStaleProject() {
+        val one = Directory(rows, "сборка", ChatFilter.ALL, "1")
+        assertEquals("1", one.project?.project)
+        assertEquals(listOf("d"), one.recent.map { it.id })
+        assertEquals(1, one.pending)
+        assertEquals(0, one.running)
+        val noHits = Directory(rows, "нет", ChatFilter.ALL, "1")
+        assertEquals("1", noHits.project?.project)
+        assertTrue(noHits.recent.isEmpty())
+        val removed = Directory(rows, "", ChatFilter.ALL, "gone")
+        assertNull(removed.project)
+        assertEquals(listOf("c", "b", "d", "a"), removed.recent.map { it.id })
+    }
+
+    @Test fun projectPreviewDoesNotHideSearchResultsOrActionQueues() {
+        val many = List(8) { rows.first().copy(id = it.toString(), updated = it.toLong()) }
+        val overview = Directory(many, "", ChatFilter.ALL)
+        assertEquals(listOf("7", "6", "5"), overview.groups.getValue("1").take(overview.previewLimit).map { it.id })
+        for (directory in listOf(
+            Directory(many, "", ChatFilter.PENDING),
+            Directory(many, "ALPHA", ChatFilter.ALL),
+            Directory(many, "", ChatFilter.ALL, "1"),
+        )) assertEquals(8, directory.groups.getValue("1").take(directory.previewLimit).size)
+    }
+
+    @Test fun unnamedChatsRemainSearchableByTheirDisplayedLabel() {
+        val unnamed = rows.first().copy(title = "", workspace = "", project = null)
+        assertEquals(listOf(unnamed), Directory(listOf(unnamed), "новый чат", ChatFilter.ALL).recent)
+        assertEquals(listOf(unnamed), Directory(listOf(unnamed), "без проекта", ChatFilter.ALL).recent)
+    }
 }

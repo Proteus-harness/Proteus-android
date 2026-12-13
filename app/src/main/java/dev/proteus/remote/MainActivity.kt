@@ -59,13 +59,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun Proteus(client: ClientSession) {
     val ui by client.state.collectAsStateWithLifecycle()
-    DesktopTheme {
+    DesktopTheme(ui) {
         Surface(Modifier.fillMaxSize()) {
             Box(
                 Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
                 contentAlignment = Alignment.TopCenter,
             ) {
-                Column(Modifier.widthIn(max = 800.dp).fillMaxSize()) {
+                val workspace = ui.phase == Phase.READY || ui.phase == Phase.CONNECTING || ui.phase == Phase.RECONNECTING
+                Column((if (workspace) Modifier else Modifier.widthIn(max = 800.dp)).fillMaxSize()) {
                     if (ui.prompt == null || !ui.online) {
                         ui.notice?.let { Notice(it) { client.notice(null) } }
                     }

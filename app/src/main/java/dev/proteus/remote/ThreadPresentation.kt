@@ -1,5 +1,9 @@
 package dev.proteus.remote
 
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -8,7 +12,9 @@ import kotlinx.serialization.json.JsonPrimitive
 /** The first row in the reversed list always represents the end of the thread.
  * Compose keeps the first visible key and its offset on a new snapshot. At the
  * end that key must never move. In history it belongs to the message being read. */
-internal data class TranscriptRow(val key: String, val message: Message?)
+internal data class TranscriptRow(
+    val key: String, val message: Message?, val steps: List<Message> = emptyList(),
+)
 
 internal fun transcriptRows(messages: List<Message>): List<TranscriptRow> {
     val occurrences = mutableMapOf<String, Int>()
@@ -131,4 +137,95 @@ internal fun Message.detailText(): String {
         else -> return text
     }
     return text.substringBeforeLast(" · ") + " · " + status
+}
+
+// Preserve remote order and stable identifiers when the desktop moves its 100-row window.
+// Questions remain visible independently of the preference for activity summaries.
+internal fun threadRows(messages: List<Message>, tools: ToolVisibility, follow: Boolean): List<TranscriptRow> {
+    val raw = transcriptRows(messages)
+    val grouped = buildList {
+        val steps = mutableListOf<TranscriptRow>()
+        fun flush() {
+            if (steps.isNotEmpty()) {
+                val first = steps.first()
+                add(first.copy(key = "tools:" + first.key, steps = steps.mapNotNull { it.message }))
+                steps.clear()
+            }
+        }
+        for (row in raw.asReversed()) {
+            val message = row.message
+            val groupable = message?.role == "tool" &&
+                message.toolName != QUESTION_TOOL && !message.text.startsWith(QUESTION_TOOL + " · ")
+            if (groupable) {
+                if (tools != ToolVisibility.HIDDEN) steps.add(row)
+            } else {
+                flush()
+                add(row)
+            }
+        }
+        flush()
+    }
+    return if (follow) grouped.asReversed() else grouped
+}
+
+internal val Message.stepStatus get() = toolStatus ?: text.substringAfterLast(" · ", "")
+internal val Message.stepFailed get() = stepStatus in setOf("failed", "error", "denied", "blocked")
+
+internal fun Message.stepLabel(): String {
+    val name = toolName ?: text.substringBeforeLast(" · ")
+    return when (name) {
+        "shell", "exec_command" -> "Команда"
+        "write_stdin" -> "Ввод в терминал"
+        "read_file", "read" -> "Чтение файла"
+        "read_many_files" -> "Чтение файлов"
+        "search", "grep", "find_files", "glob" -> "Поиск"
+        "list_dir" -> "Список файлов"
+        "apply_patch", "edit", "patch" -> "Изменение файлов"
+        "write_file", "write" -> "Запись файла"
+        "git_status" -> "Состояние Git"
+        "git_diff" -> "Изменения Git"
+        "update_plan" -> "Обновление плана"
+        "web_fetch" -> "Загрузка страницы"
+        "spawn_agent", "task" -> "Запуск агента"
+        else -> name
+    }
+}
+
+internal fun List<Message>.activityLabel(): String {
+    val active = lastOrNull { it.streaming || it.stepStatus in setOf("running", "pending", "waiting_approval") }
+    if (active != null) return active.stepLabel() + "…"
+    val count = size
+    val noun = when {
+        count % 100 in 11..14 -> "действий"
+        count % 10 == 1 -> "действие"
+        count % 10 in 2..4 -> "действия"
+        else -> "действий"
+    }
+    val title = if (count == 1) first().stepLabel() else "$count $noun"
+    return if (any { it.stepFailed }) "$title · есть ошибки" else title
+}
+
+// OpenCode TranscriptTimeStamps: centre the date when a new day opens, then
+// show just the time on a return after an hour. No local clock substitutions.
+internal fun threadTimestamps(messages: List<Message>, zone: ZoneId): Map<Message, String> {
+    val date = DateTimeFormatter.ofPattern("d MMMM, HH:mm", Locale.forLanguageTag("ru"))
+    val time = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+    var last: Long? = null
+    var lastDay: java.time.LocalDate? = null
+    return buildMap {
+        for (message in messages) {
+            val ms = message.timestampMs ?: continue
+            if (message.role == "user") {
+                val local = Instant.ofEpochMilli(ms).atZone(zone)
+                val previous = last
+                if (lastDay != local.toLocalDate()) {
+                    put(message, date.format(local))
+                } else if (previous != null && ms - previous >= 3_600_000L) {
+                    put(message, time.format(local))
+                }
+                lastDay = local.toLocalDate()
+            }
+            last = ms
+        }
+    }
 }

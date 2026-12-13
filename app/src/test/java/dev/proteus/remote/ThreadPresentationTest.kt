@@ -100,7 +100,10 @@ class ThreadPresentationTest {
         for (height in listOf(96, 120, 160, 179, 180, 220, 280, 319, 320, 440, 800)) {
             val layout = ThreadLayout(height)
             val status = if (layout.inlineStop) 0 else 48
-            val composer = 56 + 24 * (layout.composerLines - 1) + 2 * layout.composerPaddingDp
+            val field = 24 * layout.composerLines
+            // 70 dp reserves the top inset, row gap and controls of the expanded dock.
+            val dock = if (layout.inlineStop) 48 else field + 70
+            val composer = dock + 8 + 2 * layout.composerPaddingDp
             assertTrue("answer at $height dp", status + layout.pendingHeightDp < height)
             assertTrue("send at $height dp", status + composer < height)
             if (height < 180) {
@@ -108,5 +111,42 @@ class ThreadPresentationTest {
                 assertEquals(1, layout.composerLines)
             }
         }
+    }
+
+    @Test fun groupingKeepsActionsInServiceOrderAndQuestionsOutsideTheFold() {
+        val first = Message("tool", "tool", "read_file · done", false)
+        val last = first.copy(text = "apply_patch · failed")
+        val question = first.copy(text = "request_user_input · waiting_input")
+        val input = listOf(message(0), first, last, question, first, message(1))
+        val compact = threadRows(input, ToolVisibility.COMPACT, follow = false)
+        assertEquals(listOf(first, last), compact[1].steps)
+        assertTrue(compact[1].steps.activityLabel().contains("ошибки"))
+        assertEquals(question, compact[2].message)
+        assertEquals(compact.size, compact.map { it.key }.distinct().size)
+        assertEquals(compact.reversed(), threadRows(input, ToolVisibility.EXPANDED, follow = true))
+        val hidden = threadRows(input, ToolVisibility.HIDDEN, follow = true)
+        assertEquals(listOf(message(1), question, message(0)), hidden.mapNotNull { it.message })
+    }
+
+    @Test fun actionCaptionUsesStructuredFieldsAndPreservesLegacyMessages() {
+        val tool = Message("1", "tool", "opaque", false, toolName = "exec_command", toolStatus = "running")
+        assertEquals("Команда…", listOf(tool).activityLabel())
+        val old = Message("2", "tool", "read_file · done", false)
+        assertEquals("Чтение файла", listOf(old).activityLabel())
+        assertEquals("11 действий", List(11) { old }.activityLabel())
+        assertEquals("22 действия", List(22) { old }.activityLabel())
+    }
+
+    @Test fun timestampsReturnAfterAnHourOfInactivityOrOnTheNextDay() {
+        val user = message(12).copy(role = "user", timestampMs = 0)
+        val answer = message(13).copy(timestampMs = 30 * 60_000L)
+        val next = user.copy(id = "14", timestampMs = 60 * 60_000L)
+        val afterPause = user.copy(id = "15", timestampMs = 120 * 60_000L)
+        val tomorrow = user.copy(id = "16", timestampMs = 24 * 60 * 60_000L)
+        val missing = user.copy(id = "17", timestampMs = null)
+        val stamps = threadTimestamps(listOf(user, answer, next, afterPause, tomorrow, missing), java.time.ZoneOffset.UTC)
+        assertEquals(setOf(user, afterPause, tomorrow), stamps.keys)
+        assertEquals("02:00", stamps[afterPause])
+        assertTrue(stamps.getValue(tomorrow).endsWith("00:00"))
     }
 }
