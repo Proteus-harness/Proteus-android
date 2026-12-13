@@ -47,7 +47,7 @@ internal fun QueueShortcut(queue: ChatFilter, count: Int, current: Boolean, choo
     val colors = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 10.dp).clip(RowShape)
-            .background(if (current) colors.onSurface.copy(alpha = 0.14f) else Color.Transparent)
+            .background(if (current) colors.surfaceContainerHigh else Color.Transparent)
             .clickable(role = Role.Button, onClick = choose).semantics { selected = current }
             .heightIn(min = 48.dp).padding(start = 10.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -139,7 +139,7 @@ internal fun SessionCell(chat: ChatSummary, current: Boolean, group: ChatSummary
     Row(
         Modifier.fillMaxWidth().projectRail(group?.let { projectTint(it) })
             .padding(start = if (group == null) 10.dp else 35.dp, end = 10.dp)
-            .clip(RowShape).background(if (current) colors.onSurface.copy(alpha = 0.14f) else Color.Transparent)
+            .clip(RowShape).background(if (current) colors.surfaceContainerHigh else Color.Transparent)
             .clickable(role = Role.Button, onClick = select)
             .semantics {
                 selected = current

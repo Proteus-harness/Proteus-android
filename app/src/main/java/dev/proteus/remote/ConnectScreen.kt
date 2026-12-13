@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
@@ -97,10 +98,10 @@ fun ConnectScreen(ui: ClientState, client: ClientSession) {
         if (peer != null) {
             PairingActionButton(client::dismissInvitation, colors.surfaceContainerHighest, colors.onSurface,
                 border = BorderStroke(1.dp, colors.outlineVariant)) { Text("Отмена", style = PairingActionLabel) }
-            PairingActionButton(client::pair, colors.onSurface, colors.surface) { Text("Подключить", style = PairingActionLabel) }
+            PairingActionButton(client::pair, colors.primary, colors.onPrimary) { Text("Подключить", style = PairingActionLabel) }
         } else {
             TextButton(onClick = { manual = true }, modifier = Modifier.fillMaxWidth()) {
-                Text("Ввести вручную", color = colors.onSurface, style = PairingActionLabel)
+                Text("Ввести вручную", color = colors.secondary, style = PairingActionLabel)
             }
             PairingActionButton(
                 onClick = {
@@ -110,7 +111,7 @@ fun ConnectScreen(ui: ClientState, client: ClientSession) {
                     }.getOrNull()
                     if (text.isNullOrBlank()) manual = true else client.review(text)
                 },
-                container = colors.surfaceContainerHighest, content = colors.onSurface,
+                container = colors.surfaceContainerHigh, content = colors.onSurface,
                 border = BorderStroke(1.dp, colors.outlineVariant),
             ) {
                 Icon(painterResource(R.drawable.ic_clipboard), null, Modifier.size(18.dp))
@@ -124,7 +125,7 @@ fun ConnectScreen(ui: ClientState, client: ClientSession) {
                         scanner = true
                     } else permission.launch(Manifest.permission.CAMERA)
                 },
-                container = colors.onSurface, content = colors.surface,
+                container = colors.primary, content = colors.onPrimary,
             ) {
                 Icon(painterResource(R.drawable.ic_scan), null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
@@ -164,7 +165,7 @@ fun OfflineScreen(client: ClientSession) {
         description = "Проверьте, открыт ли Proteus Desktop и включён ли удалённый доступ.",
     ) {
         TextButton({ confirm = true }, modifier = Modifier.fillMaxWidth()) { Text("Забыть компьютер", color = MaterialTheme.colorScheme.error) }
-        PairingActionButton(client::retry, MaterialTheme.colorScheme.onSurface, MaterialTheme.colorScheme.surface) {
+        PairingActionButton(client::retry, MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.onPrimary) {
             Text("Подключиться", style = PairingActionLabel)
         }
     }
@@ -194,7 +195,8 @@ private fun Intro(
         val roomy = maxWidth >= 600.dp && maxHeight >= 480.dp
         val flowing = LocalDensity.current.fontScale > 1.5f || maxHeight < 480.dp
         Column(Modifier.fillMaxSize()) {
-            Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                .heightIn(min = 56.dp), contentAlignment = Alignment.Center) {
                 Text(
                     title, style = OpenCodeTextStyles.headline, textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 52.dp).semantics { heading() },
@@ -217,7 +219,7 @@ private fun Intro(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Brand(36.dp)
+                            Brand(30.dp)
                             Text("Proteus", style = OpenCodeTextStyles.largeTitle, fontWeight = FontWeight.Bold)
                         }
                         Text(description, style = OpenCodeTextStyles.body, color = MaterialTheme.colorScheme.onSurfaceVariant)

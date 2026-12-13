@@ -148,7 +148,8 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
     }
 
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 4.dp).heightIn(min = 64.dp),
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .padding(horizontal = 4.dp).heightIn(min = 56.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(48.dp)) {
@@ -167,6 +168,7 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
         }
         Column(
             Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
                 .clickable(role = Role.Button, onClickLabel = "Сведения о чате") { info = true }
                 .testTag("session-title").heightIn(min = 48.dp).padding(horizontal = 8.dp, vertical = 3.dp),
             verticalArrangement = Arrangement.Center,

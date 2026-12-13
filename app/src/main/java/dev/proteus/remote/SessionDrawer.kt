@@ -197,7 +197,8 @@ private fun DrawerHeader(
     val colors = MaterialTheme.colorScheme
     var menu by remember { mutableStateOf(false) }
     Box(
-        Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
+        Modifier.fillMaxWidth().background(colors.surfaceContainerLowest)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         contentAlignment = Alignment.CenterEnd,
     ) {
         if (!searching) Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 60.dp)) {
@@ -206,10 +207,10 @@ private fun DrawerHeader(
                     .clickable(role = Role.Button, onClickLabel = "Соединение и вид списка") { menu = true },
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
-                Brand(25.dp)
+                Brand(21.dp)
                 Text(
                     "Proteus", Modifier.weight(1f, fill = false),
-                    style = OpenCodeTextStyles.title1, fontWeight = FontWeight.Bold,
+                    style = OpenCodeTextStyles.title3, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(18.dp))

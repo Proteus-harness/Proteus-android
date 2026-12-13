@@ -61,21 +61,12 @@ object OpenCodeTextStyles {
         letterSpacing = if (tracking == 0.0) TextUnit.Unspecified else tracking.sp,
     )
 
-    // The desktop scale (13/14/16/20 px at weights 440/530/670) stretched for a phone held
-    // closer than a monitor: body text one step up (15 sp), titles medium-weight and tightly
-    // tracked like the desktop's `text-16/20-medium`. Everything stays in sp, so font scaling works.
-
-    /** `.largeTitle`: 28/34 medium. */
-    val largeTitle = style(28, 34, FontWeight.Medium, -0.4)
-    /** `.title` (title1): 24/30 medium. */
-    val title1 = style(24, 30, FontWeight.Medium, -0.32)
-    /** `.title2`: 20/26 medium (desktop `text-20-medium`). */
-    val title2 = style(20, 26, FontWeight.Medium, -0.32)
-    /** `.title3`: 18/24 medium. */
-    val title3 = style(18, 24, FontWeight.Medium, -0.16)
-    /** `.headline`: 16/22 medium (desktop `text-16-medium`). */
-    val headline = style(16, 22, FontWeight.Medium, -0.16)
-    /** `.body`: 15/23 (desktop markdown 14 px / 160 %). */
+    // Compact headings leave room for the message and project on narrow screens.
+    val largeTitle = style(24, 30, FontWeight.SemiBold, -0.32)
+    val title1 = style(21, 27, FontWeight.SemiBold, -0.24)
+    val title2 = style(19, 25, FontWeight.SemiBold, -0.16)
+    val title3 = style(17, 23, FontWeight.Medium)
+    val headline = style(16, 22, FontWeight.Medium)
     val body = style(15, 23)
     /** `.callout`: 15/21. */
     val callout = style(15, 21)

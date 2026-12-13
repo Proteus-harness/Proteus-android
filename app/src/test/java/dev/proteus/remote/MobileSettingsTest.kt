@@ -6,10 +6,11 @@ import org.junit.Test
 
 class MobileSettingsTest {
     @Test
-    fun defaultsFollowSystemWithOpenCodeWhileOldDesktopChoicesStayIntact() {
+    fun defaultIsDesktopGraphiteAndExplicitChoicesStayIntact() {
         val settings = MobileSettings.read(emptyMap<String, Any>())
-        assertEquals("oc-2", settings.theme)
-        assertFalse(settings.mode.resolveIsDark(false))
+        assertEquals(GRAPHITE_ID, settings.theme)
+        assertEquals(GRAPHITE_ID, mobileThemes.keys.first())
+        assertTrue(settings.mode.resolveIsDark(false))
         assertTrue(settings.mode.resolveIsDark(true))
         assertFalse(settings.returnKeySends)
         assertTrue(settings.autoScroll)
@@ -46,7 +47,7 @@ class MobileSettingsTest {
         )
         assertEquals(
             changed.copy(
-                theme = AppTheme.OpenCode.id, mode = AppearanceColorScheme.System,
+                theme = GRAPHITE_ID, mode = AppearanceColorScheme.Dark,
                 tools = ToolVisibility.COMPACT, textScale = TextScale.NORMAL,
             ),
             MobileSettings.read(edited),

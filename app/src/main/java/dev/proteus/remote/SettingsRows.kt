@@ -1,7 +1,6 @@
 // Adapted from anomalyco/opencode-mobile, android/feature/settings/SettingsRows.kt (MIT).
 package dev.proteus.remote
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -46,7 +45,7 @@ internal fun LazyListScope.settingsSection(
             }
             Surface(
                 color = LocalSettingsColors.current.card, contentColor = MaterialTheme.colorScheme.onSurface,
-                shape = OpenCodeShape.card, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                shape = OpenCodeShape.card,
                 modifier = Modifier.fillMaxWidth(),
             ) { Column(content = rows) }
             if (footer != null) {
@@ -70,8 +69,8 @@ internal fun SettingsDivider(inset: Boolean = false) {
 @Composable
 internal fun SettingsRowFrame(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
     Row(
-        modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically, content = content,
     )
 }

@@ -17,7 +17,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -114,28 +113,18 @@ internal fun SettingsPageScaffold(
     aboveList: (@Composable () -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
-    val canvas = LocalSettingsColors.current.canvas
-    val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Column(
-        Modifier.widthIn(max = 720.dp).fillMaxSize().semantics { paneTitle = title }
-            .nestedScroll(scroll.nestedScrollConnection),
+        Modifier.widthIn(max = 720.dp).fillMaxSize().semantics { paneTitle = title },
     ) {
-        val barColors = TopAppBarDefaults.topAppBarColors(containerColor = canvas, scrolledContainerColor = canvas)
-        val pageHeading = @Composable { Text(title, Modifier.semantics { heading() }) }
-        val navigation = @Composable {
+        Row(
+            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                .heightIn(min = 56.dp).padding(start = 4.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             IconButton(onClick = back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Назад") }
+            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
         }
-        if (aboveList == null) {
-            LargeTopAppBar(
-                title = pageHeading, navigationIcon = navigation, colors = barColors,
-                windowInsets = WindowInsets(0), scrollBehavior = scroll,
-            )
-        } else {
-            CenterAlignedTopAppBar(
-                title = pageHeading, navigationIcon = navigation, colors = barColors, windowInsets = WindowInsets(0),
-            )
-            aboveList()
-        }
+        aboveList?.invoke()
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(bottom = 24.dp), content = content,
         )

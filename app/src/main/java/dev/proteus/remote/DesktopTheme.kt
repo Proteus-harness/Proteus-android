@@ -76,7 +76,7 @@ internal fun desktopColors(source: String): Map<Appearance, ColorScheme> {
             surfaceContainerLowest = color("title_bar.background"),
             surfaceContainerLow = panel, surfaceContainer = muted,
             surfaceContainerHigh = button,
-            surfaceContainerHighest = if (dark) color("input.background") else button,
+            surfaceContainerHighest = color("input.background"),
             surfaceVariant = muted, onSurfaceVariant = color("muted.foreground"),
             outline = color("muted.foreground"), outlineVariant = color("border"),
             error = if (dark) Color(0xFFFF8987) else Color(0xFFB3261E),
@@ -122,7 +122,7 @@ internal fun DesktopTheme(ui: ClientState, content: @Composable () -> Unit) {
                 base.copy(onSurfaceVariant = base.onSurface, outlineVariant = base.outline)
             } else base
             colors to SettingsColors(
-                colors.surfaceContainerLow, colors.surface, colors.primary, colors.onPrimary, colors.outlineVariant,
+                colors.surface, colors.surfaceContainer, colors.primary, colors.onPrimary, colors.outlineVariant,
             )
         } else {
             val theme = AppTheme.fromRawValue(settings.theme) ?: AppTheme.OpenCode

@@ -19,7 +19,6 @@ internal const val SLATE_ID = "proteus-slate"
 
 // Stable IDs are independent of the labels in the picker.
 internal val mobileThemes = buildMap {
-    put(AppTheme.OpenCode.id, AppTheme.OpenCode.title)
     put(GRAPHITE_ID, "Proteus Graphite")
     put(SLATE_ID, "Proteus Slate")
     AppTheme.entries.forEach { put(it.id, it.title) }
@@ -35,8 +34,8 @@ internal fun themesMatching(query: String): Map<String, String> {
 /** Only device preferences. No server address, credentials, messages or draft state. */
 @Immutable
 internal data class MobileSettings(
-    val theme: String = AppTheme.OpenCode.id,
-    val mode: AppearanceColorScheme = AppearanceColorScheme.System,
+    val theme: String = GRAPHITE_ID,
+    val mode: AppearanceColorScheme = AppearanceColorScheme.Dark,
     val textScale: TextScale = TextScale.NORMAL,
     val highContrast: Boolean = false,
     val returnKeySends: Boolean = false,
