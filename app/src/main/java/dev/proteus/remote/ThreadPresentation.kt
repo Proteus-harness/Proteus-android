@@ -33,6 +33,9 @@ internal fun transcriptRows(messages: List<Message>): List<TranscriptRow> {
 internal data class ThreadLayout(val heightDp: Int) {
     val compact get() = heightDp < 320
     val inlineStop get() = heightDp < 180
+    // Keep model and reasoning one tap away, even before the first keystroke.
+    // 48 dp controls, 8 dp above the text, 4 dp between rows.
+    val composerReserveDp get() = if (inlineStop) 0 else 60
     val composerPaddingDp get() = if (compact) 4 else 8
     val composerLines get() = when {
         heightDp < 220 -> 1

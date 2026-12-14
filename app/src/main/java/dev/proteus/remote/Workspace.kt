@@ -29,7 +29,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -41,14 +40,12 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun Workspace(ui: ClientState, client: ClientSession) {
-    var confirm by rememberSaveable { mutableStateOf(false) }
     var sidebar by rememberSaveable { mutableStateOf(true) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val listState = rememberLazyListState()
     val selected = ui.selected
-    if (confirm) ForgetDialog(client) { confirm = false }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // The keyboard shrinks the safe drawing area, not the window. Replacing
@@ -77,7 +74,6 @@ fun Workspace(ui: ClientState, client: ClientSession) {
                 ui = ui, listState = listState, showing = showing,
                 select = { id -> close(); client.select(id) },
                 create = { project -> client.create(project); close() },
-                disconnect = client::disconnect, forget = { confirm = true },
             )
         }
         val detail = @Composable {
@@ -168,12 +164,20 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
         }
         Column(
             Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
-                .background(MaterialTheme.colorScheme.surfaceContainerLow)
                 .clickable(role = Role.Button, onClickLabel = "Сведения о чате") { info = true }
                 .testTag("session-title").heightIn(min = 48.dp).padding(horizontal = 8.dp, vertical = 3.dp),
             verticalArrangement = Arrangement.Center,
         ) {
-            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Icon(
+                    Icons.Rounded.KeyboardArrowDown, null, Modifier.padding(start = 4.dp).size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             val subtitle = if (ui.online) project else ui.connectionLabel()
             if (subtitle != null) Text(
                 subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -186,19 +190,9 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(
-                    text = { Text("Сведения о чате") }, leadingIcon = { Icon(Icons.Rounded.Info, null) },
-                    onClick = { menu = false; info = true },
-                )
-                DropdownMenuItem(
-                    text = { Text("Скопировать ID чата") },
-                    leadingIcon = { Icon(painterResource(R.drawable.ic_clipboard), null, Modifier.size(22.dp)) },
-                    onClick = { menu = false; copyId() },
-                )
-                DropdownMenuItem(
                     text = { Text("Обновить чат") }, leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
                     enabled = ui.online && ui.sending == null, onClick = { menu = false; client.refresh() },
                 )
-                HorizontalDivider()
                 DropdownMenuItem(
                     text = { Text("Настройки") }, leadingIcon = { Icon(Icons.Rounded.Settings, null) },
                     onClick = { menu = false; settings() },

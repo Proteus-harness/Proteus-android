@@ -48,8 +48,6 @@ internal fun SessionDrawer(
     showing: Boolean,
     select: (String) -> Unit,
     create: (String?) -> Unit,
-    disconnect: () -> Unit,
-    forget: () -> Unit,
 ) {
     val grouped = LocalAppSettings.current.groupByProject
     val setGrouped = LocalSetGroupByProject.current
@@ -98,10 +96,9 @@ internal fun SessionDrawer(
     }
     Column(Modifier.fillMaxSize().background(colors.surfaceContainerLow)) {
         DrawerHeader(
-            ui = ui, grouped = grouped, changeGrouping = { setGrouped(it); scopeProject(null) },
+            grouped = grouped, changeGrouping = { setGrouped(it); scopeProject(null) },
             searching = searching, query = search, changeQuery = { search = it; top() },
             beginSearch = { filter = ChatFilter.ALL; searching = true; top() }, endSearch = ::endSearch,
-            disconnect = disconnect, forget = forget,
         )
         if (!ui.online || !ui.fresh) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (ui.chats.isEmpty() && !ui.online) {
@@ -118,11 +115,14 @@ internal fun SessionDrawer(
                     toggle = { scopeProject(null) }, create = { create(scoped.project) },
                 )
             }
-            if (!searching) {
-                for (queue in listOf(ChatFilter.PENDING, ChatFilter.RUNNING)) {
-                    val count = directory.count(queue)
-                    if (count > 0) item(key = "queue:$queue") {
-                        QueueShortcut(queue, count, directory.visible == queue) { chooseFilter(queue) }
+            if (!searching && (directory.pending > 0 || directory.running > 0)) {
+                item(key = "queues") {
+                    // Allow large system fonts to wrap without shrinking the tap targets.
+                    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
+                        for (queue in listOf(ChatFilter.PENDING, ChatFilter.RUNNING)) {
+                            val count = directory.count(queue)
+                            if (count > 0) QueueShortcut(queue, count, directory.visible == queue) { chooseFilter(queue) }
+                        }
                     }
                 }
             }
@@ -170,12 +170,11 @@ internal fun SessionDrawer(
         }
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
         ) {
-            DrawerNewSessionButton(showing && ui.actionable, ui.sending == Action.CREATE, Modifier.weight(4f, fill = false)) {
+            DrawerNewSessionButton(showing && ui.actionable, ui.sending == Action.CREATE, Modifier.weight(1f, fill = false)) {
                 create(directory.project?.project)
             }
-            Spacer(Modifier.weight(1f))
             IconButton(
                 onClick = { focus.clearFocus(); settings() },
                 modifier = Modifier.testTag("drawer-settings"),
@@ -186,11 +185,9 @@ internal fun SessionDrawer(
 
 @Composable
 private fun DrawerHeader(
-    ui: ClientState,
     grouped: Boolean, changeGrouping: (Boolean) -> Unit,
     searching: Boolean, query: String, changeQuery: (String) -> Unit,
     beginSearch: () -> Unit, endSearch: () -> Unit,
-    disconnect: () -> Unit, forget: () -> Unit,
 ) {
     val focus = LocalFocusManager.current
     val request = remember { FocusRequester() }
@@ -204,7 +201,7 @@ private fun DrawerHeader(
         if (!searching) Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 60.dp)) {
             Row(
                 Modifier.heightIn(min = 48.dp).clip(MaterialTheme.shapes.small)
-                    .clickable(role = Role.Button, onClickLabel = "Соединение и вид списка") { menu = true },
+                    .clickable(role = Role.Button, onClickLabel = "Вид списка чатов") { menu = true },
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 Brand(21.dp)
@@ -216,11 +213,6 @@ private fun DrawerHeader(
                 Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(18.dp))
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                Text(
-                    ui.connectionLabel(), Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                )
-                HorizontalDivider()
                 listOf(true to "По проектам", false to "Недавние").forEach { (mode, label) ->
                     DropdownMenuItem(
                         text = { Text(label) },
@@ -228,15 +220,6 @@ private fun DrawerHeader(
                         onClick = { menu = false; changeGrouping(mode) },
                     )
                 }
-                HorizontalDivider()
-                DropdownMenuItem(
-                    text = { Text("Отключиться") }, onClick = { menu = false; disconnect() },
-                    enabled = ui.sending == null,
-                )
-                DropdownMenuItem(
-                    text = { Text("Забыть компьютер", color = colors.error) },
-                    onClick = { menu = false; forget() }, enabled = ui.paired && ui.sending == null,
-                )
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

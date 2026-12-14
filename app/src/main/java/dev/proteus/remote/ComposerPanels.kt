@@ -57,7 +57,12 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-internal enum class ComposerPanel { ATTACHMENTS, OPTIONS, CONFIRM }
+internal enum class ComposerPanel(val settingId: String? = null) {
+    ATTACHMENTS, MODEL(ComposerChoices.MODEL), EFFORT(ComposerChoices.EFFORT), CONFIRM;
+
+    // A refresh may remove an option. Never substitute another field under a tap.
+    fun setting(options: List<SessionSetting>) = options.firstOrNull { it.id == settingId && it.options.isNotEmpty() }
+}
 
 // Only display names are localized. Option values belong to the desktop and
 // must round-trip exactly, including opaque IDs and the empty default value.
@@ -228,43 +233,41 @@ private fun AttachmentChip(file: Attachment, removable: Boolean, client: ClientS
 }
 
 @Composable
-internal fun ChatOptionsButton(ui: ClientState, open: () -> Unit) {
+internal fun ChatOptionsButtons(ui: ClientState, open: (ComposerPanel) -> Unit) {
     val status = ui.optionsStatus
     if (status == OptionsStatus.UNSUPPORTED) return
     val fields = remember(ui.options) { ComposerChoices.fields(ui.options) }
     val waiting = status == OptionsStatus.LOADING || ui.sending == Action.SET_OPTION
     if (fields.isEmpty() && status != OptionsStatus.ERROR && !waiting) return
-    val model = fields.firstOrNull { it.id == ComposerChoices.MODEL }
-    val effort = fields.firstOrNull { it.id == ComposerChoices.EFFORT }
-    val label = model?.let(ComposerChoices::current) ?: effort?.let(ComposerChoices::current) ?: "Модель"
-    val spoken = if (status == OptionsStatus.ERROR) "Не удалось загрузить настройки чата"
-        else fields.joinToString(". ") { ComposerChoices.title(it.id) + ", " + ComposerChoices.current(it) }
     val colors = MaterialTheme.colorScheme
     val enabled = ui.idle && !waiting
-    // OpenCode OnePickerChip: model, dimmer level and chevron in one target.
-    Row(
-        Modifier.heightIn(min = 48.dp).clip(MaterialTheme.shapes.small)
-            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Настройки чата", onClick = open)
-            .semantics { contentDescription = spoken }
-            .padding(horizontal = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            label, Modifier.weight(1.45f, fill = false), color = if (enabled) colors.onSurface else colors.onSurfaceVariant,
-            style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
-        if (effort != null && model != null) {
-            Text(
-                ComposerChoices.current(effort), Modifier.weight(1f, fill = false),
-                style = MaterialTheme.typography.bodyMedium, color = colors.onSurface.copy(alpha = 0.55f),
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-        }
-        when {
-            waiting -> CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp)
-            status == OptionsStatus.ERROR -> Icon(Icons.Rounded.Warning, null, Modifier.size(15.dp), colors.error)
-            else -> Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(16.dp), colors.onSurfaceVariant)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        for (field in fields.ifEmpty { listOf(null) }) {
+            val effort = field?.id == ComposerChoices.EFFORT
+            val panel = if (effort) ComposerPanel.EFFORT else ComposerPanel.MODEL
+            val label = field?.let(ComposerChoices::current) ?: "Модель"
+            val title = ComposerChoices.title(field?.id ?: ComposerChoices.MODEL)
+            val spoken = if (status == OptionsStatus.ERROR) "Не удалось загрузить настройки чата"
+                else "$title, $label"
+            Row(
+                Modifier.weight(1f, fill = false).sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .clickable(enabled = enabled, role = Role.Button, onClickLabel = title) { open(panel) }
+                    .semantics { contentDescription = spoken }.padding(horizontal = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    label, Modifier.weight(1f, fill = false),
+                    color = if (enabled && !effort) colors.onSurface else colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                when {
+                    waiting && !effort -> CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp)
+                    status == OptionsStatus.ERROR -> Icon(Icons.Rounded.Warning, null, Modifier.size(15.dp), colors.error)
+                    else -> Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(16.dp), colors.onSurfaceVariant)
+                }
+            }
         }
     }
 }
@@ -321,7 +324,7 @@ internal fun ComposerDialog(
                     if (panel == ComposerPanel.ATTACHMENTS) {
                         AttachmentMenu(ui, client, pick, dismiss)
                     } else {
-                        OptionsMenu(ui, client, dismiss)
+                        OptionsMenu(panel, ui, client, dismiss)
                     }
                 }
             }
@@ -387,59 +390,18 @@ private fun AddChoice(title: String, hint: String, select: () -> Unit) {
 }
 
 @Composable
-private fun ColumnScope.OptionsMenu(ui: ClientState, client: ClientSession, dismiss: () -> Unit) {
+private fun ColumnScope.OptionsMenu(
+    panel: ComposerPanel, ui: ClientState, client: ClientSession, dismiss: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
-    val fields = remember(ui.options) { ComposerChoices.fields(ui.options) }
-    val active = fields.firstOrNull()
-    val effort = fields.getOrNull(1)
+    val active = panel.setting(ui.options)
     val enabled = ui.idle && ui.optionsStatus == OptionsStatus.READY
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
-            active?.id?.let(ComposerChoices::title) ?: "Настройки чата",
+            ComposerChoices.title(requireNotNull(panel.settingId)),
             Modifier.weight(1f).padding(start = 12.dp),
             style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
-        // Only the selected model has a server-confirmed effort catalogue.
-        // Switching the model refreshes both controls as one server snapshot.
-        if (effort != null) {
-            var showLevels by remember(effort) { mutableStateOf(false) }
-            Box(Modifier.weight(1.1f, fill = false)) {
-                Row(
-                    Modifier.clip(MaterialTheme.shapes.small)
-                        .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Выбрать уровень рассуждений") {
-                            showLevels = true
-                        }.heightIn(min = 48.dp).padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        ComposerChoices.current(effort), Modifier.weight(1f, fill = false), maxLines = 1,
-                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(16.dp), colors.onSurfaceVariant)
-                }
-                DropdownMenu(expanded = showLevels, onDismissRequest = { showLevels = false }) {
-                    Text(
-                        "Рассуждения", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                    )
-                    effort.options.forEach { level ->
-                        val current = level.value == effort.value
-                        DropdownMenuItem(
-                            text = { Text(ComposerChoices.label(effort.id, level)) },
-                            modifier = Modifier.semantics { selected = current },
-                            trailingIcon = { if (current) Icon(Icons.Rounded.Check, null, Modifier.size(18.dp)) },
-                            enabled = enabled,
-                            onClick = {
-                                showLevels = false
-                                if (!current) client.setOption(effort.id, level.value)
-                                dismiss()
-                            },
-                        )
-                    }
-                }
-            }
-        }
         IconButton(dismiss) { Icon(Icons.Rounded.Close, "Закрыть", Modifier.size(18.dp)) }
     }
 

@@ -59,7 +59,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun Proteus(client: ClientSession) {
     val ui by client.state.collectAsStateWithLifecycle()
-    DesktopTheme(ui) {
+    DesktopTheme(ui, client) {
         Surface(Modifier.fillMaxSize()) {
             Box(
                 Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),

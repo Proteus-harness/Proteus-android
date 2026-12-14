@@ -1,7 +1,6 @@
 package dev.proteus.remote
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -22,11 +21,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.key.*
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -336,7 +333,7 @@ private fun Composer(
     var panel by remember(ui.selected) { mutableStateOf<ComposerPanel?>(null) }
     fun open(next: ComposerPanel) {
         focus.clearFocus()
-        if (next == ComposerPanel.OPTIONS && ui.optionsStatus != OptionsStatus.ERROR) client.refreshOptions()
+        if (next.settingId != null && ui.optionsStatus != OptionsStatus.ERROR) client.refreshOptions()
         panel = next
     }
     val settings = LocalAppSettings.current
@@ -346,23 +343,16 @@ private fun Composer(
         focus.clearFocus()
         if (ui.unconfirmed) open(ComposerPanel.CONFIRM) else client.send()
     }
-    var focused by remember(ui.selected) { mutableStateOf(false) }
-    val expanded = !layout.inlineStop && (
-        ui.thread?.messages?.isEmpty() == true || focused || ui.draft.isNotEmpty() ||
-            ui.attachments.isNotEmpty() || panel != null
-        )
-    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    val margin by animateDpAsState(if (keyboard || layout.compact) 8.dp else 20.dp, label = "composerInset")
     Surface(
         shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainer,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.padding(horizontal = margin, vertical = layout.composerPaddingDp.dp).fillMaxWidth(),
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = layout.composerPaddingDp.dp).fillMaxWidth(),
     ) {
         Column(Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
             if (layout.heightDp >= 260 && ui.attachments.isNotEmpty()) AttachmentStrip(ui, client)
             ComposerLayout(
-                expanded = expanded,
+                layout = layout,
                 input = {
                     ComposerInput(
                         ui.draft, client::edit, layout.composerLines,
@@ -370,7 +360,7 @@ private fun Composer(
                             capitalization = KeyboardCapitalization.Sentences,
                             imeAction = if (settings.returnKeySends) ImeAction.Send else ImeAction.Default,
                         ),
-                        Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+                        Modifier.fillMaxWidth()
                             .onPreviewKeyEvent { event ->
                                 if (!settings.returnKeySends || event.key != Key.Enter || event.isShiftPressed) {
                                     false
@@ -385,7 +375,7 @@ private fun Composer(
                 leading = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         AddButton(ui, client::cancelImport) { open(ComposerPanel.ATTACHMENTS) }
-                        if (expanded) ChatOptionsButton(ui) { open(ComposerPanel.OPTIONS) }
+                        if (!layout.inlineStop) ChatOptionsButtons(ui, ::open)
                     }
                 },
                 trailing = { ComposerAction(ui, client, canSend, ::submit) },

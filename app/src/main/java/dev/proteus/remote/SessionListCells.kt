@@ -15,7 +15,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -46,16 +45,17 @@ private val RowShape = RoundedCornerShape(6.dp)
 internal fun QueueShortcut(queue: ChatFilter, count: Int, current: Boolean, choose: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 10.dp).clip(RowShape)
-            .background(if (current) colors.surfaceContainerHigh else Color.Transparent)
+        Modifier.clip(RowShape).background(if (current) colors.surfaceContainerHigh else Color.Transparent)
             .clickable(role = Role.Button, onClick = choose).semantics { selected = current }
-            .heightIn(min = 48.dp).padding(start = 10.dp, end = 12.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .heightIn(min = 48.dp).padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(if (queue == ChatFilter.PENDING) Icons.Rounded.Notifications else Icons.Rounded.PlayArrow,
-            null, Modifier.size(20.dp))
-        Text(queue.title, Modifier.weight(1f), style = OpenCodeTextStyles.subheadline)
-        Text(count.toString(), style = OpenCodeTextStyles.subheadline.copy(fontFeatureSettings = "tnum"))
+            null, Modifier.size(16.dp), tint = if (current) colors.onSurface else colors.onSurfaceVariant)
+        Text(
+            "${queue.title} · $count", style = MaterialTheme.typography.labelMedium,
+            color = if (current) colors.onSurface else colors.onSurfaceVariant,
+        )
     }
 }
 
@@ -65,7 +65,6 @@ internal fun ProjectHeader(
     toggle: (() -> Unit)?, create: () -> Unit,
 ) {
     val tint = projectTint(first)
-    val shape = RoundedCornerShape(OpenCodeRadius.sm)
     Row(
         Modifier.fillMaxWidth().padding(top = if (isScope) 14.dp else 4.dp)
             .padding(start = if (isScope) 6.dp else 20.dp, end = 4.dp)
@@ -84,13 +83,12 @@ internal fun ProjectHeader(
             ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Box(Modifier.size(8.dp).background(tint, OpenCodeShape.circle))
+            Spacer(Modifier.width(8.dp))
             Text(
-                first.projectName, style = OpenCodeTextStyles.footnote.copy(fontWeight = FontWeight.SemiBold),
+                first.projectName, style = OpenCodeTextStyles.subheadline.copy(fontWeight = FontWeight.SemiBold),
                 color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
-                    .background(tint.copy(alpha = 0.22f), shape)
-                    .border(1.dp, tint.copy(alpha = 0.8f), shape)
-                    .padding(horizontal = 9.dp, vertical = 4.dp).semantics { heading() },
+                modifier = Modifier.weight(1f, fill = false).semantics { heading() },
             )
             if (collapsible) Icon(
                 Icons.Rounded.KeyboardArrowDown, null, Modifier.padding(start = 5.dp)
@@ -103,20 +101,12 @@ internal fun ProjectHeader(
     }
 }
 
-private fun Modifier.projectRail(tint: Color?): Modifier = if (tint == null) this else drawBehind {
-    drawRect(
-        tint.copy(alpha = 0.8f),
-        topLeft = Offset(27.dp.toPx(), 0f),
-        size = Size(2.dp.toPx(), size.height),
-    )
-}
-
 @Composable
 internal fun ShowAllRow(first: ChatSummary, open: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().projectRail(projectTint(first))
-            .padding(start = 35.dp, end = 10.dp).clip(RowShape)
+        Modifier.fillMaxWidth()
+            .padding(start = 26.dp, end = 10.dp).clip(RowShape)
             .clickable(role = Role.Button, onClick = open).heightIn(min = 48.dp)
             .padding(start = 10.dp, end = 12.dp).testTag("drawer-show-all-${first.groupKey}"),
         verticalAlignment = Alignment.CenterVertically,
@@ -137,8 +127,8 @@ internal fun SessionCell(chat: ChatSummary, current: Boolean, group: ChatSummary
         else -> FontWeight.Normal
     }
     Row(
-        Modifier.fillMaxWidth().projectRail(group?.let { projectTint(it) })
-            .padding(start = if (group == null) 10.dp else 35.dp, end = 10.dp)
+        Modifier.fillMaxWidth()
+            .padding(start = if (group == null) 10.dp else 26.dp, end = 10.dp)
             .clip(RowShape).background(if (current) colors.surfaceContainerHigh else Color.Transparent)
             .clickable(role = Role.Button, onClick = select)
             .semantics {

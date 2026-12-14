@@ -19,7 +19,7 @@ class ComposerChoicesTest {
         ),
     )
 
-    @Test fun aSingleButtonLeadsToBothControlsOrTheOnlyAvailableSetting() {
+    @Test fun availableControlsStayInModelThenEffortOrder() {
         assertEquals(listOf(model, effort), ComposerChoices.fields(listOf(effort, model)))
         assertEquals(listOf(effort), ComposerChoices.fields(listOf(model.copy(options = emptyList()), effort)))
         assertEquals(listOf(model), ComposerChoices.fields(listOf(model)))
@@ -28,6 +28,14 @@ class ComposerChoicesTest {
         assertEquals("Orion", ComposerChoices.current(model))
         assertEquals("По умолчанию", ComposerChoices.current(effort))
         assertEquals("Рассуждения", ComposerChoices.current(effort.copy(value = "unknown")))
+    }
+
+    @Test fun directPickersKeepTheSameSettingAfterAnOptionsRefresh() {
+        assertEquals(model, ComposerPanel.MODEL.setting(listOf(effort, model)))
+        assertEquals(effort, ComposerPanel.EFFORT.setting(listOf(effort, model)))
+        assertNull(ComposerPanel.MODEL.setting(listOf(effort)))
+        assertNull(ComposerPanel.EFFORT.setting(listOf(model)))
+        assertNull(ComposerPanel.EFFORT.setting(listOf(effort.copy(options = emptyList()))))
     }
 
     @Test fun labelsAreRussianButDoNotChangeTheActualSelectionOrExposeTheDefaultExplanation() {

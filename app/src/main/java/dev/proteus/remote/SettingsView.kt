@@ -37,6 +37,7 @@ private enum class SettingsPage(val title: String) {
 @Composable
 internal fun SettingsView(
     ui: ClientState,
+    client: ClientSession,
     settings: MobileSettings,
     colors: SettingsColors,
     palettes: Map<Appearance, ColorScheme>,
@@ -45,6 +46,7 @@ internal fun SettingsView(
     dismiss: () -> Unit,
 ) {
     var page by rememberSaveable { mutableStateOf(SettingsPage.ROOT) }
+    var confirmForget by rememberSaveable { mutableStateOf(false) }
     var confirmReset by rememberSaveable { mutableStateOf(false) }
     val state = rememberSaveableStateHolder()
     val back: () -> Unit = {
@@ -83,13 +85,18 @@ internal fun SettingsView(
                                     page = SettingsPage.THEMES
                                 }
                                 SettingsPage.SESSIONS -> sessionsSections(settings, update)
-                                SettingsPage.CONNECTION -> connectionSections(ui)
+                                SettingsPage.CONNECTION -> connectionSections(
+                                    ui, disconnect = { dismiss(); client.disconnect() }, forget = { confirmForget = true },
+                                )
                                 SettingsPage.THEMES -> Unit
                             }
                         }
                     }
                 }
             }
+        }
+        if (confirmForget) {
+            ForgetDialog(client, onForgotten = dismiss) { confirmForget = false }
         }
         if (confirmReset) {
             AlertDialog(
@@ -174,7 +181,9 @@ private fun LazyListScope.rootSections(
     }
 }
 
-private fun LazyListScope.connectionSections(ui: ClientState) {
+private fun LazyListScope.connectionSections(
+    ui: ClientState, disconnect: () -> Unit, forget: () -> Unit,
+) {
     settingsSection("status", "Proteus Desktop") {
         SettingsRowFrame { SettingsRowText("Соединение", ui.settingsConnectionLabel()) }
         SettingsDivider()
@@ -182,6 +191,19 @@ private fun LazyListScope.connectionSections(ui: ClientState) {
         if (ui.online) {
             SettingsDivider()
             SettingsRowFrame { SettingsRowText("Доступно чатов", ui.chats.size.toString()) }
+        }
+    }
+    if (ui.paired && ui.phase != Phase.FORGETTING) {
+        settingsSection("device-actions") {
+            if (ui.phase != Phase.OFFLINE) {
+                SettingsRowFrame(Modifier.clickable(enabled = ui.sending == null, role = Role.Button, onClick = disconnect)) {
+                    SettingsRowText("Отключиться", "Привязка к компьютеру сохранится")
+                }
+                SettingsDivider()
+            }
+            SettingsRowFrame(Modifier.clickable(enabled = ui.sending == null, role = Role.Button, onClick = forget)) {
+                Text("Забыть компьютер", color = MaterialTheme.colorScheme.error, style = OpenCodeTextStyles.callout)
+            }
         }
     }
     settingsSection("route", "Передача данных") {

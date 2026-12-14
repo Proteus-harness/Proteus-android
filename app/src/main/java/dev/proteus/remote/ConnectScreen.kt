@@ -173,13 +173,13 @@ fun OfflineScreen(client: ClientSession) {
 }
 
 @Composable
-fun ForgetDialog(client: ClientSession, dismiss: () -> Unit) {
+fun ForgetDialog(client: ClientSession, onForgotten: () -> Unit = {}, dismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text("Забыть компьютер?") },
         text = { Text("Ключ телефона и черновики будут удалены. Для нового подключения понадобится другой код. Чаты на компьютере сохранятся.") },
         confirmButton = {
-            TextButton({ dismiss(); client.forget() }) { Text("Забыть", color = MaterialTheme.colorScheme.error) }
+            TextButton({ dismiss(); client.forget(); onForgotten() }) { Text("Забыть", color = MaterialTheme.colorScheme.error) }
         },
         dismissButton = { TextButton(dismiss) { Text("Отмена") } },
     )

@@ -102,7 +102,7 @@ internal data class SettingsColors(
 )
 
 @Composable
-internal fun DesktopTheme(ui: ClientState, content: @Composable () -> Unit) {
+internal fun DesktopTheme(ui: ClientState, client: ClientSession, content: @Composable () -> Unit) {
     val context = LocalContext.current
     val store = remember(context) {
         MobileSettingsStore(context.getSharedPreferences("appearance", Context.MODE_PRIVATE))
@@ -172,7 +172,7 @@ internal fun DesktopTheme(ui: ClientState, content: @Composable () -> Unit) {
             content()
             if (show) {
                 SettingsView(
-                    ui, settings, groups, palettes, dark,
+                    ui, client, settings, groups, palettes, dark,
                     update = update,
                     dismiss = { show = false },
                 )
