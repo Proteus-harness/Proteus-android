@@ -168,7 +168,7 @@ internal fun DesktopTheme(ui: ClientState, client: ClientSession, content: @Comp
         LocalOpenSettings provides open,
         LocalAppSettings provides settings,
     ) {
-        MaterialTheme(colorScheme = scheme, shapes = OpenCodeShapes, typography = OpenCodeTypography) {
+        MaterialTheme(colorScheme = scheme, shapes = ProteusShapes, typography = OpenCodeTypography) {
             content()
             if (show) {
                 SettingsView(

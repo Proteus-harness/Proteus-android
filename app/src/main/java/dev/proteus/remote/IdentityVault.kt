@@ -11,13 +11,27 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.KeyStore
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 // Only a wrapping key lives in Android Keystore. iroh needs a raw 32-byte seed when it binds.
-class IdentityVault(context: Context) : IdentityStore {
+class IdentityVault(context: Context) : IdentityStore, LastChatStore {
+    private val navigation = context.getSharedPreferences("last_chat", Context.MODE_PRIVATE)
+
+    // Avoid storing the Desktop address in plaintext alongside the opaque chat ID.
+    private fun preferenceKey(peer: String) = android.util.Base64.encodeToString(
+        MessageDigest.getInstance("SHA-256").digest(peer.encodeToByteArray()), android.util.Base64.NO_WRAP,
+    )
+
+    override fun lastChat(peer: String) = navigation.getString(preferenceKey(peer), null)
+
+    override fun rememberChat(peer: String, chat: String?) {
+        navigation.edit().clear().putString(preferenceKey(peer), chat).apply()
+    }
+
     private val file = AtomicFile(File(context.noBackupFilesDir, "desktop.bin"))
     private val mutex = Mutex()
 
@@ -36,6 +50,8 @@ class IdentityVault(context: Context) : IdentityStore {
 
     override suspend fun save(identity: Identity) = withContext(Dispatchers.IO) {
         mutex.withLock {
+            // A new pairing starts clean even if it uses the same Desktop peer.
+            navigation.edit().clear().apply()
             val key = keyStore().getKey(ALIAS, null) as? SecretKey ?: createKey()
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -84,6 +100,7 @@ class IdentityVault(context: Context) : IdentityStore {
             try {
                 keyStore().deleteEntry(ALIAS)
             } finally {
+                navigation.edit().clear().apply()
                 file.delete()
                 check(!file.baseFile.exists())
             }

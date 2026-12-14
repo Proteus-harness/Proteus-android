@@ -27,7 +27,12 @@ class DesktopInteropTest {
             }
             try {
                 Reply.expect(remote.call(Request.pair(ticket.code, "Android integration test")), "paired")
-                val chat = Reply.list(remote.call(Request.list())).firstOrNull()?.id
+                val list = remote.call(Request.list())
+                check(Reply.supportsFolders(list))
+                val project = Reply.folders(remote.call(Request.folders(null)), null).folders.single()
+                val nested = Reply.folders(remote.call(Request.folders(project.id)), project.id)
+                check(nested.current == project)
+                val chat = Reply.list(list).firstOrNull()?.id
                 check(chat == "synthetic") { "Expected synthetic fixture" }
                 check(remote.route() == if (direct != null) Route.DIRECT else Route.RELAY)
                 val events = Channel<ChatState>(Channel.UNLIMITED)

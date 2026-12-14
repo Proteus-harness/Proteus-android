@@ -15,7 +15,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -26,7 +25,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -41,7 +41,6 @@ import kotlinx.coroutines.launch
 @Composable
 fun Workspace(ui: ClientState, client: ClientSession) {
     var sidebar by rememberSaveable { mutableStateOf(true) }
-    val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val listState = rememberLazyListState()
@@ -50,11 +49,18 @@ fun Workspace(ui: ClientState, client: ClientSession) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // The keyboard shrinks the safe drawing area, not the window. Replacing
         // the sidebar during text entry would dispose its search field and focus.
-        val wide = maxWidth >= 840.dp && LocalConfiguration.current.screenHeightDp >= 480
+        val height = LocalWindowInfo.current.containerSize.height
+        val wide = maxWidth >= 840.dp && height >= with(LocalDensity.current) { 480.dp.roundToPx() }
         val modal = !wide && selected != null
-        val showing = selected == null || if (wide) sidebar else drawer.isOpen || drawer.targetValue == DrawerValue.Open
+        // The sheet belongs to this phone layout. Never restore a stale open
+        // sheet over a resumed chat or carry a half-finished gesture across layouts.
+        val drawer = remember(modal) { DrawerState(DrawerValue.Closed) }
+        val sheetVisible by remember(drawer) {
+            derivedStateOf { drawer.isOpen || drawer.targetValue == DrawerValue.Open }
+        }
+        val showing = selected == null || if (wide) sidebar else sheetVisible
         // OpenCode's phone drawer leaves a 56 dp tap target on the session.
-        val drawerWidth = minOf(360.dp, (maxWidth - 56.dp).coerceAtLeast(0.dp))
+        val drawerWidth = minOf(336.dp, (maxWidth - 56.dp).coerceAtLeast(0.dp))
         fun close() {
             focus.clearFocus()
             if (modal) scope.launch { drawer.close() }
@@ -64,7 +70,6 @@ fun Workspace(ui: ClientState, client: ClientSession) {
             onDispose { client.showDirectory(false) }
         }
         LaunchedEffect(modal, showing) {
-            if (!modal && drawer.currentValue != DrawerValue.Closed) drawer.snapTo(DrawerValue.Closed)
             if (modal && showing) focus.clearFocus()
         }
         BackHandler(selected != null && ui.prompt == null && !(modal && showing)) { client.select(null) }
@@ -74,6 +79,8 @@ fun Workspace(ui: ClientState, client: ClientSession) {
                 ui = ui, listState = listState, showing = showing,
                 select = { id -> close(); client.select(id) },
                 create = { project -> client.create(project); close() },
+                browse = client::folders,
+                openFolder = { folder -> client.openFolder(folder); close() },
             )
         }
         val detail = @Composable {
@@ -94,7 +101,7 @@ fun Workspace(ui: ClientState, client: ClientSession) {
         when {
             wide -> Row(Modifier.fillMaxSize()) {
                 if (showing) {
-                    Box(Modifier.width(320.dp).fillMaxHeight()) { directory() }
+                    Box(Modifier.width(304.dp).fillMaxHeight()) { directory() }
                     VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
                 Box(Modifier.weight(1f)) { detail() }
@@ -103,12 +110,12 @@ fun Workspace(ui: ClientState, client: ClientSession) {
             else -> ModalNavigationDrawer(
                 drawerState = drawer,
                 gesturesEnabled = ui.prompt == null,
-                scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f),
+                scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = 0.24f),
                 drawerContent = {
                     ModalDrawerSheet(
                         drawerState = drawer,
                         modifier = Modifier.width(drawerWidth),
-                        drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp),
+                        drawerShape = ProteusShape.side,
                         drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                         windowInsets = WindowInsets(0),
                     ) { directory() }
@@ -144,7 +151,7 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
     }
 
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 4.dp).heightIn(min = 52.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 4.dp).heightIn(min = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(48.dp)) {
@@ -170,7 +177,7 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     title, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
                 )
                 Icon(
                     Icons.Rounded.KeyboardArrowDown, null, Modifier.padding(start = 4.dp).size(16.dp),
@@ -182,7 +189,7 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (ui.online && chat != null && chat.hue != null && LocalAppSettings.current.showProjectIcons) {
+                if (ui.online && chat != null && LocalAppSettings.current.showProjectIcons) {
                     ProjectFolder(chat, collapsed = false)
                 }
                 Text(

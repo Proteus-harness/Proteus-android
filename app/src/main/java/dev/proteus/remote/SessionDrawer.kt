@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -48,7 +47,18 @@ internal fun SessionDrawer(
     showing: Boolean,
     select: (String) -> Unit,
     create: (String?) -> Unit,
+    browse: suspend (String?) -> ProjectFolders,
+    openFolder: (ProjectFolderRef) -> Unit,
 ) {
+    var browsing by remember { mutableStateOf(false) }
+    if (browsing && showing && ui.online && ui.supportsFolders) {
+        ProjectBrowser(browse, ui.actionable, { browsing = false }) {
+            browsing = false
+            openFolder(it)
+        }
+        return
+    }
+    LaunchedEffect(showing, ui.online) { if (!showing || !ui.online) browsing = false }
     val grouped = LocalAppSettings.current.groupByProject
     val setGrouped = LocalSetGroupByProject.current
     var search by remember { mutableStateOf("") }
@@ -101,6 +111,7 @@ internal fun SessionDrawer(
             beginSearch = { filter = ChatFilter.ALL; searching = true; top() }, endSearch = ::endSearch,
             canCreate = showing && ui.actionable, creating = ui.sending == Action.CREATE,
             newChat = { create(directory.project?.project) },
+            openProjects = if (ui.supportsFolders) ({ browsing = true }) else null,
         )
         if (!ui.online || !ui.fresh) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (ui.chats.isEmpty() && !ui.online) {
@@ -175,7 +186,7 @@ internal fun SessionDrawer(
             }
         }
         Row(
-            Modifier.padding(horizontal = 8.dp, vertical = 4.dp).clip(OpenCodeShape.control)
+            Modifier.padding(horizontal = 8.dp, vertical = 4.dp).clip(ProteusShape.control)
                 .clickable(role = Role.Button) { focus.clearFocus(); settings() }.testTag("drawer-settings")
                 .heightIn(min = 40.dp).padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -191,7 +202,8 @@ private fun DrawerHeader(
     grouped: Boolean, changeGrouping: (Boolean) -> Unit,
     searching: Boolean, query: String, changeQuery: (String) -> Unit,
     beginSearch: () -> Unit, endSearch: () -> Unit,
-    canCreate: Boolean, creating: Boolean, newChat: () -> Unit,
+    canCreate: Boolean, creating: Boolean, newChat: () -> Unit, openProjects: (() -> Unit)?,
+
 ) {
     val focus = LocalFocusManager.current
     val request = remember { FocusRequester() }
@@ -201,7 +213,7 @@ private fun DrawerHeader(
         Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
         contentAlignment = Alignment.CenterEnd,
     ) {
-        if (!searching) Box(Modifier.fillMaxWidth().padding(start = 6.dp, end = 90.dp)) {
+        if (!searching) Box(Modifier.fillMaxWidth().padding(start = 6.dp, end = if (openProjects == null) 90.dp else 128.dp)) {
             Row(
                 Modifier.heightIn(min = 40.dp).clip(MaterialTheme.shapes.small)
                     .clickable(role = Role.Button, onClickLabel = "Вид списка чатов") { menu = true },
@@ -257,6 +269,12 @@ private fun DrawerHeader(
                     }
                 }
             }
+            if (!searching && openProjects != null) {
+                IconButton(openProjects, Modifier.size(40.dp).testTag("drawer-open-folder"), enabled = canCreate) {
+                    Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_folder),
+                        "Открыть папку на компьютере", Modifier.size(17.dp))
+                }
+            }
             if (!searching) IconButton(newChat, Modifier.size(40.dp).testTag("drawer-new-session"), enabled = canCreate) {
                 if (creating) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
                 else Icon(Icons.Rounded.Add, "Новый чат", Modifier.size(19.dp))
@@ -284,7 +302,7 @@ private fun DrawerControl(
 ) {
     Surface(
         modifier = modifier, onClick = onClick, enabled = enabled,
-        shape = RoundedCornerShape(8.dp),
+        shape = ProteusShape.control,
         color = if (filled) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent,
         contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.55f),
         content = content,

@@ -19,6 +19,57 @@ class MarkdownParserTest {
     private fun MarkdownText.parts(mark: Mark) =
         spans.filter { it.mark == mark }.map { text.substring(it.start, it.end) }
 
+    @Test fun tablesAlignAndKeepInlineFormattingAndEscapedPipes() {
+        val source = "Итог\n**Название** | Вид | Баллы\r\n:-- | :-: | --:\r\n" +
+            "| `x\\|y` | *тип* | 10 |\n| A\\|B | ~~старое~~ |\n\nПосле"
+        val blocks = MarkdownParser().parse(source)
+        assertEquals(3, blocks.size)
+        val table = blocks[1] as MarkdownBlock.Table
+        assertEquals(listOf(ColumnAlign.START, ColumnAlign.CENTER, ColumnAlign.END), table.alignment)
+        assertEquals(listOf("Название"), table.header.first().parts(Mark.BOLD))
+        assertEquals(listOf("x|y"), table.rows.first()[0].parts(Mark.CODE))
+        assertEquals(listOf("тип"), table.rows.first()[1].parts(Mark.ITALIC))
+        assertEquals(listOf("A|B", "старое", ""), table.rows.last().map { it.text })
+        assertEquals(listOf("старое"), table.rows.last()[1].parts(Mark.STRIKE))
+        assertEquals("После", (blocks.last() as MarkdownBlock.Prose).content.text)
+    }
+
+    @Test fun tablesStayBoundedAndDoNotDropTextWhenMalformedOrInsideCode() {
+        val invalid = "A | B\n--- | --- | ---\n1 | 2"
+        assertEquals(invalid, prose(invalid).text)
+        val valid = "A | B\n--- | ---\n"
+        val code = MarkdownParser().parse("```md\n$valid```").single() as MarkdownBlock.Code
+        assertEquals(valid, code.source)
+        val blocks = MarkdownParser().parse(valid + "a | b\n".repeat(1800) + "конец")
+        val table = blocks.first() as MarkdownBlock.Table
+        assertTrue(table.cellCount <= 768)
+        assertTrue(table.rows.size > table.rowsPerPage)
+        assertTrue((blocks.last() as MarkdownBlock.Prose).content.text.endsWith("конец"))
+    }
+
+    @Test fun tasksAndInlineBreaksAreReadableAndInert() {
+        val source = "- [x] **дело**\n  * [ ] `проверка`\n1. [X] готово\n- [n] как есть"
+        val body = MarkdownParser().parse(source).filterIsInstance<MarkdownBlock.Prose>()
+        assertEquals(listOf(true, false, true, null), body.map { it.checked })
+        assertEquals(listOf("дело", "проверка", "готово", "• [n] как есть"), body.map { it.content.text })
+        assertEquals(1, body[1].indent)
+        assertEquals("1. ", body[2].bullet)
+        assertEquals(listOf("проверка"), body[1].content.parts(Mark.CODE))
+        val links = prose("<https://example.invalid/a_b_c><br />`<br>`\\\nконец")
+        assertEquals("https://example.invalid/a_b_c\n<br>\nконец", links.text)
+        assertEquals(listOf("https://example.invalid/a_b_c"), links.parts(Mark.LINK))
+    }
+
+    @Test fun tableAndTaskStreamingMatchesFreshAtEveryOffset() {
+        val input = "Перед\n| a | b |\n| :- | --: |\n| x | **y** |\n1 | 2\n- [x] Готово\n\n" +
+            "Текст\na | b\n- | - сломано\n"
+        val parser = MarkdownParser()
+        for (end in input.indices) {
+            val part = input.take(end)
+            assertEquals("at $part", signature(MarkdownParser().parse(part)), signature(parser.parse(part)))
+        }
+    }
+
     @Test fun emphasisUsesUtf16OffsetsAndLeavesCodeOpaque() {
         val content = prose("✨ **важно _тут_** и ***оба***, ~~старое~~. `**текст**`, ``x ` y``.")
         assertEquals("✨ важно тут и оба, старое. **текст**, x ` y.", content.text)
@@ -133,7 +184,8 @@ class MarkdownParserTest {
     private fun signature(blocks: List<MarkdownBlock>) = blocks.map { block ->
         val change = when (block) {
             is MarkdownBlock.Code -> listOf(block.language, block.source, block.closed)
-            is MarkdownBlock.Prose -> listOf(block.content, block.heading, block.bullet, block.quote, block.indent)
+            is MarkdownBlock.Prose -> listOf(block.content, block.heading, block.bullet, block.quote, block.indent, block.checked)
+            is MarkdownBlock.Table -> listOf(block.header, block.rows, block.alignment, block.spanCount)
             is MarkdownBlock.Rule -> "rule"
         }
         Triple(block.start, block.end, change)

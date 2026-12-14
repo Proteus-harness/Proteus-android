@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -47,7 +46,7 @@ fun PromptDialog(pending: Pending, ui: ClientState, client: ClientSession) {
                 modifier = Modifier.widthIn(max = 560.dp).padding(8.dp).fillMaxWidth(),
                 color = MaterialTheme.colorScheme.surfaceContainerLowest,
                 contentColor = MaterialTheme.colorScheme.onSurface,
-                shape = RoundedCornerShape(16.dp),
+                shape = ProteusShape.card,
                 border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
                 Column(Modifier.padding(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 4.dp else 8.dp)) {
@@ -106,7 +105,7 @@ private fun ApprovalDetails(pending: Pending.Approval) {
         )
     }
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = ProteusShape.card,
         color = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         SelectionContainer {
@@ -130,13 +129,13 @@ private fun PromptButtons(pending: Pending, ui: ClientState, client: ClientSessi
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { client.decide(false) }, enabled = ui.actionable,
-                shape = RoundedCornerShape(9.dp),
+                shape = ProteusShape.control,
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp), contentPadding = PaddingValues(8.dp),
             ) { Text("Отклонить") }
             Button(
                 onClick = { client.decide(true) }, enabled = ui.actionable,
-                shape = RoundedCornerShape(9.dp),
+                shape = ProteusShape.control,
                 modifier = Modifier.weight(1.3f).heightIn(min = 48.dp), contentPadding = PaddingValues(8.dp),
             ) { Text("Разрешить один раз") }
         }
@@ -144,7 +143,7 @@ private fun PromptButtons(pending: Pending, ui: ClientState, client: ClientSessi
         val complete = pending.questions.all { q -> (ui.answers[q.id] ?: Answer()).values(q).isNotEmpty() }
         Button(
             client::submit, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = complete && ui.actionable,
-            shape = RoundedCornerShape(9.dp),
+            shape = ProteusShape.control,
         ) { Text(if (ui.sending == Action.ANSWER) "Отправляем…" else "Отправить ответ") }
     }
 }
@@ -179,7 +178,7 @@ private fun QuestionField(
             OutlinedTextField(
                 value = answer.text, onValueChange = { update(answer.copy(text = it)) },
                 label = { Text("Ваш ответ") }, enabled = enabled, maxLines = 5,
-                modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(), shape = ProteusShape.control,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
                     unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -194,7 +193,7 @@ private fun QuestionField(
 @Composable
 private fun OptionRow(option: Choice, checked: Boolean, multiple: Boolean, enabled: Boolean, click: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 2.dp).clip(RoundedCornerShape(10.dp))
+        Modifier.fillMaxWidth().padding(vertical = 2.dp).clip(ProteusShape.control)
             .then(if (checked) Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh) else Modifier)
             .clickable(enabled = enabled, role = if (multiple) Role.Checkbox else Role.RadioButton, onClick = click)
             .semantics { selected = checked }

@@ -3,10 +3,11 @@ package dev.proteus.remote
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -23,7 +24,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -31,6 +37,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,6 +70,7 @@ internal fun AssistantMarkdown(text: String, streaming: Boolean) {
                         is MarkdownBlock.Rule -> HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         is MarkdownBlock.Code -> CodeBlock(block, streaming)
                         is MarkdownBlock.Prose -> Paragraph(block, streaming)
+                        is MarkdownBlock.Table -> MarkdownTable(block, streaming)
                     }
                 }
             }
@@ -71,13 +79,12 @@ internal fun AssistantMarkdown(text: String, streaming: Boolean) {
 }
 
 @Composable
-private fun Paragraph(block: MarkdownBlock.Prose, streaming: Boolean) {
+private fun styledText(content: MarkdownText): AnnotatedString {
     val colors = MaterialTheme.colorScheme
-    val type = MaterialTheme.typography
-    val text = remember(block.content, colors) {
+    return remember(content, colors) {
         buildAnnotatedString {
-            append(block.content.text)
-            for (span in block.content.spans) {
+            append(content.text)
+            for (span in content.spans) {
                 // Pure visual spans. Even image destinations are plain,
                 // selectable strings with no click handler or URL annotation.
                 val style = when (span.mark) {
@@ -95,6 +102,13 @@ private fun Paragraph(block: MarkdownBlock.Prose, streaming: Boolean) {
             }
         }
     }
+}
+
+@Composable
+private fun Paragraph(block: MarkdownBlock.Prose, streaming: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    val text = styledText(block.content)
     val style = when (block.heading) {
         0 -> type.bodyLarge.copy(lineHeight = 19.5.sp)
         1 -> type.titleLarge.copy(fontSize = 19.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold)
@@ -112,10 +126,32 @@ private fun Paragraph(block: MarkdownBlock.Prose, streaming: Boolean) {
             }
         }
         .padding(start = if (block.quote > 0) (block.quote * 9 + 4).dp else 0.dp)
-    MarkdownBody(
-        text, style.copy(textIndent = indent), streaming, modifier,
-        muted = block.quote > 0,
-    )
+    if (block.checked == null) {
+        MarkdownBody(text, style.copy(textIndent = indent), streaming, modifier, muted = block.quote > 0)
+    } else {
+        Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (block.bullet.firstOrNull()?.isDigit() == true) {
+                Text(block.bullet.trimEnd(), style = style, color = colors.onSurfaceVariant)
+            }
+            DisableSelection {
+                val box = androidx.compose.foundation.shape.RoundedCornerShape(4.dp)
+                Box(
+                    Modifier.padding(top = 2.dp).size(16.dp)
+                        .then(if (block.checked) Modifier.background(colors.primary, box)
+                        else Modifier.border(1.dp, colors.outline, box))
+                        .semantics {
+                            role = Role.Checkbox
+                            toggleableState = ToggleableState(block.checked)
+                            disabled()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (block.checked) Icon(Icons.Rounded.Check, null, Modifier.size(14.dp), colors.onPrimary)
+                }
+            }
+            MarkdownBody(text, style, streaming, Modifier.weight(1f), muted = block.quote > 0)
+        }
+    }
 }
 
 @Composable
@@ -129,7 +165,7 @@ private fun CodeBlock(block: MarkdownBlock.Code, streaming: Boolean) {
     }
     Surface(
         modifier = Modifier.widthIn(min = 104.dp).width(IntrinsicSize.Max),
-        shape = RoundedCornerShape(15.dp),
+        shape = ProteusShape.card,
         color = colors.surfaceContainer,
         contentColor = colors.onSurface,
     ) {
@@ -211,18 +247,71 @@ private fun MarkdownBody(
                 },
             )
         }
-        if (pages.size > 1) DisableSelection {
-            Row(
-                Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                TextButton({ selected = page - 1 }, enabled = page > 0) { Text("Назад") }
-                Text("Часть " + (page + 1) + " из " + pages.size, style = MaterialTheme.typography.labelMedium)
-                TextButton(
-                    { selected = if (streaming && page + 1 == pages.lastIndex) -1 else page + 1 },
-                    enabled = page < pages.lastIndex,
-                ) { Text("Далее") }
+        PageControls(page, pages.size, streaming) { selected = it }
+    }
+}
+
+@Composable
+private fun PageControls(page: Int, count: Int, streaming: Boolean, select: (Int) -> Unit) {
+    if (count <= 1) return
+    DisableSelection {
+        Row(
+            Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            TextButton({ select(page - 1) }, enabled = page > 0) { Text("Назад") }
+            Text("Часть ${page + 1} из $count", style = MaterialTheme.typography.labelMedium)
+            TextButton(
+                { select(if (streaming && page + 1 == count - 1) -1 else page + 1) },
+                enabled = page < count - 1,
+            ) { Text("Далее") }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownTable(block: MarkdownBlock.Table, streaming: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val perPage = block.rowsPerPage
+    val count = maxOf(1, (block.rows.size + perPage - 1) / perPage)
+    var selected by remember { mutableIntStateOf(if (streaming) -1 else 0) }
+    val page = if (selected < 0) count - 1 else selected.coerceAtMost(count - 1)
+    val first = page * perPage
+    val rows = block.rows.subList(first, minOf(first + perPage, block.rows.size))
+    // Size each column once across pages, including the header. A single
+    // horizontal scroll keeps header and body aligned on narrow phones.
+    val fontSize = MaterialTheme.typography.bodyMedium.fontSize
+    val em = with(LocalDensity.current) { fontSize.toDp() }
+    val widths = remember(block, em) {
+        block.header.mapIndexed { index, head ->
+            val length = maxOf(head.text.length, block.rows.maxOfOrNull { it[index].text.length } ?: 0)
+            (em * (length * 0.68f) + 26.dp).coerceIn(96.dp, 272.dp)
+        }
+    }
+    Surface(shape = ProteusShape.card, color = colors.surfaceContainer) {
+        Column {
+            Column(Modifier.horizontalScroll(rememberScrollState()).width(IntrinsicSize.Max)) {
+                for (i in -1 until rows.size) {
+                    val header = i == -1
+                    val cells = if (header) block.header else rows[i]
+                    if (!header) HorizontalDivider(color = colors.outlineVariant)
+                    Row(if (header) Modifier.background(colors.surfaceContainerHigh) else Modifier) {
+                        cells.forEachIndexed { index, cell ->
+                            Text(
+                                styledText(cell), Modifier.width(widths[index]).padding(horizontal = 10.dp, vertical = 8.dp),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (header) FontWeight.SemiBold else FontWeight.Normal,
+                                textAlign = when (block.alignment[index]) {
+                                    ColumnAlign.START -> TextAlign.Start
+                                    ColumnAlign.CENTER -> TextAlign.Center
+                                    ColumnAlign.END -> TextAlign.End
+                                },
+                            )
+                        }
+                    }
+                }
             }
+            PageControls(page, count, streaming) { selected = it }
         }
     }
 }

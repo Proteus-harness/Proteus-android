@@ -120,7 +120,7 @@ class ThreadPresentationTest {
         val input = listOf(message(0), first, last, question, first, message(1))
         val compact = threadRows(input, ToolVisibility.COMPACT, follow = false)
         assertEquals(listOf(first, last), compact[1].steps)
-        assertTrue(compact[1].steps.activityLabel().contains("ошибки"))
+        assertEquals("failed", compact[1].steps.chainStatus())
         assertEquals(question, compact[2].message)
         assertEquals(compact.size, compact.map { it.key }.distinct().size)
         assertEquals(compact.reversed(), threadRows(input, ToolVisibility.EXPANDED, follow = true))
@@ -128,13 +128,25 @@ class ThreadPresentationTest {
         assertEquals(listOf(message(1), question, message(0)), hidden.mapNotNull { it.message })
     }
 
-    @Test fun actionCaptionUsesStructuredFieldsAndPreservesLegacyMessages() {
-        val tool = Message("1", "tool", "opaque", false, toolName = "exec_command", toolStatus = "running")
-        assertEquals("Команда…", listOf(tool).activityLabel())
-        val old = Message("2", "tool", "read_file · done", false)
-        assertEquals("Чтение файла", listOf(old).activityLabel())
-        assertEquals("11 действий", List(11) { old }.activityLabel())
-        assertEquals("22 действия", List(22) { old }.activityLabel())
+    @Test fun desktopChainsUseParentReferencesAndKeepInterleavedToolsInPlace() {
+        fun call(id: String, name: String, parent: String? = null, group: String? = "root") =
+            Message(id, "tool", name, false, toolName = name, toolStatus = "done",
+                toolLayout = ToolLayout(chain = group, parent = parent))
+        val run = listOf(call("root", "code_mode"), call("parallel", "read_file"),
+            call("inner", "code_mode", "root"), call("leaf", "search", "inner"))
+        val rows = callRows(run)
+        assertEquals(listOf(0, 0, 1, 2), rows.map { it.depth })
+        assertEquals(listOf(0, 2), rows.last().parents)
+        assertTrue(callRows(run.takeLast(1)).single().parents.isEmpty())
+        val solo = call("terminal", "exec_command", group = null)
+        val groups = threadRows(run + solo + call("other", "search", group = "other"), ToolVisibility.COMPACT, false)
+        assertEquals(listOf(4, 1, 1), groups.filter { it.message != null }.map { it.steps.size })
+        assertEquals("Инструменты · 4", run.chainTitle(false))
+        assertEquals("Code Mode", run.first().callName)
+        val active = run + solo.copy(toolStatus = "running")
+        assertEquals("Команда · 5", active.chainTitle(false))
+        assertEquals("Инструменты · 5", active.chainTitle(true))
+        assertEquals("running", (active + solo.copy(toolStatus = "failed")).chainStatus())
     }
 
     @Test fun timestampsReturnAfterAnHourOfInactivityOrOnTheNextDay() {

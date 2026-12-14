@@ -48,7 +48,7 @@ internal fun LazyListScope.settingsSection(
             }
             Surface(
                 color = LocalSettingsColors.current.card, contentColor = MaterialTheme.colorScheme.onSurface,
-                shape = RoundedCornerShape(14.dp),
+                shape = ProteusShape.card,
                 modifier = Modifier.fillMaxWidth(),
             ) { Column(content = rows) }
             if (footer != null) {
@@ -107,7 +107,7 @@ internal fun SettingsToggleRow(title: String, checked: Boolean, change: (Boolean
             if (checked) colors.selection else scheme.onSurface.copy(alpha = 0.1f), label = "track",
         )
         val position by animateDpAsState(if (checked) 16.dp else 0.dp, label = "switch")
-        val shape = RoundedCornerShape(6.dp)
+        val shape = ProteusShape.control
         Box(Modifier.size(36.dp, 20.dp).background(track, shape)
             .then(if (!checked) Modifier.border(0.75.dp, scheme.onSurfaceVariant, shape) else Modifier)
             .padding(2.dp)) {
@@ -126,7 +126,7 @@ internal fun <T> SettingsMenuRow(
     SettingsRowFrame(Modifier.clickable(role = Role.Button) { expanded = true }) {
         SettingsRowText(title)
         Box {
-            Row(Modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest, OpenCodeShape.control)
+            Row(Modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest, ProteusShape.control)
                 .padding(horizontal = 7.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(label(selection), style = MaterialTheme.typography.bodySmall)
@@ -151,14 +151,14 @@ internal fun AppearanceModes(selected: AppearanceColorScheme, onSelect: (Appeara
     val scheme = MaterialTheme.colorScheme
     val colors = LocalSettingsColors.current
     Row(
-        Modifier.padding(6.dp).fillMaxWidth().clip(OpenCodeShape.control)
+        Modifier.padding(6.dp).fillMaxWidth().clip(ProteusShape.control)
             .background(scheme.surfaceContainerHighest).padding(3.dp).selectableGroup()
             .height(IntrinsicSize.Min),
     ) {
         for (option in AppearanceColorScheme.entries) {
             val active = selected == option
             Box(
-                Modifier.weight(1f).heightIn(min = 34.dp).fillMaxHeight().clip(OpenCodeShape.control)
+                Modifier.weight(1f).heightIn(min = 34.dp).fillMaxHeight().clip(ProteusShape.control)
                     .then(if (active) Modifier.background(colors.selection) else Modifier)
                     .selectable(active, role = Role.RadioButton) { onSelect(option) }.padding(4.dp),
                 contentAlignment = Alignment.Center,

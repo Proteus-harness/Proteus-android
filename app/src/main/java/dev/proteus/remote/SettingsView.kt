@@ -1,6 +1,12 @@
 // Adapted from anomalyco/opencode-mobile, android/feature/settings/{SettingsView,SessionsSettingsView}.kt (MIT).
 package dev.proteus.remote
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -74,20 +80,26 @@ internal fun SettingsView(
                 Modifier.fillMaxSize().background(colors.canvas).windowInsetsPadding(WindowInsets.safeDrawing),
                 contentAlignment = Alignment.TopCenter,
             ) {
-                state.SaveableStateProvider(page.name) {
-                    when (page) {
-                        SettingsPage.THEMES -> ThemesSettingsView(settings, palettes, dark, update, back)
-                        else -> SettingsPageScaffold(page.title, back) {
-                            when (page) {
-                                SettingsPage.ROOT -> rootSections(ui, settings, { page = it }, { confirmReset = true })
-                                SettingsPage.APPEARANCE -> appearanceSections(settings, palettes, dark, update) {
-                                    page = SettingsPage.THEMES
+                AnimatedContent(page, transitionSpec = {
+                    val sign = if (targetState == SettingsPage.ROOT || initialState == SettingsPage.THEMES) -1 else 1
+                    (fadeIn(tween(140)) + slideInHorizontally(tween(170)) { sign * it / 12 }) togetherWith
+                        fadeOut(tween(95))
+                }, label = "settings-page") { screen ->
+                    state.SaveableStateProvider(screen.name) {
+                        when (screen) {
+                            SettingsPage.THEMES -> ThemesSettingsView(settings, palettes, dark, update, back)
+                            else -> SettingsPageScaffold(screen.title, back) {
+                                when (screen) {
+                                    SettingsPage.ROOT -> rootSections(ui, settings, { page = it }, { confirmReset = true })
+                                    SettingsPage.APPEARANCE -> appearanceSections(settings, palettes, dark, update) {
+                                        page = SettingsPage.THEMES
+                                    }
+                                    SettingsPage.SESSIONS -> sessionsSections(settings, update)
+                                    SettingsPage.CONNECTION -> connectionSections(
+                                        ui, disconnect = { dismiss(); client.disconnect() }, forget = { confirmForget = true },
+                                    )
+                                    SettingsPage.THEMES -> Unit
                                 }
-                                SettingsPage.SESSIONS -> sessionsSections(settings, update)
-                                SettingsPage.CONNECTION -> connectionSections(
-                                    ui, disconnect = { dismiss(); client.disconnect() }, forget = { confirmForget = true },
-                                )
-                                SettingsPage.THEMES -> Unit
                             }
                         }
                     }
@@ -155,7 +167,7 @@ private fun LazyListScope.rootSections(
             Box(
                 Modifier.size(7.dp).background(
                     if (ui.online) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline,
-                    OpenCodeShape.circle,
+                    ProteusShape.circle,
                 )
             )
         }

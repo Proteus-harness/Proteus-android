@@ -25,6 +25,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import java.security.SecureRandom
 
+// Optional navigation preference, independent of the transport identity and transcript.
+interface LastChatStore {
+    fun lastChat(peer: String): String?
+    fun rememberChat(peer: String, chat: String?)
+}
+
 /**
  * All state transitions run on the owning (main) dispatcher. Each connection owns its
  * watch, refresh timer and mutations. A reconnect creates fresh readers, never a replay queue.
@@ -59,6 +65,8 @@ class ClientSession(
     private var optionsJob: Job? = null
     private val target = MutableStateFlow(Target(null))
     private val directoryOpen = MutableStateFlow(false)
+    private val navigation = store as? LastChatStore
+    private var peer: String? = null
 
     private data class Target(val chat: String?, val revision: Long = 0)
 
@@ -121,6 +129,7 @@ class ClientSession(
         imports.clear()
         drafts.clear()
         directoryOpen.value = false
+        peer = null
         target.value = Target(null)
     }
 
@@ -129,6 +138,7 @@ class ClientSession(
         enabled = false
         val oldSession = session
         val oldRemote = remote.takeIf { ui.online }
+        peer = null
         ui = ClientState(Phase.FORGETTING)
         scope.launch {
             // Dropping the local identity is mandatory even if the server or Activity disappears.
@@ -161,13 +171,22 @@ class ClientSession(
                     try {
                         val client = establish() ?: return@withLock
                         try {
-                            val chats = Reply.list(client.call(Request.list()))
+                            val directory = client.call(Request.list())
+                            val chats = Reply.list(directory)
                             val route = client.route()
                             currentCoroutineContext().ensureActive()
                             if (!enabled) return@withLock
+                            // Revision zero means no explicit navigation in this workspace.
+                            // Back to the directory must survive a reconnect, as must an
+                            // active watch even when a newly created chat isn't listed yet.
+                            if (target.value.revision == 0L) {
+                                val saved = peer?.let { navigation?.lastChat(it) }
+                                val chat = chats.firstOrNull { it.id == saved } ?: chats.maxByOrNull { it.updated }
+                                if (chat != null) select(chat.id)
+                            }
                             ui = ui.copy(
                                 phase = Phase.READY, chats = chats, fresh = ui.selected == null,
-                                route = route, sending = null,
+                                route = route, sending = null, supportsFolders = Reply.supportsFolders(directory),
                             )
                             backoff = 1_000L
                             connected(client)
@@ -203,6 +222,7 @@ class ClientSession(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
+                clearChats()
                 ui = ClientState(Phase.OFFLINE, paired = true, notice = "Не удалось открыть ключ. Удалите привязку и подключитесь заново.")
                 enabled = false
                 return null
@@ -211,6 +231,7 @@ class ClientSession(
             Identity(ticket.desktop, ByteArray(32).also(SecureRandom()::nextBytes))
         }
         if (identity == null) {
+            clearChats()
             ui = ClientState(Phase.UNPAIRED)
             enabled = false
             return null
@@ -239,6 +260,7 @@ class ClientSession(
                     currentCoroutineContext().ensureActive()
                     ui = ui.copy(paired = true, phase = Phase.CONNECTING)
                 }
+                peer = identity.desktop.peer
                 return client
             } catch (failure: Throwable) {
                 client.shutdown()
@@ -330,9 +352,13 @@ class ClientSession(
                     throw java.io.IOException()
                 } catch (error: ServerError) {
                     if (error.code != "not_found") throw error
-                    if (target.value == destination) {
-                        select(null)
-                        notice(error.description)
+                    if (ui.online && target.value == destination) {
+                        val remaining = ui.chats.filterNot { it.id == destination.chat }
+                        ui = ui.copy(chats = remaining)
+                        val next = remaining.maxByOrNull { it.updated }?.id
+                        if (next == null) peer?.let { navigation?.rememberChat(it, null) }
+                        select(next)
+                        if (next == null) notice(error.description)
                     }
                 }
             }
@@ -365,6 +391,7 @@ class ClientSession(
             cancelledRun = null, options = emptyList(), optionsStatus = OptionsStatus.IDLE,
         ), chat in imports)
         target.value = Target(chat, target.value.revision + 1)
+        if (chat != null) peer?.let { navigation?.rememberChat(it, chat) }
     }
 
     fun refresh() {
@@ -552,13 +579,38 @@ class ClientSession(
         }
     }
 
+    internal suspend fun folders(parent: String?): ProjectFolders {
+        val client = remote ?: throw ServerError("unavailable")
+        if (!ui.online || !ui.supportsFolders) throw ServerError("unsupported")
+        val result = client.call(Request.folders(parent))
+        currentCoroutineContext().ensureActive()
+        if (client !== remote) throw ServerError("unavailable")
+        return Reply.folders(result, parent)
+    }
+
+    internal fun openFolder(folder: ProjectFolderRef) {
+        if (ui.supportsFolders) createInProject(folder.id, folder.name)
+    }
+
     fun create(project: String? = null) {
-        if (!ui.actionable || ui.selected != null && !directoryOpen.value) return
         if (project != null && ui.chats.none { it.project == project }) return
+        createInProject(project)
+    }
+
+    private fun createInProject(project: String?, folderName: String? = null) {
+        if (!ui.actionable || ui.selected != null && !directoryOpen.value) return
         val destination = target.value
         mutate(Action.CREATE, Request.create(project)) {
             val chat = Reply.created(it)
-            if (target.value == destination) select(chat)
+            if (target.value != destination) return@mutate
+            val existing = project?.let { id -> ui.chats.firstOrNull { it.project == id } }
+            val name = folderName ?: existing?.workspace
+            if (name != null && ui.chats.none { it.id == chat }) {
+                // The drawer refresh can arrive later than the new session's first snapshot.
+                val draft = ChatSummary(chat, "Новый чат", name, false, 0, 0L, project, existing?.hue)
+                ui = ui.copy(chats = listOf(draft) + ui.chats)
+            }
+            select(chat)
         }
     }
 

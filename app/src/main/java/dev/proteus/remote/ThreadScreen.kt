@@ -157,7 +157,7 @@ private fun UserBubble(message: Message) {
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = MaterialTheme.colorScheme.onSurface,
-            shape = RoundedCornerShape(15.dp),
+            shape = ProteusShape.card,
             modifier = Modifier.widthIn(max = maxWidth * 0.82f),
         ) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -265,7 +265,7 @@ private fun ComposerAction(ui: ClientState, client: ClientSession, canSend: Bool
             if (stopping) stateDescription = ui.runLabel()
         },
     ) {
-        Box(Modifier.size(26.dp).background(face, RoundedCornerShape(7.dp)), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(26.dp).background(face, ProteusShape.control), contentAlignment = Alignment.Center) {
             when {
                 ui.sending == Action.SEND || ui.sending == Action.CANCEL ->
                     CircularProgressIndicator(Modifier.size(17.dp), color = ink, strokeWidth = 2.dp)
@@ -293,7 +293,7 @@ private fun PendingActions(requests: List<Pending>, enabled: Boolean, layout: Th
     ) {
         items(requests, key = { it.id }) { pending ->
             Surface(
-                shape = RoundedCornerShape(13.dp),
+                shape = ProteusShape.card,
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 contentColor = MaterialTheme.colorScheme.onSurface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -311,7 +311,7 @@ private fun PendingActions(requests: List<Pending>, enabled: Boolean, layout: Th
                         Spacer(Modifier.width(8.dp))
                         Button(
                             onClick = { open(pending) }, enabled = enabled,
-                            shape = RoundedCornerShape(9.dp), modifier = Modifier.heightIn(min = 48.dp),
+                            shape = ProteusShape.control, modifier = Modifier.heightIn(min = 48.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 contentColor = MaterialTheme.colorScheme.onSurface,
@@ -348,7 +348,7 @@ private fun Composer(
     }
     if (!layout.inlineStop) ModelBadge(ui, client, layout, visible = panel) { panel = it }
     Surface(
-        shape = RoundedCornerShape(15.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = ProteusShape.card, color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = layout.composerPaddingDp.dp).fillMaxWidth(),
     ) {

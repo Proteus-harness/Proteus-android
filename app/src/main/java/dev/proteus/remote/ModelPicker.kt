@@ -1,5 +1,7 @@
 package dev.proteus.remote
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -8,7 +10,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -26,7 +27,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
@@ -67,14 +67,13 @@ internal fun ModelBadge(
     val gap = with(LocalDensity.current) { 4.dp.roundToPx() }
     val position = remember(gap) { AboveBadge(gap) }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 22.dp)
-            .background(colors.surfaceContainer.copy(alpha = 0.55f).compositeOver(colors.surface),
-                RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)).padding(horizontal = 8.dp),
+        Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box {
             Row(
-                Modifier.heightIn(min = 38.dp).clip(OpenCodeShape.control)
+                Modifier.heightIn(min = 32.dp).clip(ProteusShape.control)
+                    .background(if (open) colors.surfaceContainerHigh else colors.surfaceContainer)
                     .clickable(enabled = ui.idle && !busy, role = Role.Button, onClickLabel = "Модель и рассуждения") {
                         focus.clearFocus()
                         if (!error) client.refreshOptions()
@@ -83,8 +82,7 @@ internal fun ModelBadge(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(caption, Modifier.weight(1f, fill = false)
-                    .then(if (open) Modifier.background(colors.surfaceContainer, OpenCodeShape.control) else Modifier),
+                Text(caption, Modifier.weight(1f, fill = false),
                     style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                 if (busy) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
                 if (error) Icon(Icons.Rounded.Warning, "Ошибка загрузки моделей", Modifier.size(15.dp), colors.error)
@@ -93,11 +91,11 @@ internal fun ModelBadge(
                 Popup(position, onDismissRequest = { show(null) }, properties = PopupProperties(focusable = true)) {
                     Surface(
                         modifier = Modifier.width(282.dp).heightIn(max = (layout.heightDp - 150).coerceIn(124, 420).dp),
-                        shape = RoundedCornerShape(16.dp),
+                        shape = ProteusShape.card,
                         color = colors.surfaceContainer, contentColor = colors.onSurface,
                         border = BorderStroke(0.75.dp, colors.outlineVariant),
                     ) {
-                        Column(Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                        Column(Modifier.animateContentSize(tween(155), alignment = Alignment.BottomStart).padding(horizontal = 10.dp, vertical = 5.dp)) {
                             ModelPages(visible, ui, client) { show(null) }
                         }
                     }
@@ -128,7 +126,7 @@ private fun ColumnScope.ModelPages(
         active == null -> Text("Нет вариантов", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
         effort != null && !modelsOpen -> {
             if (panel == ComposerPanel.MODEL) Row(
-                Modifier.fillMaxWidth().clip(OpenCodeShape.control).clickable(
+                Modifier.fillMaxWidth().clip(ProteusShape.control).clickable(
                     role = Role.Button, onClickLabel = "Выбрать модель",
                 ) { modelsOpen = true }.heightIn(min = 36.dp).padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -162,7 +160,7 @@ private fun ColumnScope.ModelList(
             LaunchedEffect(Unit) { focus.requestFocus() }
             BasicTextField(
                 query, { query = it }, Modifier.weight(1f).focusRequester(focus)
-                    .background(colors.surfaceContainerHighest, OpenCodeShape.control).padding(horizontal = 7.dp),
+                    .background(colors.surfaceContainerHighest, ProteusShape.control).padding(horizontal = 7.dp),
                 singleLine = true, textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
                 cursorBrush = SolidColor(colors.primary),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -201,7 +199,7 @@ private fun ColumnScope.ModelList(
                 val selectedNow = field.value == option.value
                 val expanded = detail == option.value
                 Column(
-                    Modifier.fillMaxWidth().padding(vertical = 1.dp).clip(RoundedCornerShape(6.dp))
+                    Modifier.fillMaxWidth().padding(vertical = 1.dp).clip(ProteusShape.control)
                         .then(if (selectedNow) Modifier.background(colors.surfaceContainerHigh) else Modifier)
                         .combinedClickable(
                             enabled = enabled, role = Role.RadioButton, onClick = { select(option) },

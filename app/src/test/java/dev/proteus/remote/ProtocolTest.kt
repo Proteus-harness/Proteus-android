@@ -36,6 +36,8 @@ class ProtocolTest {
         assertEquals(1793295600000L, step.timestampMs)
         assertEquals("exec", step.toolName)
         assertEquals("running", step.toolStatus)
+        val nested = parse(""","tool_layout":{"chain":"r","parent":"p","patch":[3,1],"lines":4}""")
+        assertEquals(ToolLayout(chain = "r", parent = "p", patch = 3 to 1, lines = 4), nested.toolLayout)
     }
 
     @Test fun ticketAcceptsExactlyTheSupportedFields() {

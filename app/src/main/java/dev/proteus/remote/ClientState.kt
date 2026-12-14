@@ -24,6 +24,7 @@ data class ClientState(
     val answers: Map<String, Answer> = emptyMap(),
     val cancelledRun: String? = null,
     val invitationPeer: String? = null,
+    val supportsFolders: Boolean = false,
 ) {
     val online get() = phase == Phase.READY
     val actionable get() = online && fresh && sending == null

@@ -249,7 +249,7 @@ internal fun ComposerDialog(
             Surface(
                 modifier = Modifier.widthIn(max = 472.dp).padding(8.dp).fillMaxWidth()
                     .offset { IntOffset(0, drag.roundToInt()) },
-                shape = RoundedCornerShape(16.dp),
+                shape = ProteusShape.card,
                 color = MaterialTheme.colorScheme.surface,
                 contentColor = MaterialTheme.colorScheme.onSurface,
                 border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),

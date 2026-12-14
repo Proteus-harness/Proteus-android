@@ -9,14 +9,25 @@ internal data class MarkdownText(val text: String, val spans: List<MarkdownSpan>
 internal sealed class MarkdownBlock(val start: Int, val end: Int) {
     class Prose(
         start: Int, end: Int, val content: MarkdownText, val heading: Int = 0, val quote: Int = 0,
-        val bullet: String = "", val indent: Int = 0,
+        val bullet: String = "", val indent: Int = 0, val checked: Boolean? = null,
     ) : MarkdownBlock(start, end)
+
+    class Table(
+        start: Int, end: Int, val alignment: List<ColumnAlign>, val header: List<MarkdownText>,
+        val rows: List<List<MarkdownText>>, val spanCount: Int,
+    ) : MarkdownBlock(start, end) {
+        val cellCount = (rows.size + 1) * header.size
+        val rowsPerPage = minOf(24, 72 / header.size)
+    }
 
     class Code(start: Int, end: Int, val language: String, val source: String, val closed: Boolean) :
         MarkdownBlock(start, end)
     class Rule(start: Int, end: Int) : MarkdownBlock(start, end)
 }
 
+internal enum class ColumnAlign { START, CENTER, END }
+private const val MAX_CELLS = 768
+private const val MAX_COLUMNS = 16
 private const val MAX_BLOCKS = 144
 private const val MAX_SPANS = 768
 private const val WINDOW = 96 * 1024
@@ -46,6 +57,10 @@ internal class MarkdownParser {
             val keep = when {
                 last is MarkdownBlock.Code && last.closed && previous[last.end - 1] == '\n' -> blocks.size
                 blocks.size == 1 -> 0
+                // A partial delimiter can still invalidate the table and
+                // return its header to the previous paragraph.
+                last is MarkdownBlock.Table && last.rows.isEmpty() &&
+                    previous[last.end - 1] !in breaks -> blocks.lastIndex - 1
                 last.start > blocks[blocks.lastIndex - 1].end ||
                     previous.indexOf('\n', last.start) >= 0 -> blocks.lastIndex
                 else -> blocks.lastIndex - 1
@@ -53,7 +68,14 @@ internal class MarkdownParser {
             result.addAll(blocks.subList(0, keep))
         }
         var offset = result.lastOrNull()?.end ?: 0
-        var remaining = MAX_SPANS - result.sumOf { (it as? MarkdownBlock.Prose)?.content?.spans?.size ?: 0 }
+        var cells = MAX_CELLS - result.sumOf { (it as? MarkdownBlock.Table)?.cellCount ?: 0 }
+        var remaining = MAX_SPANS - result.sumOf {
+            when (it) {
+                is MarkdownBlock.Table -> it.spanCount
+                is MarkdownBlock.Prose -> it.content.spans.size
+                else -> 0
+            }
+        }
         while (offset < source.length) {
             val start = offset
             val end = source.lineEnd(start)
@@ -95,7 +117,32 @@ internal class MarkdownParser {
                 result += MarkdownBlock.Rule(start, after)
                 continue
             }
-            val body = StringBuilder(prefix.bullet).append(line, prefix.from, line.length)
+            if (cells > 0 && prefix.plain) {
+                val table = source.tableHeader(line, after, cells)
+                if (table != null) {
+                    val budget = remaining
+                    fun styled(row: List<String>) = row.map { cell ->
+                        Inline(cell, remaining).parse().also { remaining -= it.spans.size }
+                    }
+                    val header = styled(table.cells)
+                    cells -= header.size
+                    offset = table.after
+                    val rows = mutableListOf<List<MarkdownText>>()
+                    while (offset < source.length && cells >= header.size) {
+                        val rowEnd = source.lineEnd(offset)
+                        val row = source.substring(offset, rowEnd)
+                        if (!row.prefix().plain || row.fence() != null) break
+                        val values = row.cells() ?: break
+                        if (values.size > header.size) break // Never discard overflow text.
+                        rows += styled(List(header.size) { values.getOrElse(it) { "" } })
+                        cells -= header.size
+                        offset = source.afterLine(rowEnd)
+                    }
+                    result += MarkdownBlock.Table(start, offset, table.alignment, header, rows, budget - remaining)
+                    continue
+                }
+            }
+            val body = StringBuilder(if (prefix.checked == null) prefix.bullet else "").append(line, prefix.from, line.length)
             var heading = prefix.heading
             if (heading > 0) {
                 val last = body.indexOfLast { it != ' ' && it != '\t' }
@@ -124,13 +171,16 @@ internal class MarkdownParser {
                     if (nextPrefix.rule || nextPrefix.heading > 0 || nextPrefix.bullet.isNotEmpty()
                         || nextPrefix.quote != prefix.quote
                     ) break
+                    if (cells > 0 && nextPrefix.plain &&
+                        source.tableHeader(next, source.afterLine(nextEnd), cells) != null
+                    ) break
                     body.append('\n').append(next, nextPrefix.from, next.length)
                     offset = source.afterLine(nextEnd)
                 }
             }
             val text = Inline(body.toString(), remaining).parse()
             result += MarkdownBlock.Prose(
-                start, offset, text, heading, prefix.quote, prefix.bullet, prefix.indent,
+                start, offset, text, heading, prefix.quote, prefix.bullet, prefix.indent, prefix.checked,
             )
             remaining -= text.spans.size
         }
@@ -138,6 +188,57 @@ internal class MarkdownParser {
         blocks = result
         return result
     }
+}
+
+private data class TableHeader(val cells: List<String>, val alignment: List<ColumnAlign>, val after: Int)
+
+private fun String.tableHeader(line: String, after: Int, capacity: Int): TableHeader? {
+    if ('|' !in line || after == length) return null
+    val end = lineEnd(after)
+    val separator = substring(after, end).cells() ?: return null
+    if (separator.size > capacity) return null
+    val alignment = separator.map { cell ->
+        val dashes = cell.removePrefix(":").removeSuffix(":")
+        if (dashes.isEmpty() || dashes.any { it != '-' }) return null
+        when {
+            !cell.endsWith(':') -> ColumnAlign.START
+            cell.startsWith(':') -> ColumnAlign.CENTER
+            else -> ColumnAlign.END
+        }
+    }
+    val header = line.cells() ?: return null
+    if (header.size != alignment.size) return null
+    return TableHeader(header, alignment, afterLine(end))
+}
+
+// GFM requires pipes inside code spans to be escaped too. Remove just
+// that escape before inline parsing, preserving literal pairs of slashes.
+private fun String.cells(): List<String>? {
+    if ('|' !in this) return null
+    val line = trim()
+    val cells = mutableListOf<String>()
+    var i = if (line.startsWith('|')) 1 else 0
+    var start = i
+    val cell = StringBuilder()
+    while (i < line.length) {
+        if (cells.size >= MAX_COLUMNS || i - start >= 2048) return null
+        val c = line[i++]
+        when {
+            c == '|' -> {
+                cells += cell.toString().trim()
+                cell.clear()
+                start = i
+            }
+            c == '\\' && i < line.length -> {
+                if (line[i] != '|') cell.append(c)
+                cell.append(line[i++])
+            }
+            else -> cell.append(c)
+        }
+    }
+    if (start == 0) return null
+    if (start < i) cells += cell.toString().trim()
+    return cells.takeIf { it.isNotEmpty() }
 }
 
 private fun String.lineEnd(start: Int): Int = indexOfAny(breaks, start).let { if (it < 0) length else it }
@@ -179,8 +280,10 @@ private fun String.fence(): Fence? {
 
 private data class Prefix(
     val from: Int, val quote: Int = 0, val heading: Int = 0, val bullet: String = "",
-    val indent: Int = 0, val rule: Boolean = false,
-)
+    val indent: Int = 0, val rule: Boolean = false, val checked: Boolean? = null,
+) {
+    val plain get() = !rule && heading == 0 && quote == 0 && bullet.isEmpty()
+}
 
 private fun String.prefix(): Prefix {
     var i = 0
@@ -219,7 +322,19 @@ private fun String.prefix(): Prefix {
     }
     if (i == length || this[i] !in space) return Prefix(base, quote)
     while (i < length && this[i] in space) i++
-    return Prefix(i, quote, bullet = bullet, indent = if (quote > 0) 0 else (start / 2).coerceAtMost(4))
+    val checked = if (getOrNull(i) == '[' && getOrNull(i + 2) == ']' &&
+        (i + 3 == length || this[i + 3] in space)
+    ) when (this[i + 1]) {
+        'x', 'X' -> true
+        ' ' -> false
+        else -> null
+    } else null
+    if (checked != null) {
+        i += 3
+        while (i < length && this[i] in space) i++
+    }
+    return Prefix(i, quote, bullet = bullet, indent = if (quote > 0) 0 else (start / 2).coerceAtMost(4),
+        checked = checked)
 }
 
 // Bound both lookahead and nesting. A forest of unmatched openers is linear
@@ -247,7 +362,32 @@ private class Inline(private val source: String, private val limit: Int) {
             }
             val marker = source[i]
             when {
-                marker == '\\' && i + 1 < until && source[i + 1] in "\\`*_~[]()!#>+-." -> {
+                marker == '<' -> {
+                    var end = i + 1
+                    while (end < until && end - i <= 2048 && budget-- > 0 &&
+                        source[end] != '>' && source[end] != '<' && source[end] != '\n'
+                    ) end++
+                    if (end < until && source[end] == '>') {
+                        val inner = source.substring(i + 1, end)
+                        if (inner.lowercase() in listOf("br", "br/", "br /")) {
+                            output.append('\n')
+                            i = end + 1
+                            continue
+                        }
+                        if ((inner.startsWith("https://", true) || inner.startsWith("http://", true)) &&
+                            inner.none { it.isWhitespace() }
+                        ) {
+                            val start = output.length
+                            output.append(inner)
+                            span(start, Mark.LINK)
+                            i = end + 1
+                            continue
+                        }
+                    }
+                    output.append(source[i++])
+                }
+                marker == '\\' && i + 1 < until &&
+                    (source[i + 1] == '\n' || source[i + 1] in '!'..'~' && !source[i + 1].isLetterOrDigit()) -> {
                     output.append(source[i + 1])
                     i += 2
                 }
@@ -323,7 +463,7 @@ private class Inline(private val source: String, private val limit: Int) {
         if (end < 0 || end + 1 >= until || source[end + 1] != '(') return -1
         val close = paired(end + 2, until, '(', ')')
         if (close < 0) return -1
-        val address = source.substring(end + 2, close).trim()
+        val address = source.substring(end + 2, close).trim().removeSurrounding("<", ">")
         if (address.isEmpty()) return -1
         val start = output.length
         if (image) output.append("Изображение · ")

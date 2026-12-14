@@ -70,7 +70,7 @@ internal fun ThemesSettingsView(
             }
             OutlinedTextField(
                 value = query, onValueChange = { query = it }, singleLine = true,
-                placeholder = { Text("Поиск темы") }, shape = OpenCodeShape.control,
+                placeholder = { Text("Поиск темы") }, shape = ProteusShape.control,
                 leadingIcon = { Icon(Icons.Rounded.Search, null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
@@ -86,8 +86,8 @@ internal fun ThemesSettingsView(
         }
         itemsIndexed(options, key = { _, item -> item.key }) { index, (id, title) ->
             val selected = settings.theme == id
-            val top = if (index == 0) OpenCodeRadius.card else 0.dp
-            val bottom = if (index == options.lastIndex) OpenCodeRadius.card else 0.dp
+            val top = if (index == 0) ProteusShape.radius else 0.dp
+            val bottom = if (index == options.lastIndex) ProteusShape.radius else 0.dp
             val shape = RoundedCornerShape(top, top, bottom, bottom)
             Box(
                 Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(shape)
@@ -144,7 +144,7 @@ private fun TranscriptPreview() {
     ) {
         Text(
             "Как запустить тесты?", style = OpenCodeTextStyles.body,
-            modifier = Modifier.align(Alignment.End).background(scheme.surfaceVariant, OpenCodeShape.card)
+            modifier = Modifier.align(Alignment.End).background(scheme.surfaceVariant, ProteusShape.card)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
         )
         Text("В корне проекта выполните", style = OpenCodeTextStyles.body)

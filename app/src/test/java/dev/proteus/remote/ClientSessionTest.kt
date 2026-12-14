@@ -19,7 +19,10 @@ import java.io.IOException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ClientSessionTest {
-    private class Memory : IdentityStore {
+    private class Memory : IdentityStore, LastChatStore {
+        private var last: Pair<String, String?>? = null
+        override fun lastChat(peer: String) = last?.takeIf { it.first == peer }?.second
+        override fun rememberChat(peer: String, chat: String?) { last = peer to chat }
         var saved: Identity? = null
         var failWrite = false
         override suspend fun save(identity: Identity) {
@@ -30,6 +33,7 @@ class ClientSessionTest {
         override suspend fun erase() {
             saved?.secret?.fill(0)
             saved = null
+            last = null
         }
     }
 
@@ -37,6 +41,10 @@ class ClientSessionTest {
         var opened = 0
         var closed = 0
         var path = Route.RELAY
+        var catalog = emptyList<Pair<String, Long>>()
+        var missing: String? = null
+        var canBrowse = false
+        var newProject: String? = null
         var watching: String? = null
         var activeWatches = 0
         var calls = mutableListOf<String>()
@@ -75,8 +83,17 @@ class ClientSessionTest {
             if (op == fail) throw failCode?.let { ServerError(it) } ?: IOException()
             return when (op) {
                 "pair" -> Reply.read("""{"type":"paired","name":"P"}""")
-                "new" -> Reply.read("""{"type":"created","chat":"b"}""")
-                "list" -> Reply.read("""{"type":"chats","chats":[]}""")
+                "new" -> {
+                    newProject = request["project"]?.jsonPrimitive?.content
+                    Reply.read("""{"type":"created","chat":"b"}""")
+                }
+                "folders" -> Reply.read("""{"type":"folders","current":null,"folders":[{"id":"00000000-0000-0000-0000-00000000002a","name":"Demo"}],"truncated":false}""")
+                "list" -> {
+                    val rows = catalog.joinToString { (id, updated) ->
+                        """{"id":"$id","title":"$id","workspace":"test","running":false,"pending":0,"updated_at_ms":$updated}"""
+                    }
+                    Reply.read("""{"type":"chats","chats":[$rows],"folders":$canBrowse}""")
+                }
                 "options", "set_option" -> {
                     val chat = request.getValue("chat").jsonPrimitive.content
                     if (op == "set_option") {
@@ -92,6 +109,7 @@ class ClientSessionTest {
         }
 
         override suspend fun watch(chat: String, onUpdate: suspend (ChatState) -> Unit) {
+            if (chat == missing) throw ServerError("not_found")
             check(++activeWatches == 1)
             watching = chat
             updates = Channel(Channel.UNLIMITED)
@@ -131,6 +149,84 @@ class ClientSessionTest {
             assertEquals(listOf("pair", "list"), host.calls)
         }
         return Fixture(store, host, app)
+    }
+
+    @Test fun aFolderThatHasNoChatCanBeOpenedWithoutSendingAPath() = runTest {
+        val f = fixture(paired = false)
+        f.host.canBrowse = true
+        f.app.pair()
+        runCurrent()
+        val folder = f.app.folders(null).folders.single()
+        assertEquals("Demo", folder.name)
+        f.app.openFolder(folder)
+        runCurrent()
+        assertEquals(folder.id, f.host.newProject)
+        assertEquals(folder.name, f.app.state.value.chats.single().workspace)
+        assertEquals("b", f.host.watching)
+        assertEquals(1, f.host.calls.count { it == "new" })
+        assertFalse("send" in f.host.calls)
+    }
+
+    @Test fun initialSelectionUsesNewestThenColdStartRestoresOnlyTheChatId() = runTest {
+        val f = fixture(paired = false)
+        f.host.catalog = listOf("a" to 1L, "b" to 5L, "c" to 2L)
+        f.app.pair()
+        runCurrent()
+        assertEquals("b", f.host.watching)
+        f.app.select("a")
+        f.app.edit("private draft")
+        f.app.stop()
+        runCurrent()
+
+        val restarted = ClientSession(backgroundScope, f.store, f.host, "Test", StandardTestDispatcher(testScheduler))
+        restarted.start()
+        runCurrent()
+        assertEquals("a", f.host.watching)
+        assertEquals("", restarted.state.value.draft)
+        assertTrue(restarted.state.value.fresh)
+        assertFalse("send" in f.host.calls || "new" in f.host.calls)
+        val peer = f.store.saved!!.desktop.peer
+        assertEquals("a", f.store.lastChat(peer))
+        restarted.forget()
+        runCurrent()
+        assertNull(f.store.lastChat(peer))
+    }
+
+    @Test fun missingChatFallsBackOnRetryAndWatchRaceWithoutReplayingCommands() = runTest {
+        val f = fixture()
+        f.app.select("old")
+        runCurrent()
+        f.app.disconnect()
+        f.host.catalog = listOf("a" to 3L, "b" to 9L)
+        f.app.retry()
+        runCurrent()
+        assertEquals("b", f.host.watching)
+        f.app.stop()
+        runCurrent()
+        f.host.missing = "b"
+        f.app.start()
+        runCurrent()
+        assertEquals("a", f.host.watching)
+        assertEquals("a", f.store.lastChat(f.store.saved!!.desktop.peer))
+        assertEquals(1, f.host.activeWatches)
+        assertFalse("send" in f.host.calls || "new" in f.host.calls)
+    }
+
+    @Test fun intentionalDirectorySurvivesReconnectAndPeriodicRefresh() = runTest {
+        val f = fixture()
+        f.host.catalog = listOf("a" to 1L, "b" to 2L)
+        f.app.select("a")
+        runCurrent()
+        f.app.select(null)
+        f.app.stop()
+        runCurrent()
+        f.app.start()
+        runCurrent()
+        advanceTimeBy(12_100)
+        assertNull(f.app.state.value.selected)
+        assertNull(f.host.watching)
+        assertEquals(2, f.app.state.value.chats.size)
+        assertEquals("a", f.store.lastChat(f.store.saved!!.desktop.peer))
     }
 
     @Test fun drawerRefreshNeverRestartsAStreamAndStopsWhenHidden() = runTest {

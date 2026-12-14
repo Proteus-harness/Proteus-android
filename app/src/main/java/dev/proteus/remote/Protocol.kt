@@ -32,6 +32,17 @@ data class ChatState(
 data class Message(
     val id: String, val role: String, val text: String, val streaming: Boolean,
     val timestampMs: Long? = null, val toolName: String? = null, val toolStatus: String? = null,
+    val toolLayout: ToolLayout? = null,
+)
+
+data class ToolLayout(
+    val chain: String? = null, val parent: String? = null,
+    val calls: Int? = null, val patch: Pair<Int, Int>? = null, val lines: Int? = null,
+)
+
+data class ProjectFolderRef(val id: String, val name: String)
+data class ProjectFolders(
+    val current: ProjectFolderRef?, val folders: List<ProjectFolderRef>, val truncated: Boolean,
 )
 
 sealed class Pending {
@@ -98,6 +109,9 @@ object Request {
         put("name", name)
     }
     fun list() = build("list")
+    fun folders(parent: String?) = build("folders") {
+        if (parent != null) put("parent", UUID.fromString(parent).toString())
+    }
     fun create(project: String? = null) = build("new", true) {
         if (project != null) put("project", UUID.fromString(project).toString())
     }
@@ -212,6 +226,30 @@ object Reply {
         if (type(obj) != expected) throw ProtocolError()
     }
 
+    fun supportsFolders(obj: JsonObject) = parse { obj["folders"] != null && obj.flag("folders") }
+
+    fun folders(obj: JsonObject, expected: String?): ProjectFolders = parse {
+        expect(obj, "folders")
+        fun folder(row: JsonObject) = ProjectFolderRef(UUID.fromString(row.id()).toString(), row.id("name"))
+        val current = obj["current"]?.takeUnless { it == JsonNull }?.let { folder(it as JsonObject) }
+        require(current?.id == expected)
+        val children = obj.rows("folders").map(::folder)
+        require(children.distinctBy { it.id }.size == children.size)
+        ProjectFolders(current, children, obj.flag("truncated"))
+    }
+
+    private fun toolLayout(obj: JsonObject): ToolLayout {
+        fun count(key: String) = obj[key]?.let { obj.numberOrFlag(key).long.coerceIn(0, Int.MAX_VALUE.toLong()).toInt() }
+        val patch = (obj["patch"] as? JsonArray)?.let {
+            require(it.size == 2)
+            (it[0] as JsonPrimitive).int to (it[1] as JsonPrimitive).int
+        }
+        return ToolLayout(
+            chain = obj["chain"]?.let { obj.id("chain") }, parent = obj["parent"]?.let { obj.id("parent") },
+            calls = count("calls"), lines = count("lines"), patch = patch,
+        )
+    }
+
     fun created(obj: JsonObject): String = parse {
         expect(obj, "created")
         obj.id("chat")
@@ -267,6 +305,7 @@ object Reply {
                     timestampMs = row["timestamp_ms"]?.let { row.numberOrFlag("timestamp_ms").long },
                     toolName = row["tool_name"]?.let { row.string("tool_name") },
                     toolStatus = row["tool_status"]?.let { row.string("tool_status") },
+                    toolLayout = (row["tool_layout"] as? JsonObject)?.let(::toolLayout),
                 )
             },
             obj.rows("requests").map { request(it) }

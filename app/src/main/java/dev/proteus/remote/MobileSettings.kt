@@ -7,7 +7,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.core.content.edit
 
 internal enum class ToolVisibility(val title: String) {
-    HIDDEN("Скрывать"), COMPACT("Кратко"), EXPANDED("Подробно")
+    HIDDEN("Скрывать"), COMPACT("Цепочки"), EXPANDED("Развёрнуто")
 }
 
 internal enum class TextScale(val percent: Int) {

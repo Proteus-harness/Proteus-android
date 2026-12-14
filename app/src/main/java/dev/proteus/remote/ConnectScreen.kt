@@ -9,7 +9,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -75,7 +74,7 @@ fun ConnectScreen(ui: ClientState, client: ClientSession) {
         details = {
             if (peer != null) {
                 Surface(
-                    shape = OpenCodeShape.card, color = colors.surfaceContainerHigh,
+                    shape = ProteusShape.card, color = colors.surfaceContainerHigh,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -244,7 +243,7 @@ private fun PairingActionButton(
         onClick = onClick,
         enabled = enabled,
         // The desktop's button: small radius, not a 16 dp card.
-        shape = RoundedCornerShape(OpenCodeRadius.fill),
+        shape = ProteusShape.control,
         border = border,
         colors = ButtonDefaults.buttonColors(
             containerColor = container,

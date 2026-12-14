@@ -160,7 +160,13 @@ internal fun threadRows(messages: List<Message>, tools: ToolVisibility, follow: 
             val groupable = message?.role == "tool" &&
                 message.toolName != QUESTION_TOOL && !message.text.startsWith(QUESTION_TOOL + " · ")
             if (groupable) {
-                if (tools != ToolVisibility.HIDDEN) steps.add(row)
+                if (tools == ToolVisibility.HIDDEN) continue
+                val layout = message?.toolLayout
+                val previous = steps.lastOrNull()?.message?.toolLayout
+                // Missing layout is a legacy peer. Empty layout is an explicit solo call.
+                if (layout?.chain != previous?.chain) flush()
+                steps.add(row)
+                if (layout != null && layout.chain == null) flush()
             } else {
                 flush()
                 add(row)
@@ -194,18 +200,38 @@ internal fun Message.stepLabel(): String {
     }
 }
 
-internal fun List<Message>.activityLabel(): String {
-    val active = lastOrNull { it.streaming || it.stepStatus in setOf("running", "pending", "waiting_approval") }
-    if (active != null) return active.stepLabel() + "…"
-    val count = size
-    val noun = when {
-        count % 100 in 11..14 -> "действий"
-        count % 10 == 1 -> "действие"
-        count % 10 in 2..4 -> "действия"
-        else -> "действий"
+internal val Message.stepRunning get() = streaming || stepStatus in setOf("running", "approved", "pending")
+internal val Message.callName get() = (toolName ?: text.substringBeforeLast(" · ")).let {
+    if (it == "code_mode") "Code Mode" else it
+}
+
+internal fun List<Message>.chainStatus(): String = when {
+    any { it.stepRunning } -> "running"
+    any { it.stepStatus == "waiting_approval" } -> "waiting_approval"
+    any { it.stepFailed } -> "failed"
+    any { it.stepStatus !in setOf("done", "completed") } -> "interrupted"
+    else -> "done"
+}
+
+internal fun List<Message>.chainTitle(open: Boolean): String {
+    val active = if (!open) lastOrNull { it.stepRunning } else null
+    return (active?.stepLabel() ?: "Инструменты") + " · $size"
+}
+
+// Match Desktop's indentation without reordering parallel calls.
+internal data class CallRow(val call: Message, val index: Int, val depth: Int, val parents: List<Int>)
+
+internal fun callRows(steps: List<Message>): List<CallRow> {
+    val byId = mutableMapOf<String, Int>()
+    val result = ArrayList<CallRow>(steps.size)
+    for ((index, call) in steps.withIndex()) {
+        val parent = call.toolLayout?.parent?.let { byId[it] }?.let { result[it] }
+        val parents = if (parent?.call?.toolName == "code_mode") parent.parents + parent.index
+            else parent?.parents.orEmpty()
+        result += CallRow(call, index, minOf((parent?.depth ?: -1) + 1, 4), parents)
+        byId[call.id] = index
     }
-    val title = if (count == 1) first().stepLabel() else "$count $noun"
-    return if (any { it.stepFailed }) "$title · есть ошибки" else title
+    return result
 }
 
 // OpenCode TranscriptTimeStamps: centre the date when a new day opens, then

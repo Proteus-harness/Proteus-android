@@ -9,9 +9,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -75,7 +75,16 @@ private fun Proteus(client: ClientSession) {
                         Phase.FORGETTING -> Working("Удаляем привязку…")
                         Phase.UNPAIRED, Phase.PAIRING -> ConnectScreen(ui, client)
                         Phase.OFFLINE -> OfflineScreen(client)
-                        else -> Workspace(ui, client)
+                        Phase.CONNECTING, Phase.RECONNECTING, Phase.READY -> {
+                            if (!ui.online && ui.selected == null && ui.chats.isEmpty()) {
+                                Box(Modifier.fillMaxSize()) {
+                                    Working(ui.connectionLabel())
+                                    IconButton(LocalOpenSettings.current, Modifier.align(Alignment.TopEnd)) {
+                                        Icon(Icons.Rounded.Settings, "Настройки")
+                                    }
+                                }
+                            } else Workspace(ui, client)
+                        }
                     }
                 }
             }
@@ -97,7 +106,7 @@ fun Notice(message: String, dismiss: () -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.tertiaryContainer,
         contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-        shape = RoundedCornerShape(14.dp),
+        shape = ProteusShape.card,
         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
             .semantics { liveRegion = LiveRegionMode.Polite },
     ) {
