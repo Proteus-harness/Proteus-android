@@ -101,9 +101,9 @@ class ThreadPresentationTest {
             val layout = ThreadLayout(height)
             val status = if (layout.inlineStop) 0 else 48
             val field = 24 * layout.composerLines
-            assertEquals(if (height < 180) 0 else 60, layout.composerReserveDp)
+            assertEquals(if (height < 180) 0 else 54, layout.composerReserveDp)
             val dock = maxOf(48, field + layout.composerReserveDp)
-            val composer = dock + 8 + 2 * layout.composerPaddingDp
+            val composer = dock + 4 + 2 * layout.composerPaddingDp
             assertTrue("answer at $height dp", status + layout.pendingHeightDp < height)
             assertTrue("send at $height dp", status + composer < height)
             if (height < 180) {

@@ -52,7 +52,9 @@ data class Question(
 
 data class Choice(val label: String, val description: String)
 
-data class SessionOption(val value: String, val name: String, val description: String?)
+data class SessionOption(
+    val value: String, val name: String, val description: String?, val group: String? = null,
+)
 data class SessionSetting(
     val id: String,
     val name: String,
@@ -228,7 +230,11 @@ object Reply {
                     null, JsonNull -> null
                     else -> option.string("description")
                 }
-                SessionOption(option.string("value"), option.string("name"), description)
+                val group = when (option["group"]) {
+                    null, JsonNull -> null
+                    else -> option.string("group").takeIf { id == "model" && it.isNotBlank() }
+                }
+                SessionOption(option.string("value"), option.string("name"), description, group)
             }
             require(options.distinctBy { it.value }.size == options.size)
             SessionSetting(id, setting.string("name"), setting.string("value"), options)

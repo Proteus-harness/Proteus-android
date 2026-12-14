@@ -15,9 +15,15 @@ android {
         applicationId = "dev.proteus.remote"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2 + (ciRun ?: 0)
-        versionName = "0.2.0"
+        versionCode = 7
+        versionName = "0.2.1"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+    // Early phone installations were signed on the developer machine. Build an
+    // update for those users only when explicitly requested on that machine.
+    if (providers.gradleProperty("localPhoneUpdate").orNull == "true") {
+        check(ciRun == null) { "CI must use the configured release signer" }
+        buildTypes.getByName("release") { signingConfig = signingConfigs.getByName("debug") }
     }
     if (ciRun != null) {
         // The runner generates a new debug certificate for each build. Keep

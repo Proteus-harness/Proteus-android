@@ -8,7 +8,6 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -29,8 +28,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -99,6 +99,8 @@ internal fun SessionDrawer(
             grouped = grouped, changeGrouping = { setGrouped(it); scopeProject(null) },
             searching = searching, query = search, changeQuery = { search = it; top() },
             beginSearch = { filter = ChatFilter.ALL; searching = true; top() }, endSearch = ::endSearch,
+            canCreate = showing && ui.actionable, creating = ui.sending == Action.CREATE,
+            newChat = { create(directory.project?.project) },
         )
         if (!ui.online || !ui.fresh) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (ui.chats.isEmpty() && !ui.online) {
@@ -135,6 +137,10 @@ internal fun SessionDrawer(
                     )
                 }
             } else if (grouped && scoped == null) {
+                if (!searching) item(key = "project-title") {
+                    Text("Проекты", Modifier.padding(start = 16.dp, top = 4.dp, bottom = 2.dp).semantics { heading() },
+                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                }
                 directory.groups.forEach { (key, group) ->
                     val first = group.first()
                     val canFold = !searching && directory.visible == ChatFilter.ALL
@@ -151,7 +157,7 @@ internal fun SessionDrawer(
                             SessionCell(chat, ui.selected == chat.id, first, showing) { select(chat.id) }
                         }
                         if (group.size > directory.previewLimit) item(key = "more:$key") {
-                            ShowAllRow(first) { scopeProject(key) }
+                            ShowAllRow(first, group.size - directory.previewLimit) { scopeProject(key) }
                         }
                     }
                 }
@@ -169,16 +175,13 @@ internal fun SessionDrawer(
             }
         }
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
-            horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
+            Modifier.padding(horizontal = 8.dp, vertical = 4.dp).clip(OpenCodeShape.control)
+                .clickable(role = Role.Button) { focus.clearFocus(); settings() }.testTag("drawer-settings")
+                .heightIn(min = 40.dp).padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
-            DrawerNewSessionButton(showing && ui.actionable, ui.sending == Action.CREATE, Modifier.weight(1f, fill = false)) {
-                create(directory.project?.project)
-            }
-            IconButton(
-                onClick = { focus.clearFocus(); settings() },
-                modifier = Modifier.testTag("drawer-settings"),
-            ) { Icon(Icons.Rounded.Settings, "Настройки") }
+            Icon(painterResource(R.drawable.ic_settings), null, Modifier.size(17.dp))
+            Text("Настройки", style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
@@ -188,26 +191,26 @@ private fun DrawerHeader(
     grouped: Boolean, changeGrouping: (Boolean) -> Unit,
     searching: Boolean, query: String, changeQuery: (String) -> Unit,
     beginSearch: () -> Unit, endSearch: () -> Unit,
+    canCreate: Boolean, creating: Boolean, newChat: () -> Unit,
 ) {
     val focus = LocalFocusManager.current
     val request = remember { FocusRequester() }
     val colors = MaterialTheme.colorScheme
     var menu by remember { mutableStateOf(false) }
     Box(
-        Modifier.fillMaxWidth().background(colors.surfaceContainerLowest)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
         contentAlignment = Alignment.CenterEnd,
     ) {
-        if (!searching) Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 60.dp)) {
+        if (!searching) Box(Modifier.fillMaxWidth().padding(start = 6.dp, end = 90.dp)) {
             Row(
-                Modifier.heightIn(min = 48.dp).clip(MaterialTheme.shapes.small)
+                Modifier.heightIn(min = 40.dp).clip(MaterialTheme.shapes.small)
                     .clickable(role = Role.Button, onClickLabel = "Вид списка чатов") { menu = true },
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
-                Brand(21.dp)
+                Icon(painterResource(R.drawable.ic_chat), null, Modifier.size(17.dp))
                 Text(
-                    "Proteus", Modifier.weight(1f, fill = false),
-                    style = OpenCodeTextStyles.title3, fontWeight = FontWeight.Bold,
+                    "Сессии", Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(18.dp))
@@ -222,15 +225,16 @@ private fun DrawerHeader(
                 }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            FloatingDrawerControl(
-                modifier = (if (searching) Modifier.weight(1f) else Modifier.width(48.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            DrawerControl(
+                modifier = (if (searching) Modifier.weight(1f) else Modifier.width(40.dp))
                     .testTag(if (searching) "drawer-search-pill" else "drawer-search"),
+                filled = searching,
                 onClick = { if (searching) request.requestFocus() else beginSearch() },
             ) {
-                Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.width(if (searching) 40.dp else 48.dp), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.Search, if (searching) null else "Поиск по чатам и проектам", Modifier.size(20.dp))
+                Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.width(40.dp), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Search, if (searching) null else "Поиск по чатам и проектам", Modifier.size(17.dp))
                     }
                     if (searching) {
                         LaunchedEffect(Unit) { request.requestFocus() }
@@ -253,12 +257,16 @@ private fun DrawerHeader(
                     }
                 }
             }
+            if (!searching) IconButton(newChat, Modifier.size(40.dp).testTag("drawer-new-session"), enabled = canCreate) {
+                if (creating) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                else Icon(Icons.Rounded.Add, "Новый чат", Modifier.size(19.dp))
+            }
             AnimatedVisibility(
                 visible = searching,
                 enter = expandHorizontally() + fadeIn(),
                 exit = shrinkHorizontally() + fadeOut(),
             ) {
-                FloatingDrawerControl(Modifier.size(48.dp).testTag("drawer-search-cancel"), onClick = endSearch) {
+                DrawerControl(Modifier.size(48.dp).testTag("drawer-search-cancel"), onClick = endSearch) {
                     Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Close, "Закрыть поиск") }
                 }
             }
@@ -267,35 +275,18 @@ private fun DrawerHeader(
 }
 
 @Composable
-private fun FloatingDrawerControl(
+private fun DrawerControl(
     modifier: Modifier,
     enabled: Boolean = true,
     onClick: () -> Unit,
+    filled: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     Surface(
         modifier = modifier, onClick = onClick, enabled = enabled,
-        shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        color = if (filled) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent,
         contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.55f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shadowElevation = 1.5.dp, content = content,
+        content = content,
     )
-}
-
-@Composable
-private fun DrawerNewSessionButton(enabled: Boolean, sending: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    val glyph = 17f * LocalDensity.current.fontScale.coerceAtMost(28f / 17f)
-    val bearing = 2.75f * glyph / 17f
-    val rise = 0.75f * glyph / 17f
-    FloatingDrawerControl(modifier.testTag("drawer-new-session"), enabled, onClick) {
-        Row(
-            Modifier.heightIn(min = 50.dp).padding(start = maxOf(4f, (50f - glyph) / 2 - bearing).dp, end = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (sending) CircularProgressIndicator(Modifier.size(glyph.dp), strokeWidth = 2.dp)
-            else Icon(Icons.Rounded.Create, null, Modifier.offset(y = -rise.dp).size(glyph.dp))
-            Text("Новый чат", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
 }

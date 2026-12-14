@@ -66,7 +66,7 @@ internal fun desktopColors(source: String): Map<Appearance, ColorScheme> {
             primary = primary, onPrimary = primaryText,
             primaryContainer = button, onPrimaryContainer = foreground,
             secondary = link, onSecondary = background,
-            secondaryContainer = button, onSecondaryContainer = foreground,
+            secondaryContainer = color("slider.background"), onSecondaryContainer = foreground,
             tertiary = if (dark) Color(0xFF68D994) else Color(0xFF187441),
             onTertiary = background,
             tertiaryContainer = if (dark) Color(0xFF423521) else Color(0xFFFFF2CF),

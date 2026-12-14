@@ -48,7 +48,7 @@ class DirectoryTest {
     @Test fun projectPreviewDoesNotHideSearchResultsOrActionQueues() {
         val many = List(8) { rows.first().copy(id = it.toString(), updated = it.toLong()) }
         val overview = Directory(many, "", ChatFilter.ALL)
-        assertEquals(listOf("7", "6", "5"), overview.groups.getValue("1").take(overview.previewLimit).map { it.id })
+        assertEquals(listOf("7", "6", "5", "4", "3"), overview.groups.getValue("1").take(overview.previewLimit).map { it.id })
         for (directory in listOf(
             Directory(many, "", ChatFilter.PENDING),
             Directory(many, "ALPHA", ChatFilter.ALL),

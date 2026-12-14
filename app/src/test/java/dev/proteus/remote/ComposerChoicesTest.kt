@@ -71,4 +71,32 @@ class ComposerChoicesTest {
         val long = "Имя длинной модели ".repeat(80).trim()
         assertEquals(long, ComposerChoices.label(model.id, model.options.first().copy(name = long)))
     }
+
+    @Test fun providerGroupsAndSelectionComeFromDesktopEvenWhenModelNamesMatch() {
+        val first = "route:" + "1".repeat(64)
+        val second = "route:" + "2".repeat(64)
+        val response = Reply.read("""{"type":"options","chat":"c","settings":[{
+            "id":"model","name":"Модель","value":"$second","options":[
+                {"name":"Atlas","value":"$first","group":"ChatGPT"},
+                {"name":"Atlas","value":"$second","group":"Мой API"},
+                {"name":"Orion","value":"legacy"}
+            ]}]}""")
+        val field = Reply.options(response, "c").single()
+        assertEquals(listOf("ChatGPT", "Мой API", null), field.options.map { it.group })
+        assertEquals("Atlas", ComposerChoices.current(field))
+        assertEquals(second, ComposerChoices.search(field, "мой api").single().value)
+        assertEquals(first, ComposerChoices.search(field, "ChatGPT").single().value)
+        assertEquals(2, ComposerChoices.search(field, "Atlas").size)
+        assertTrue(ComposerChoices.search(field, "route:").isEmpty())
+    }
+
+    @Test fun stepperUsesOnlyActualStepsInTheOrderGivenByTheProvider() {
+        val levels = listOf("low", "high", "max", "persistent")
+        val full = effort.copy(options = listOf(
+            SessionOption("_default", "По умолчанию", null),
+        ) + levels.map { SessionOption("effort:$it", it, null) })
+        assertEquals(levels, full.effortSteps().map { it.name })
+        assertEquals("effort:persistent", full.effortSteps().last().value)
+        assertEquals("opaque:3", effort.effortSteps().single().value)
+    }
 }

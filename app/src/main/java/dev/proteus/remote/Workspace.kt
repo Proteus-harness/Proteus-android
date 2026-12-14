@@ -144,8 +144,7 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
     }
 
     Row(
-        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest)
-            .padding(horizontal = 4.dp).heightIn(min = 56.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 4.dp).heightIn(min = 52.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(48.dp)) {
@@ -165,13 +164,13 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
         Column(
             Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
                 .clickable(role = Role.Button, onClickLabel = "Сведения о чате") { info = true }
-                .testTag("session-title").heightIn(min = 48.dp).padding(horizontal = 8.dp, vertical = 3.dp),
+                .testTag("session-title").heightIn(min = 48.dp).padding(horizontal = 4.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.Center,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     title, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                 )
                 Icon(
                     Icons.Rounded.KeyboardArrowDown, null, Modifier.padding(start = 4.dp).size(16.dp),
@@ -179,10 +178,18 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
                 )
             }
             val subtitle = if (ui.online) project else ui.connectionLabel()
-            if (subtitle != null) Text(
-                subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (subtitle != null) Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (ui.online && chat != null && chat.hue != null && LocalAppSettings.current.showProjectIcons) {
+                    ProjectFolder(chat, collapsed = false)
+                }
+                Text(
+                    subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         Box {
             IconButton({ menu = true }, Modifier.testTag("session-menu")) {

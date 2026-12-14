@@ -3,7 +3,6 @@ package dev.proteus.remote
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.widget.Toast
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -18,7 +17,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -125,11 +128,10 @@ private fun CodeBlock(block: MarkdownBlock.Code, streaming: Boolean) {
         AnnotatedString(source.removeSuffix("\n").removeSuffix("\r"))
     }
     Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.widthIn(min = 104.dp).width(IntrinsicSize.Max),
+        shape = RoundedCornerShape(15.dp),
         color = colors.surfaceContainer,
         contentColor = colors.onSurface,
-        border = BorderStroke(0.5.dp, colors.outlineVariant),
     ) {
         Column {
             DisableSelection {
@@ -145,10 +147,9 @@ private fun CodeBlock(block: MarkdownBlock.Code, streaming: Boolean) {
                     CopyCode(source)
                 }
             }
-            HorizontalDivider(color = colors.outlineVariant)
             MarkdownBody(
-                text, MaterialTheme.typography.bodyMedium.copy(fontFamily = OpenCodeFonts.monospace),
-                streaming, Modifier.fillMaxWidth().padding(vertical = 10.dp), code = true,
+                text, MaterialTheme.typography.bodySmall.copy(fontFamily = OpenCodeFonts.monospace),
+                streaming, Modifier.fillMaxWidth().padding(bottom = 10.dp), codeLanguage = block.language,
             )
         }
     }
@@ -162,7 +163,7 @@ private fun CopyCode(source: String) {
         delay(1800)
         copied = false
     }
-    TextButton(
+    IconButton(
         onClick = {
             try {
                 val clipboard = checkNotNull(context.getSystemService(ClipboardManager::class.java))
@@ -173,20 +174,18 @@ private fun CopyCode(source: String) {
             }
         },
         enabled = source.isNotEmpty(),
-        modifier = Modifier.heightIn(min = 48.dp),
-        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+        modifier = Modifier.size(34.dp),
     ) {
-        if (copied) Icon(Icons.Rounded.Check, null, Modifier.size(17.dp))
-        else Icon(painterResource(R.drawable.ic_clipboard), null, Modifier.size(17.dp))
-        Spacer(Modifier.width(5.dp))
-        Text(if (copied) "Скопировано" else "Копировать", style = MaterialTheme.typography.labelMedium)
+        if (copied) Icon(Icons.Rounded.Check, "Скопировано", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.tertiary)
+        else Icon(painterResource(R.drawable.ic_clipboard), "Копировать код", Modifier.size(16.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 @Composable
 private fun MarkdownBody(
     text: AnnotatedString, style: TextStyle, streaming: Boolean, modifier: Modifier,
-    code: Boolean = false, muted: Boolean = false,
+    codeLanguage: String? = null, muted: Boolean = false,
 ) {
     // Bound a single Android text layout even for thousands of hard breaks.
     // Each page remains accessible, and the code action copies all pages.
@@ -197,19 +196,21 @@ private fun MarkdownBody(
         if (pages.size == 1) text else text.subSequence(pages[page], pages.getOrNull(page + 1) ?: text.length)
     }
     Column(modifier) {
-        val layout = if (code) {
-            // Keep ordinary lines intact. Wrap only exceptionally long lines
-            // rather than asking Android to allocate an unbounded width.
-            Modifier.horizontalScroll(rememberScrollState()).widthIn(max = 2048.dp).padding(horizontal = 12.dp)
-        } else Modifier
-        Text(
-            shown, layout, style = style,
-            color = when {
-                muted -> MaterialTheme.colorScheme.onSurfaceVariant
-                code || LocalAppSettings.current.highContrast -> MaterialTheme.colorScheme.onSurface
-                else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.92f)
-            },
-        )
+        if (codeLanguage != null) {
+            val gutter = remember(text.text, page, codeLanguage) {
+                codeGutter(codeLanguage, text.text, pages[page], shown.length)
+            }
+            CodePage(shown, style, gutter)
+        } else {
+            Text(
+                shown, style = style,
+                color = when {
+                    muted -> MaterialTheme.colorScheme.onSurfaceVariant
+                    LocalAppSettings.current.highContrast -> MaterialTheme.colorScheme.onSurface
+                    else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.92f)
+                },
+            )
+        }
         if (pages.size > 1) DisableSelection {
             Row(
                 Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -224,4 +225,33 @@ private fun MarkdownBody(
             }
         }
     }
+}
+
+@Composable
+private fun CodePage(text: AnnotatedString, style: TextStyle, gutter: List<CodeLine>) {
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val paint = remember(density, style, colors.onSurfaceVariant) {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = with(density) { style.fontSize.toPx() }
+            color = colors.onSurfaceVariant.toArgb()
+            textAlign = android.graphics.Paint.Align.RIGHT
+        }
+    }
+    val inset = gutter.lastOrNull()?.let { with(density) { paint.measureText(it.label).toDp() } + 10.dp } ?: 0.dp
+    var layout by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+    // Draw in the margin so numbers never enter a selection. Use actual
+    // baselines, including when Android wraps an exceptionally wide line.
+    Text(
+        text, style = style, color = colors.onSurface, onTextLayout = { layout = it },
+        modifier = Modifier.padding(start = 12.dp).drawBehind {
+            val result = layout ?: return@drawBehind
+            for (line in gutter) {
+                val y = result.getLineBaseline(result.getLineForOffset(line.offset))
+                drawContext.canvas.nativeCanvas.drawText(line.label, inset.toPx() - 10.dp.toPx(), y, paint)
+            }
+        }.padding(start = inset).horizontalScroll(rememberScrollState())
+            .widthIn(max = 2048.dp).padding(end = 12.dp),
+    )
 }

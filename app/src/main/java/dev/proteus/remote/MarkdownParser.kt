@@ -376,3 +376,22 @@ internal fun markdownPages(text: String): List<Int> = buildList {
         }
     }
 }
+
+internal data class CodeLine(val offset: Int, val label: String)
+
+// Same unnumbered text fences as Desktop. Count logical lines across
+// pages, including CRLF and a page that starts midway through a line.
+internal fun codeGutter(language: String, source: String, start: Int, length: Int): List<CodeLine> {
+    when (language.trim().lowercase()) {
+        "", "md", "markdown", "text", "plaintext", "txt", "text/plain", "text/markdown" -> return emptyList()
+    }
+    val lines = mutableListOf<CodeLine>()
+    var number = 1
+    for (i in 0 until start + length) {
+        if (i == 0 || source[i - 1] == '\n' || (source[i - 1] == '\r' && source[i] != '\n')) {
+            if (i >= start) lines.add(CodeLine(i - start, number.toString()))
+            number++
+        }
+    }
+    return lines
+}

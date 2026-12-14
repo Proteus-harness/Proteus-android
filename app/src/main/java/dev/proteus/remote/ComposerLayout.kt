@@ -40,7 +40,7 @@ internal fun ComposerLayout(
             ),
         )
         val height = maxOf(target, field.height + reserve).coerceIn(constraints.minHeight, constraints.maxHeight)
-        val inputY = if (layout.inlineStop) (height - field.height) / 2 else 8.dp.roundToPx()
+        val inputY = if (layout.inlineStop) (height - field.height) / 2 else 6.dp.roundToPx()
         layout(width, height) {
             leadingControls.placeRelative(0, height - leadingControls.height)
             trailingControl.placeRelative(width - target, height - target)

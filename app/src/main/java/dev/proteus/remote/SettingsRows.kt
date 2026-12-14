@@ -1,7 +1,10 @@
 // Adapted from anomalyco/opencode-mobile, android/feature/settings/SettingsRows.kt (MIT).
 package dev.proteus.remote
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
@@ -16,11 +19,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.foundation.border
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
@@ -35,17 +38,17 @@ internal fun LazyListScope.settingsSection(
     rows: @Composable ColumnScope.() -> Unit,
 ) {
     item(key = key, contentType = "settings-section") {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) {
             if (header != null) {
                 Text(
                     header, style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() },
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(start = 2.dp, bottom = 7.dp, top = 4.dp).semantics { heading() },
                 )
             }
             Surface(
                 color = LocalSettingsColors.current.card, contentColor = MaterialTheme.colorScheme.onSurface,
-                shape = OpenCodeShape.card,
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) { Column(content = rows) }
             if (footer != null) {
@@ -61,24 +64,24 @@ internal fun LazyListScope.settingsSection(
 @Composable
 internal fun SettingsDivider(inset: Boolean = false) {
     HorizontalDivider(
-        Modifier.padding(start = if (inset) 56.dp else 16.dp),
-        color = LocalSettingsColors.current.divider, thickness = 1.dp,
+        Modifier.padding(start = if (inset) 42.dp else 12.dp),
+        color = LocalSettingsColors.current.divider, thickness = 0.5.dp,
     )
 }
 
 @Composable
 internal fun SettingsRowFrame(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
     Row(
-        modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier.fillMaxWidth().heightIn(min = 38.dp).padding(horizontal = 12.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically, content = content,
     )
 }
 
 @Composable
 internal fun RowScope.SettingsRowText(title: String, summary: String? = null) {
-    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Text(title, style = OpenCodeTextStyles.callout, fontWeight = FontWeight.Medium)
+    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyMedium)
         if (summary != null) {
             Text(summary, style = OpenCodeTextStyles.footnote, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -86,9 +89,9 @@ internal fun RowScope.SettingsRowText(title: String, summary: String? = null) {
 }
 
 @Composable
-internal fun SettingsRow(title: String, icon: ImageVector, summary: String? = null, click: () -> Unit) {
+internal fun SettingsRow(title: String, icon: Painter, summary: String? = null, click: () -> Unit) {
     SettingsRowFrame(Modifier.clickable(role = Role.Button, onClick = click)) {
-        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(icon, contentDescription = null, modifier = Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         SettingsRowText(title, summary)
     }
 }
@@ -98,12 +101,20 @@ internal fun SettingsToggleRow(title: String, checked: Boolean, change: (Boolean
     val colors = LocalSettingsColors.current
     SettingsRowFrame(Modifier.toggleable(checked, role = Role.Switch, onValueChange = change)) {
         SettingsRowText(title)
-        Switch(
-            checked, onCheckedChange = null,
-            colors = SwitchDefaults.colors(
-                checkedTrackColor = colors.selection, checkedThumbColor = colors.onSelection,
-            ),
+        // The whole row is the switch. Its visual indicator follows the compact desktop control.
+        val scheme = MaterialTheme.colorScheme
+        val track by animateColorAsState(
+            if (checked) colors.selection else scheme.onSurface.copy(alpha = 0.1f), label = "track",
         )
+        val position by animateDpAsState(if (checked) 16.dp else 0.dp, label = "switch")
+        val shape = RoundedCornerShape(6.dp)
+        Box(Modifier.size(36.dp, 20.dp).background(track, shape)
+            .then(if (!checked) Modifier.border(0.75.dp, scheme.onSurfaceVariant, shape) else Modifier)
+            .padding(2.dp)) {
+            Box(Modifier.offset(x = position).size(16.dp).background(
+                if (checked) colors.onSelection else scheme.onSurfaceVariant, RoundedCornerShape(4.dp),
+            ))
+        }
     }
 }
 
@@ -113,9 +124,15 @@ internal fun <T> SettingsMenuRow(
 ) {
     var expanded by remember { mutableStateOf(false) }
     SettingsRowFrame(Modifier.clickable(role = Role.Button) { expanded = true }) {
-        SettingsRowText(title, label(selection))
+        SettingsRowText(title)
         Box {
-            Icon(Icons.Rounded.KeyboardArrowDown, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest, OpenCodeShape.control)
+                .padding(horizontal = 7.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(label(selection), style = MaterialTheme.typography.bodySmall)
+                Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(14.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
                 for (value in options) {
                     DropdownMenuItem(
@@ -134,14 +151,14 @@ internal fun AppearanceModes(selected: AppearanceColorScheme, onSelect: (Appeara
     val scheme = MaterialTheme.colorScheme
     val colors = LocalSettingsColors.current
     Row(
-        Modifier.padding(10.dp).fillMaxWidth().clip(OpenCodeShape.control)
+        Modifier.padding(6.dp).fillMaxWidth().clip(OpenCodeShape.control)
             .background(scheme.surfaceContainerHighest).padding(3.dp).selectableGroup()
             .height(IntrinsicSize.Min),
     ) {
         for (option in AppearanceColorScheme.entries) {
             val active = selected == option
             Box(
-                Modifier.weight(1f).heightIn(min = 48.dp).fillMaxHeight().clip(OpenCodeShape.control)
+                Modifier.weight(1f).heightIn(min = 34.dp).fillMaxHeight().clip(OpenCodeShape.control)
                     .then(if (active) Modifier.background(colors.selection) else Modifier)
                     .selectable(active, role = Role.RadioButton) { onSelect(option) }.padding(4.dp),
                 contentAlignment = Alignment.Center,

@@ -40,7 +40,7 @@ internal class Directory(
     val groups = recent.groupBy { it.groupKey }
 
     // Search and action queues show every match. Only a project overview is shortened.
-    val previewLimit = if (project == null && search.isBlank() && visible == ChatFilter.ALL) 3 else Int.MAX_VALUE
+    val previewLimit = if (project == null && search.isBlank() && visible == ChatFilter.ALL) 5 else Int.MAX_VALUE
 
     fun count(filter: ChatFilter) = when (filter) {
         ChatFilter.ALL -> matching.size

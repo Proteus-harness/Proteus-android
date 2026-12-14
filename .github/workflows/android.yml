@@ -94,6 +94,9 @@ jobs:
         working-directory: dist
         run: |
           apksigner verify *.apk
+          if [[ "$SIGN_RELEASE" == true ]]; then
+            python3 ../scripts/check_update.py *.apk
+          fi
           for abi in arm64-v8a x86_64; do
             unzip -t *.apk "lib/$abi/libproteus_phone.so"
           done
@@ -111,7 +114,7 @@ jobs:
 
   publish:
     needs: apk
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.apk.outputs.variant == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -127,7 +130,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-          VARIANT: ${{ needs.apk.outputs.variant }}
           NAME: ${{ needs.apk.outputs.artifact }}
         run: |
           set -euo pipefail
@@ -136,11 +138,7 @@ jobs:
           sha256sum -- "$NAME.apk" | diff -u SHA256SUMS -
           echo 'Android 10+ · arm64-v8a и x86_64. Скачайте APK из раздела Assets.' > notes.md
           echo >> notes.md
-          if [[ "$VARIANT" == release ]]; then
-            echo 'Подписанная сборка Proteus. Для обновления поверх прежней версии нужна та же подпись.' >> notes.md
-          else
-            echo 'Тестовая сборка Proteus CI. Устанавливается рядом с Proteus и требует отдельной привязки. Отладочная подпись меняется между сборками.' >> notes.md
-          fi
+          echo 'Обновляет основное приложение Proteus. Тестовый Proteus CI устанавливался отдельно.' >> notes.md
           if status=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             [[ "$status" == true ]] || { echo 'Release already published'; exit 1; }
           else

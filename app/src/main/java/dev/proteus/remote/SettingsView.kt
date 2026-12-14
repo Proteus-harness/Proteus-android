@@ -8,9 +8,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.List
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -124,12 +123,11 @@ internal fun SettingsPageScaffold(
         Modifier.widthIn(max = 720.dp).fillMaxSize().semantics { paneTitle = title },
     ) {
         Row(
-            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                .heightIn(min = 56.dp).padding(start = 4.dp, end = 16.dp),
+            Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 4.dp, end = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Назад") }
-            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         }
         aboveList?.invoke()
         LazyColumn(
@@ -152,23 +150,26 @@ private fun LazyListScope.rootSections(
 ) {
     settingsSection("connection") {
         SettingsRowFrame(Modifier.clickable(role = Role.Button) { open(SettingsPage.CONNECTION) }) {
-            Brand(36.dp)
+            Brand(26.dp)
             SettingsRowText("Proteus Desktop", ui.settingsConnectionLabel())
             Box(
-                Modifier.size(9.dp).background(
+                Modifier.size(7.dp).background(
                     if (ui.online) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline,
                     OpenCodeShape.circle,
                 )
             )
         }
     }
-    settingsSection("preferences") {
-        SettingsRow("Оформление", Icons.Rounded.Edit, mobileThemes[settings.theme]) { open(SettingsPage.APPEARANCE) }
+    settingsSection("preferences", "Клиент") {
+        SettingsRow("Оформление", painterResource(R.drawable.ic_appearance), mobileThemes[settings.theme]) { open(SettingsPage.APPEARANCE) }
         SettingsDivider(inset = true)
-        SettingsRow("Чаты", Icons.AutoMirrored.Rounded.List, "Ввод, сообщения и инструменты") { open(SettingsPage.SESSIONS) }
+        SettingsRow("Чаты", painterResource(R.drawable.ic_chat)) { open(SettingsPage.SESSIONS) }
     }
-    settingsSection("reset", footer = "Изменения сохраняются только на этом устройстве.") {
-        SettingsRow("Сбросить настройки", Icons.Rounded.Refresh, click = reset)
+    settingsSection("reset") {
+        SettingsRowFrame(Modifier.clickable(role = Role.Button, onClick = reset)) {
+            Text("Сбросить настройки", style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
     item("version") {
         val context = LocalContext.current
@@ -181,16 +182,25 @@ private fun LazyListScope.rootSections(
     }
 }
 
+@Composable
+private fun ConnectionValue(label: String, value: String) {
+    SettingsRowFrame {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Text(value, Modifier.weight(1.4f, fill = false), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End)
+    }
+}
+
 private fun LazyListScope.connectionSections(
     ui: ClientState, disconnect: () -> Unit, forget: () -> Unit,
 ) {
     settingsSection("status", "Proteus Desktop") {
-        SettingsRowFrame { SettingsRowText("Соединение", ui.settingsConnectionLabel()) }
+        ConnectionValue("Соединение", ui.settingsConnectionLabel())
         SettingsDivider()
-        SettingsRowFrame { SettingsRowText("Привязка", if (ui.paired) "Сохранена на телефоне" else "Нет") }
+        ConnectionValue("Привязка", if (ui.paired) "Сохранена" else "Нет")
         if (ui.online) {
             SettingsDivider()
-            SettingsRowFrame { SettingsRowText("Доступно чатов", ui.chats.size.toString()) }
+            ConnectionValue("Чатов", ui.chats.size.toString())
         }
     }
     if (ui.paired && ui.phase != Phase.FORGETTING) {
@@ -202,7 +212,7 @@ private fun LazyListScope.connectionSections(
                 SettingsDivider()
             }
             SettingsRowFrame(Modifier.clickable(enabled = ui.sending == null, role = Role.Button, onClick = forget)) {
-                Text("Забыть компьютер", color = MaterialTheme.colorScheme.error, style = OpenCodeTextStyles.callout)
+                Text("Забыть компьютер", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
             }
         }
     }
@@ -224,7 +234,7 @@ private fun LazyListScope.connectionSections(
 }
 
 private fun LazyListScope.sessionsSections(settings: MobileSettings, update: (MobileSettings) -> Unit) {
-    settingsSection("composer", "Ввод", "По умолчанию Enter переносит строку.") {
+    settingsSection("composer", "Ввод") {
         SettingsToggleRow("Отправлять по Enter", settings.returnKeySends) { update(settings.copy(returnKeySends = it)) }
     }
     settingsSection("transcript", "Переписка") {
@@ -234,15 +244,13 @@ private fun LazyListScope.sessionsSections(settings: MobileSettings, update: (Mo
         SettingsDivider()
         SettingsToggleRow("Отметки времени", settings.showTimestamps) { update(settings.copy(showTimestamps = it)) }
         SettingsDivider()
-        SettingsToggleRow("Прокручивать к новым сообщениям", settings.autoScroll) { update(settings.copy(autoScroll = it)) }
+        SettingsToggleRow("Автопрокрутка", settings.autoScroll) { update(settings.copy(autoScroll = it)) }
         SettingsDivider()
-        SettingsToggleRow("Не гасить экран во время ответа", settings.keepScreenOn) { update(settings.copy(keepScreenOn = it)) }
+        SettingsToggleRow("Не гасить экран при ответе", settings.keepScreenOn) { update(settings.copy(keepScreenOn = it)) }
     }
     settingsSection("list", "Список чатов") {
         SettingsToggleRow("Группировать по проектам", settings.groupByProject) { update(settings.copy(groupByProject = it)) }
-        if (!settings.groupByProject) {
-            SettingsDivider()
-            SettingsToggleRow("Значки проектов", settings.showProjectIcons) { update(settings.copy(showProjectIcons = it)) }
-        }
+        SettingsDivider()
+        SettingsToggleRow("Значки проектов", settings.showProjectIcons) { update(settings.copy(showProjectIcons = it)) }
     }
 }

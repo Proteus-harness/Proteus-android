@@ -105,7 +105,11 @@ private fun BoxScope.Transcript(thread: ChatState) {
                 return@items
             }
             val user = message.role == "user"
-            Column(Modifier.fillMaxWidth().padding(vertical = if (user) 12.dp else 8.dp)) {
+            Column(Modifier.fillMaxWidth().padding(vertical = when {
+                user -> 10.dp
+                row.steps.isNotEmpty() -> 2.dp
+                else -> 6.dp
+            })) {
                 if (user) stamps[message]?.let { stamp ->
                     Text(
                         stamp, Modifier.align(Alignment.CenterHorizontally).padding(bottom = 16.dp),
@@ -153,7 +157,7 @@ private fun UserBubble(message: Message) {
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = MaterialTheme.colorScheme.onSurface,
-            shape = RoundedCornerShape(10.dp),
+            shape = RoundedCornerShape(15.dp),
             modifier = Modifier.widthIn(max = maxWidth * 0.82f),
         ) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -243,7 +247,7 @@ private fun ComposerAction(ui: ClientState, client: ClientSession, canSend: Bool
     val colors = MaterialTheme.colorScheme
     val face by animateColorAsState(
         when {
-            !enabled -> colors.surfaceContainerHigh
+            !enabled -> colors.onSurface.copy(alpha = 0.1f)
             stopping -> colors.onSurface
             else -> colors.primary
         }, label = "sendFace",
@@ -261,17 +265,17 @@ private fun ComposerAction(ui: ClientState, client: ClientSession, canSend: Bool
             if (stopping) stateDescription = ui.runLabel()
         },
     ) {
-        Box(Modifier.size(40.dp).background(face, CircleShape), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(26.dp).background(face, RoundedCornerShape(7.dp)), contentAlignment = Alignment.Center) {
             when {
                 ui.sending == Action.SEND || ui.sending == Action.CANCEL ->
                     CircularProgressIndicator(Modifier.size(17.dp), color = ink, strokeWidth = 2.dp)
                 stopping -> Box(Modifier.size(14.dp).background(ink, RoundedCornerShape(3.dp)))
-                else -> Canvas(Modifier.size(20.dp)) {
+                else -> Canvas(Modifier.size(15.dp)) {
                     val tip = Offset(center.x, 2.dp.toPx())
                     val stroke = 2.dp.toPx()
                     drawLine(ink, tip, Offset(center.x, size.height - 2.dp.toPx()), stroke, StrokeCap.Round)
                     for (sign in listOf(-1, 1)) {
-                        drawLine(ink, tip, tip + Offset(sign * 7.dp.toPx(), 7.dp.toPx()), stroke, StrokeCap.Round)
+                        drawLine(ink, tip, tip + Offset(sign * 5.dp.toPx(), 5.dp.toPx()), stroke, StrokeCap.Round)
                     }
                 }
             }
@@ -333,7 +337,6 @@ private fun Composer(
     var panel by remember(ui.selected) { mutableStateOf<ComposerPanel?>(null) }
     fun open(next: ComposerPanel) {
         focus.clearFocus()
-        if (next.settingId != null && ui.optionsStatus != OptionsStatus.ERROR) client.refreshOptions()
         panel = next
     }
     val settings = LocalAppSettings.current
@@ -343,13 +346,13 @@ private fun Composer(
         focus.clearFocus()
         if (ui.unconfirmed) open(ComposerPanel.CONFIRM) else client.send()
     }
+    if (!layout.inlineStop) ModelBadge(ui, client, layout, visible = panel) { panel = it }
     Surface(
-        shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(15.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.padding(horizontal = 12.dp, vertical = layout.composerPaddingDp.dp).fillMaxWidth(),
+        modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = layout.composerPaddingDp.dp).fillMaxWidth(),
     ) {
-        Column(Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+        Column(Modifier.padding(horizontal = 4.dp, vertical = 2.dp)) {
             if (layout.heightDp >= 260 && ui.attachments.isNotEmpty()) AttachmentStrip(ui, client)
             ComposerLayout(
                 layout = layout,
@@ -375,7 +378,6 @@ private fun Composer(
                 leading = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         AddButton(ui, client::cancelImport) { open(ComposerPanel.ATTACHMENTS) }
-                        if (!layout.inlineStop) ChatOptionsButtons(ui, ::open)
                     }
                 },
                 trailing = { ComposerAction(ui, client, canSend, ::submit) },
@@ -383,7 +385,9 @@ private fun Composer(
         }
     }
 
-    panel?.let { visible -> ComposerDialog(visible, ui, client, pick) { panel = null } }
+    panel?.takeIf { it.settingId == null }?.let { visible ->
+        ComposerDialog(visible, ui, client, pick) { panel = null }
+    }
     if (bytes > MAX_TEXT * 9 / 10) {
         Text(
             "$bytes / $MAX_TEXT байт", Modifier.fillMaxWidth().padding(end = 18.dp, bottom = 8.dp),

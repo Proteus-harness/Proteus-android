@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MarkdownParserTest {
+    @Test fun codeNumbersFollowSourceLinesAndSkipPlainFences() {
+        val code = "a\r\n\nbb\nc"
+        assertEquals(listOf(CodeLine(0, "1"), CodeLine(3, "2"), CodeLine(4, "3"), CodeLine(7, "4")),
+            codeGutter("sh", code, 0, code.length))
+        assertEquals(listOf(CodeLine(0, "3"), CodeLine(3, "4")), codeGutter("rs", code, 4, 4))
+        assertEquals(listOf(CodeLine(2, "4")), codeGutter("kotlin", code, 5, 3))
+        for (plain in listOf("", "md", "TEXT", "text/markdown", "txt", "plaintext")) {
+            assertTrue(codeGutter(plain, code, 0, code.length).isEmpty())
+        }
+    }
+
     private fun prose(source: String) = (MarkdownParser().parse(source).single() as MarkdownBlock.Prose).content
     private fun MarkdownText.parts(mark: Mark) =
         spans.filter { it.mark == mark }.map { text.substring(it.start, it.end) }
