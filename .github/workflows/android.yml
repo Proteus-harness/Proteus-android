@@ -43,7 +43,9 @@ jobs:
         run: |
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
           cd native
-          rustup toolchain install --no-self-update --profile minimal --target aarch64-linux-android,x86_64-linux-android
+          rustup toolchain install --no-self-update --profile minimal
+          rustup target add aarch64-linux-android x86_64-linux-android
+          rustup target list --installed
 
       - name: Build, run JVM and iroh loopback tests, and lint
         run: |
