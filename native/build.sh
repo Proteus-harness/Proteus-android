@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export CARGO_TARGET_DIR="$PWD/target"
 export CARGO_INCREMENTAL=0
-args=(build --locked --release --jobs 1)
+args=(build --locked --release --jobs "${CARGO_BUILD_JOBS:-1}")
 if [[ $1 == jvm ]]; then
     exec cargo "${args[@]}" --features jvm-fixture
 fi

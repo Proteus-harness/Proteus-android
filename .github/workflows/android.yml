@@ -1,0 +1,98 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: '3'
+      SIGN_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && vars.ANDROID_SIGN_RELEASE == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            native/target
+          key: android-rust-${{ runner.os }}-${{ hashFiles('native/Cargo.*', 'native/rust-toolchain.toml', 'native/build.sh', '.github/workflows/android.yml') }}
+
+      - name: Install SDK, NDK and Rust targets
+        run: |
+          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;23.2.8568313'
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+          cd native
+          rustup toolchain install --no-self-update --profile minimal --target aarch64-linux-android,x86_64-linux-android
+
+      - name: Build, run JVM and iroh loopback tests, and lint
+        run: |
+          tasks=(:app:assembleDebug :app:testDebugUnitTest :app:lintDebug)
+          if [[ "$SIGN_RELEASE" == true ]]; then tasks+=(:app:assembleRelease); fi
+          ./gradlew --no-daemon --console=plain -PciRunNumber="$GITHUB_RUN_NUMBER" "${tasks[@]}"
+
+      - name: Collect APK
+        id: apk
+        run: |
+          variant=debug
+          if [[ "$SIGN_RELEASE" == true ]]; then variant=release; fi
+          dir="app/build/outputs/apk/$variant"
+          version=$(jq -er '.elements[0].versionName' "$dir/output-metadata.json")
+          if [[ "$variant" == release && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::The signing tag must match v$version"
+            exit 1
+          fi
+          name="Proteus-Android-$version-$variant-${GITHUB_SHA:0:8}"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          mkdir dist
+          if [[ "$variant" == debug ]]; then cp "$dir/app-debug.apk" "dist/$name.apk"; fi
+
+      - name: Sign opted-in version tags
+        if: env.SIGN_RELEASE == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          NAME: ${{ steps.apk.outputs.name }}
+        run: |
+          keystore=$(mktemp)
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          apksigner sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "dist/$NAME.apk" app/build/outputs/apk/release/app-release-unsigned.apk
+
+      - name: Verify signature and both native libraries
+        working-directory: dist
+        run: |
+          apksigner verify *.apk
+          for abi in arm64-v8a x86_64; do
+            unzip -t *.apk "lib/$abi/libproteus_phone.so"
+          done
+          sha256sum *.apk > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.apk.outputs.name }}
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

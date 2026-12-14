@@ -4,6 +4,7 @@ plugins {
 }
 
 val androidNdk = "23.2.8568313"
+val ciRun = providers.gradleProperty("ciRunNumber").orNull?.toInt()
 
 android {
     ndkVersion = androidNdk
@@ -14,9 +15,18 @@ android {
         applicationId = "dev.proteus.remote"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
+        versionCode = 2 + (ciRun ?: 0)
         versionName = "0.2.0"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+    if (ciRun != null) {
+        // The runner generates a new debug certificate for each build. Keep
+        // previews separate from the installed app and its Desktop pairing.
+        buildTypes.getByName("debug") {
+            applicationIdSuffix = ".ci"
+            versionNameSuffix = "-ci.$ciRun"
+        }
+        sourceSets.getByName("debug").res.directories.add("src/ci/res")
     }
     buildFeatures { compose = true }
     compileOptions {
