@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -28,6 +27,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
@@ -43,6 +43,7 @@ fun Workspace(ui: ClientState, client: ClientSession) {
     var sidebar by rememberSaveable { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
+    val settings = LocalOpenSettings.current
     val listState = rememberLazyListState()
     val selected = ui.selected
 
@@ -77,10 +78,16 @@ fun Workspace(ui: ClientState, client: ClientSession) {
         val directory = @Composable {
             SessionDrawer(
                 ui = ui, listState = listState, showing = showing,
+                // Opening settings must not depend on a cancellable drawer animation.
+                openSettings = {
+                    settings()
+                    if (modal) scope.launch { drawer.close() }
+                },
                 select = { id -> close(); client.select(id) },
                 create = { project -> client.create(project); close() },
                 browse = client::folders,
                 openFolder = { folder -> client.openFolder(folder); close() },
+                createProject = { parent, name -> client.createProject(parent, name); close() },
             )
         }
         val detail = @Composable {
@@ -125,6 +132,10 @@ fun Workspace(ui: ClientState, client: ClientSession) {
     }
 }
 
+// Updating a cached conversation must not displace the drawer or transcript.
+internal val ClientState.showConnectionProgress: Boolean
+    get() = !online || (!fresh && thread == null)
+
 internal fun ClientState.connectionLabel() = when {
     phase == Phase.RECONNECTING -> "Восстанавливаем связь…"
     !online -> "Подключение…"
@@ -156,7 +167,7 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
     ) {
         Box(Modifier.size(48.dp)) {
             IconButton(
-                onClick = open,
+                onClick = open, shape = ProteusShape.control,
                 modifier = Modifier.semantics { if (needsReply) stateDescription = "Другой чат ждёт ответа" },
             ) {
                 Icon(Icons.Rounded.Menu, when (sidebar) {
@@ -166,10 +177,10 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
                 })
             }
             if (needsReply) Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(8.dp)
-                .background(AttentionColor, CircleShape))
+                .background(AttentionColor, ProteusShape.circle))
         }
         Column(
-            Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
+            Modifier.weight(1f).clip(ProteusShape.control)
                 .clickable(role = Role.Button, onClickLabel = "Сведения о чате") { info = true }
                 .testTag("session-title").heightIn(min = 48.dp).padding(horizontal = 4.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.Center,
@@ -199,24 +210,25 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
             }
         }
         Box {
-            IconButton({ menu = true }, Modifier.testTag("session-menu")) {
+            IconButton({ menu = true }, Modifier.testTag("session-menu"), shape = ProteusShape.control) {
                 Icon(Icons.Rounded.MoreVert, "Действия чата")
             }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = ProteusShape.card) {
                 DropdownMenuItem(
                     text = { Text("Обновить чат") }, leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
                     enabled = ui.online && ui.sending == null, onClick = { menu = false; client.refresh() },
                 )
                 DropdownMenuItem(
-                    text = { Text("Настройки") }, leadingIcon = { Icon(Icons.Rounded.Settings, null) },
+                    text = { Text("Настройки") }, leadingIcon = { Icon(painterResource(R.drawable.ic_settings), null, Modifier.size(18.dp)) },
                     onClick = { menu = false; settings() },
                 )
             }
         }
     }
-    if (!ui.online || !ui.fresh) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (ui.showConnectionProgress) LinearProgressIndicator(Modifier.fillMaxWidth())
 
     if (info) AlertDialog(
+        shape = ProteusShape.card,
         onDismissRequest = { info = false },
         title = { Text("Сведения о чате") },
         text = {
@@ -233,8 +245,8 @@ private fun SessionHeader(ui: ClientState, client: ClientSession, sidebar: Boole
                 SelectionContainer { Text(id, style = MaterialTheme.typography.bodySmall) }
             }
         },
-        confirmButton = { TextButton({ info = false }) { Text("Закрыть") } },
-        dismissButton = { TextButton({ copyId() }) { Text("Скопировать ID") } },
+        confirmButton = { TextButton({ info = false }, shape = ProteusShape.control) { Text("Закрыть") } },
+        dismissButton = { TextButton({ copyId() }, shape = ProteusShape.control) { Text("Скопировать ID") } },
     )
 }
 

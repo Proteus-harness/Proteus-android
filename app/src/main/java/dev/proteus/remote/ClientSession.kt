@@ -24,6 +24,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import java.security.SecureRandom
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 // Optional navigation preference, independent of the transport identity and transcript.
 interface LastChatStore {
@@ -41,6 +44,7 @@ class ClientSession(
     private val connector: Connector,
     private val deviceName: String,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: TimeSource = TimeSource.Monotonic,
 ) {
     private val mutable = MutableStateFlow(ClientState())
     val state = mutable.asStateFlow()
@@ -63,6 +67,8 @@ class ClientSession(
     private val readLock = Mutex()
     private var picker: Pair<String, PickKind>? = null
     private var optionsJob: Job? = null
+    private val recent = RecentChats()
+    private var optionsCheckedAt: TimeMark? = null
     private val target = MutableStateFlow(Target(null))
     private val directoryOpen = MutableStateFlow(false)
     private val navigation = store as? LastChatStore
@@ -125,6 +131,8 @@ class ClientSession(
         picker = null
         editing.value = null
         optionsJob?.cancel()
+        recent.clear()
+        optionsCheckedAt = null
         imports.values.toList().forEach { it.cancel() }
         imports.clear()
         drafts.clear()
@@ -187,6 +195,7 @@ class ClientSession(
                             ui = ui.copy(
                                 phase = Phase.READY, chats = chats, fresh = ui.selected == null,
                                 route = route, sending = null, supportsFolders = Reply.supportsFolders(directory),
+                                supportsCreateProject = Reply.supportsCreateProject(directory),
                             )
                             backoff = 1_000L
                             connected(client)
@@ -235,6 +244,10 @@ class ClientSession(
             ui = ClientState(Phase.UNPAIRED)
             enabled = false
             return null
+        }
+        if (peer != null && peer != identity.desktop.peer) {
+            clearChats()
+            ui = ClientState()
         }
         if (ticket == null) {
             ui = ui.copy(
@@ -291,6 +304,9 @@ class ClientSession(
     private suspend fun connected(client: Remote) = coroutineScope {
         connectedScope = this
         remote = client
+        // Even a short reconnect can install a new provider list on Desktop.
+        optionsCheckedAt = null
+        recent.expireOptions()
         // The drawer is a second reader. Opening it must not interrupt the
         // selected chat's stream or mark a stale transcript as actionable.
         launch {
@@ -344,7 +360,7 @@ class ClientSession(
                                 receive(snapshot)
                                 if (firstState) {
                                     firstState = false
-                                    refreshOptions()
+                                    ensureOptions()
                                 }
                             }
                         }
@@ -354,7 +370,8 @@ class ClientSession(
                     if (error.code != "not_found") throw error
                     if (ui.online && target.value == destination) {
                         val remaining = ui.chats.filterNot { it.id == destination.chat }
-                        ui = ui.copy(chats = remaining)
+                        // Discard the inaccessible preview before switching away.
+                        ui = ui.copy(chats = remaining, thread = null)
                         val next = remaining.maxByOrNull { it.updated }?.id
                         if (next == null) peer?.let { navigation?.rememberChat(it, null) }
                         select(next)
@@ -386,9 +403,12 @@ class ClientSession(
         optionsJob?.cancel()
         picker = null
         editing.value = null
+        val preview = chat?.let(recent::take)
+        ui.thread?.let { recent.put(RecentChats.Preview(it.preview(), ui.options, optionsCheckedAt)) }
+        optionsCheckedAt = preview?.checkedAt
         ui = (drafts[chat] ?: MessageDraft()).apply(ui.copy(
-            selected = chat, fresh = false, thread = null, prompt = null, answers = emptyMap(),
-            cancelledRun = null, options = emptyList(), optionsStatus = OptionsStatus.IDLE,
+            selected = chat, fresh = false, thread = preview?.thread, prompt = null, answers = emptyMap(),
+            cancelledRun = null, options = preview?.options.orEmpty(), optionsStatus = OptionsStatus.IDLE,
         ), chat in imports)
         target.value = Target(chat, target.value.revision + 1)
         if (chat != null) peer?.let { navigation?.rememberChat(it, chat) }
@@ -397,7 +417,8 @@ class ClientSession(
     fun refresh() {
         if (!ui.online) return
         optionsJob?.cancel()
-        ui = ui.copy(fresh = false, optionsStatus = OptionsStatus.IDLE)
+        optionsCheckedAt = null
+        ui = ui.awaitingSnapshot()
         target.value = target.value.copy(revision = target.value.revision + 1)
     }
 
@@ -527,6 +548,13 @@ class ClientSession(
         job.start()
     }
 
+    internal fun ensureOptions() {
+        if (!ui.online || !ui.fresh || ui.selected == null) return
+        if (optionsCheckedAt?.let { it.elapsedNow() < 1.minutes } == true) {
+            ui = ui.copy(optionsStatus = OptionsStatus.READY)
+        } else refreshOptions()
+    }
+
     fun refreshOptions() {
         val chat = ui.selected ?: return
         val client = remote ?: return
@@ -534,6 +562,7 @@ class ClientSession(
         if (!ui.online || !ui.fresh || ui.sending == Action.SET_OPTION || ui.optionsStatus == OptionsStatus.LOADING) return
         val destination = target.value
         optionsJob?.cancel()
+        optionsCheckedAt = null
         ui = ui.copy(optionsStatus = OptionsStatus.LOADING)
         optionsJob = live.launch {
             val settings = try {
@@ -551,6 +580,7 @@ class ClientSession(
             }
             ensureActive()
             if (ui.online && target.value == destination) {
+                optionsCheckedAt = clock.markNow()
                 ui = ui.copy(options = settings, optionsStatus = OptionsStatus.READY)
             }
         }
@@ -562,9 +592,14 @@ class ClientSession(
         val setting = ui.options.singleOrNull { it.id == id } ?: return
         if (setting.value == value || setting.options.none { it.value == value }) return
         optionsJob?.cancel()
+        optionsCheckedAt = null
         mutate(Action.SET_OPTION, Request.setOption(chat, id, value)) { reply ->
             val settings = Reply.options(reply, chat)
-            if (ui.selected == chat) ui = ui.copy(options = settings, optionsStatus = OptionsStatus.READY)
+            val checkedAt = clock.markNow()
+            if (ui.selected == chat) {
+                optionsCheckedAt = checkedAt
+                ui = ui.copy(options = settings, optionsStatus = OptionsStatus.READY)
+            } else recent.changed(chat, settings, checkedAt)
         }
     }
 
@@ -579,6 +614,16 @@ class ClientSession(
         }
     }
 
+    internal suspend fun toolDetail(chat: String, watch: String, row: String): ToolDetail {
+        val client = remote ?: throw ServerError("unavailable")
+        if (ui.selected != chat || !ui.online || !ui.fresh) throw ServerError("stale")
+        val destination = target.value
+        val result = client.call(Request.toolDetail(chat, watch, row))
+        currentCoroutineContext().ensureActive()
+        if (client !== remote || target.value != destination || !ui.online || !ui.fresh) throw ServerError("stale")
+        return Reply.toolDetail(result, chat, watch, row)
+    }
+
     internal suspend fun folders(parent: String?): ProjectFolders {
         val client = remote ?: throw ServerError("unavailable")
         if (!ui.online || !ui.supportsFolders) throw ServerError("unsupported")
@@ -586,6 +631,13 @@ class ClientSession(
         currentCoroutineContext().ensureActive()
         if (client !== remote) throw ServerError("unavailable")
         return Reply.folders(result, parent)
+    }
+
+    internal fun createProject(parent: ProjectFolderRef, name: String) {
+        if (!ui.supportsFolders || !ui.supportsCreateProject) return
+        val clean = name.trim()
+        if (!validFolderName(clean)) return
+        createInProject(null, clean, Request.createProject(parent.id, clean))
     }
 
     internal fun openFolder(folder: ProjectFolderRef) {
@@ -597,10 +649,12 @@ class ClientSession(
         createInProject(project)
     }
 
-    private fun createInProject(project: String?, folderName: String? = null) {
+    private fun createInProject(
+        project: String?, folderName: String? = null, request: JsonObject = Request.create(project),
+    ) {
         if (!ui.actionable || ui.selected != null && !directoryOpen.value) return
         val destination = target.value
-        mutate(Action.CREATE, Request.create(project)) {
+        mutate(Action.CREATE, request) {
             val chat = Reply.created(it)
             if (target.value != destination) return@mutate
             val existing = project?.let { id -> ui.chats.firstOrNull { it.project == id } }
@@ -705,7 +759,7 @@ class ClientSession(
                 if (action != Action.CREATE && action != Action.SET_OPTION) Reply.expect(reply, "ok")
                 success(reply)
                 ui = ui.copy(sending = null)
-                if (action == Action.SET_OPTION && ui.optionsStatus == OptionsStatus.IDLE) refreshOptions()
+                if (action == Action.SET_OPTION && ui.optionsStatus == OptionsStatus.IDLE) ensureOptions()
             } catch (_: ProtocolError) {
                 // A malformed ACK does not prove whether the action ran.
                 throw java.io.IOException()

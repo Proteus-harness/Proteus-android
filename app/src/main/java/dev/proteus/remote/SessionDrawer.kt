@@ -3,11 +3,9 @@ package dev.proteus.remote
 // Adapted from OpenCode Android (MIT): HomeViewDrawer, DrawerSearchPill,
 // DrawerStyle and ServerFlowTitle. Proteus keeps one paired computer.
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -24,10 +22,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.testTag
@@ -45,14 +43,21 @@ internal fun SessionDrawer(
     ui: ClientState,
     listState: LazyListState,
     showing: Boolean,
+    openSettings: () -> Unit,
     select: (String) -> Unit,
     create: (String?) -> Unit,
     browse: suspend (String?) -> ProjectFolders,
     openFolder: (ProjectFolderRef) -> Unit,
+    createProject: (ProjectFolderRef, String) -> Unit,
 ) {
     var browsing by remember { mutableStateOf(false) }
     if (browsing && showing && ui.online && ui.supportsFolders) {
-        ProjectBrowser(browse, ui.actionable, { browsing = false }) {
+        ProjectBrowser(browse, ui.actionable, { browsing = false }, if (ui.supportsCreateProject) {
+            { parent, name ->
+                browsing = false
+                createProject(parent, name)
+            }
+        } else null) {
             browsing = false
             openFolder(it)
         }
@@ -71,7 +76,6 @@ internal fun SessionDrawer(
     }
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
-    val settings = LocalOpenSettings.current
     val colors = MaterialTheme.colorScheme
 
     fun top() { scope.launch { listState.scrollToItem(0) } }
@@ -113,7 +117,7 @@ internal fun SessionDrawer(
             newChat = { create(directory.project?.project) },
             openProjects = if (ui.supportsFolders) ({ browsing = true }) else null,
         )
-        if (!ui.online || !ui.fresh) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (ui.showConnectionProgress) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (ui.chats.isEmpty() && !ui.online) {
             Box(Modifier.weight(1f)) { Working(ui.connectionLabel()) }
         } else LazyColumn(
@@ -186,9 +190,9 @@ internal fun SessionDrawer(
             }
         }
         Row(
-            Modifier.padding(horizontal = 8.dp, vertical = 4.dp).clip(ProteusShape.control)
-                .clickable(role = Role.Button) { focus.clearFocus(); settings() }.testTag("drawer-settings")
-                .heightIn(min = 40.dp).padding(horizontal = 8.dp),
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(ProteusShape.control)
+                .clickable(role = Role.Button, onClick = openSettings).testTag("drawer-settings")
+                .padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(painterResource(R.drawable.ic_settings), null, Modifier.size(17.dp))
@@ -203,108 +207,91 @@ private fun DrawerHeader(
     searching: Boolean, query: String, changeQuery: (String) -> Unit,
     beginSearch: () -> Unit, endSearch: () -> Unit,
     canCreate: Boolean, creating: Boolean, newChat: () -> Unit, openProjects: (() -> Unit)?,
-
 ) {
     val focus = LocalFocusManager.current
-    val request = remember { FocusRequester() }
     val colors = MaterialTheme.colorScheme
     var menu by remember { mutableStateOf(false) }
-    Box(
-        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
-        contentAlignment = Alignment.CenterEnd,
-    ) {
-        if (!searching) Box(Modifier.fillMaxWidth().padding(start = 6.dp, end = if (openProjects == null) 90.dp else 128.dp)) {
-            Row(
-                Modifier.heightIn(min = 40.dp).clip(MaterialTheme.shapes.small)
-                    .clickable(role = Role.Button, onClickLabel = "Вид списка чатов") { menu = true },
-                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(painterResource(R.drawable.ic_chat), null, Modifier.size(17.dp))
-                Text(
-                    "Сессии", Modifier.weight(1f, fill = false),
-                    style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(18.dp))
-            }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                listOf(true to "По проектам", false to "Недавние").forEach { (mode, label) ->
-                    DropdownMenuItem(
-                        text = { Text(label) },
-                        trailingIcon = { if (mode == grouped) Icon(Icons.Rounded.Check, null) },
-                        onClick = { menu = false; changeGrouping(mode) },
+    val angle by animateFloatAsState(if (menu) 180f else 0f, tween(180), label = "drawer-menu")
+    // Keep the header height fixed while the search field replaces its controls.
+    Crossfade(
+        targetState = searching, modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
+        animationSpec = tween(180), label = "drawer-search",
+    ) { searchMode ->
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (searchMode) {
+                val request = remember { FocusRequester() }
+                LaunchedEffect(searching) { if (searching) request.requestFocus() }
+                Row(
+                    Modifier.weight(1f).clip(ProteusShape.control).background(colors.surfaceContainer)
+                        .clickable { request.requestFocus() }.testTag("drawer-search-pill").heightIn(min = 40.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.width(40.dp), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Search, null, Modifier.size(17.dp))
+                    }
+                    BasicTextField(
+                        value = query, onValueChange = changeQuery,
+                        modifier = Modifier.weight(1f).focusRequester(request).padding(end = 8.dp),
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+                        cursorBrush = SolidColor(colors.onSurface),
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                        decorationBox = { field ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (query.isEmpty()) Text("Поиск по чатам и проектам", color = colors.onSurfaceVariant,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                field()
+                            }
+                        },
                     )
                 }
-            }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            DrawerControl(
-                modifier = (if (searching) Modifier.weight(1f) else Modifier.width(40.dp))
-                    .testTag(if (searching) "drawer-search-pill" else "drawer-search"),
-                filled = searching,
-                onClick = { if (searching) request.requestFocus() else beginSearch() },
-            ) {
-                Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.width(40.dp), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.Search, if (searching) null else "Поиск по чатам и проектам", Modifier.size(17.dp))
-                    }
-                    if (searching) {
-                        LaunchedEffect(Unit) { request.requestFocus() }
-                        BasicTextField(
-                            value = query, onValueChange = changeQuery,
-                            modifier = Modifier.weight(1f).focusRequester(request).padding(end = 8.dp),
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-                            cursorBrush = SolidColor(colors.onSurface),
-                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-                            decorationBox = { field ->
-                                Box(contentAlignment = Alignment.CenterStart) {
-                                    if (query.isEmpty()) Text("Поиск по чатам и проектам", color = colors.onSurfaceVariant,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    field()
-                                }
-                            },
+                IconButton(endSearch, Modifier.testTag("drawer-search-cancel"), shape = ProteusShape.control) {
+                    Icon(Icons.Rounded.Close, "Закрыть поиск")
+                }
+            } else {
+                Box(Modifier.weight(1f).padding(start = 6.dp)) {
+                    Row(
+                        Modifier.heightIn(min = 48.dp).clip(ProteusShape.control)
+                            .clickable(role = Role.Button, onClickLabel = "Вид списка чатов") { menu = true },
+                        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(painterResource(R.drawable.ic_chat), null, Modifier.size(17.dp))
+                        Text(
+                            "Сессии", Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
+                        Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(18.dp).rotate(angle))
+                    }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = ProteusShape.card) {
+                        listOf(true to "По проектам", false to "Недавние").forEach { (mode, label) ->
+                            DropdownMenuItem(
+                                text = { Text(label) },
+                                trailingIcon = { if (mode == grouped) Icon(Icons.Rounded.Check, null) },
+                                onClick = { menu = false; changeGrouping(mode) },
+                            )
+                        }
                     }
                 }
-            }
-            if (!searching && openProjects != null) {
-                IconButton(openProjects, Modifier.size(40.dp).testTag("drawer-open-folder"), enabled = canCreate) {
-                    Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_folder),
-                        "Открыть папку на компьютере", Modifier.size(17.dp))
+                IconButton(beginSearch, Modifier.testTag("drawer-search"), shape = ProteusShape.control) {
+                    Icon(Icons.Rounded.Search, "Поиск по чатам и проектам", Modifier.size(17.dp))
                 }
-            }
-            if (!searching) IconButton(newChat, Modifier.size(40.dp).testTag("drawer-new-session"), enabled = canCreate) {
-                if (creating) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-                else Icon(Icons.Rounded.Add, "Новый чат", Modifier.size(19.dp))
-            }
-            AnimatedVisibility(
-                visible = searching,
-                enter = expandHorizontally() + fadeIn(),
-                exit = shrinkHorizontally() + fadeOut(),
-            ) {
-                DrawerControl(Modifier.size(48.dp).testTag("drawer-search-cancel"), onClick = endSearch) {
-                    Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Close, "Закрыть поиск") }
+                if (openProjects != null) {
+                    IconButton(openProjects, Modifier.testTag("drawer-open-folder"),
+                        enabled = canCreate, shape = ProteusShape.control) {
+                        Icon(painterResource(R.drawable.ic_folder), "Открыть папку на компьютере", Modifier.size(17.dp))
+                    }
+                }
+                IconButton(newChat, Modifier.testTag("drawer-new-session"),
+                    enabled = canCreate, shape = ProteusShape.control) {
+                    if (creating) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                    else Icon(Icons.Rounded.Add, "Новый чат", Modifier.size(19.dp))
                 }
             }
         }
     }
-}
-
-@Composable
-private fun DrawerControl(
-    modifier: Modifier,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-    filled: Boolean = false,
-    content: @Composable () -> Unit,
-) {
-    Surface(
-        modifier = modifier, onClick = onClick, enabled = enabled,
-        shape = ProteusShape.control,
-        color = if (filled) MaterialTheme.colorScheme.surfaceContainer else Color.Transparent,
-        contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.55f),
-        content = content,
-    )
 }

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -55,7 +54,7 @@ fun ThreadScreen(ui: ClientState, client: ClientSession) {
                         EmptyState("Новая задача", "Напишите, что нужно сделать в этом проекте.")
                     }
                 } else {
-                    Transcript(thread)
+                    Transcript(thread, ui.online && ui.fresh, client)
                 }
             }
             if (running && !layout.inlineStop) RunStatus(ui)
@@ -74,30 +73,34 @@ fun ThreadScreen(ui: ClientState, client: ClientSession) {
 }
 
 @Composable
-private fun BoxScope.Transcript(thread: ChatState) {
+private fun BoxScope.Transcript(thread: ChatState, live: Boolean, client: ClientSession) {
     val prefs = LocalAppSettings.current
     val follow = prefs.autoScroll
     val zone = ZoneId.systemDefault()
     val stamps = remember(thread.messages, prefs.showTimestamps, zone) {
         if (prefs.showTimestamps) threadTimestamps(thread.messages, zone) else emptyMap()
     }
-    val rows = remember(thread.messages, prefs.tools, follow) {
-        threadRows(thread.messages, prefs.tools, follow)
-    }
-    // A reversed list anchors the viewport at the live end without pulling
-    // readers out of history. In manual mode the top visible message anchors
-    // streaming updates instead. Open at the bottom only on first entry.
-    val state = key(follow) { rememberLazyListState(if (follow) 0 else rows.lastIndex) }
+    val rows = remember(thread.messages, prefs.tools) { threadRows(thread.messages, prefs.tools) }
+    val end = rows.lastIndex + if (thread.truncated) 1 else 0
+    val state = rememberLazyListState(end)
     val scope = rememberCoroutineScope()
-    val showJump by remember(state, follow) {
-        derivedStateOf { if (follow) state.canScrollBackward else state.canScrollForward }
+    val details = remember(thread.chat) { CallDetails() }
+    val showJump by remember(state) { derivedStateOf { state.canScrollForward } }
+    // Lay out from the top. Disclosure and async preview sizes then move only
+    // the rows below the tapped header. Follow actual message changes when
+    // the reader was already at the end, never a local remeasurement.
+    DisposableEffect(thread.messages, end, follow) {
+        if (follow && !state.canScrollForward && !state.isScrollInProgress) {
+            state.requestScrollToItem(end)
+        }
+        onDispose {}
     }
     LazyColumn(
-        Modifier.fillMaxSize(), state = state, reverseLayout = follow,
+        Modifier.fillMaxSize(), state = state,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(0.dp, Alignment.Top),
+        verticalArrangement = Arrangement.Top,
     ) {
-        if (!follow && thread.truncated) item("truncated") { Truncated() }
+        if (thread.truncated) item("truncated") { Truncated() }
         items(rows, key = { it.key }, contentType = { it.message?.role }) { row ->
             val message = row.message
             if (message == null) {
@@ -117,25 +120,26 @@ private fun BoxScope.Transcript(thread: ChatState) {
                     )
                 }
                 when {
-                    row.steps.isNotEmpty() -> ToolActivity(row.steps, prefs.tools == ToolVisibility.EXPANDED)
+                    row.steps.isNotEmpty() -> ToolActivity(
+                        row.steps, prefs.tools == ToolVisibility.EXPANDED, live, details,
+                    ) { watch, rowId -> client.toolDetail(thread.chat, watch, rowId) }
                     user -> UserBubble(message)
                     message.role == "assistant" -> AssistantMarkdown(message.text, message.streaming)
                     else -> Detail(message)
                 }
             }
         }
-        if (follow && thread.truncated) item("truncated") { Truncated() }
     }
     if (showJump) {
         FilledIconButton(
-            onClick = { scope.launch { state.animateScrollToItem(if (follow) 0 else rows.lastIndex) } },
-            shape = CircleShape,
+            onClick = { scope.launch { state.animateScrollToItem(end) } },
+            shape = ProteusShape.control,
             colors = IconButtonDefaults.filledIconButtonColors(
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 contentColor = MaterialTheme.colorScheme.onSurface,
             ),
             modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp).size(44.dp)
-                .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
+                .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, ProteusShape.control),
         ) { Icon(Icons.Rounded.KeyboardArrowDown, "К последнему сообщению") }
     }
 }
@@ -346,7 +350,6 @@ private fun Composer(
         focus.clearFocus()
         if (ui.unconfirmed) open(ComposerPanel.CONFIRM) else client.send()
     }
-    if (!layout.inlineStop) ModelBadge(ui, client, layout, visible = panel) { panel = it }
     Surface(
         shape = ProteusShape.card, color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -378,6 +381,9 @@ private fun Composer(
                 leading = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         AddButton(ui, client::cancelImport) { open(ComposerPanel.ATTACHMENTS) }
+                        if (!layout.inlineStop) {
+                            ModelBadge(ui, client, layout, visible = panel) { panel = it }
+                        }
                     }
                 },
                 trailing = { ComposerAction(ui, client, canSend, ::submit) },

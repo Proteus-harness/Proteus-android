@@ -19,7 +19,7 @@ class ThreadPresentationTest {
     @Test fun bottomAndReadingAnchorsSurviveSendStreamingAndTheSlidingWindow() {
         val old = List(100, ::message)
         val initial = transcriptRows(old)
-        val bottom = initial.first().key
+        val bottom = initial.last().key
         val history = initial.first { it.message == old[45] }.key
         val sent = Message("100", "user", "Вопрос", false)
         val receiving = message(101).copy(streaming = true)
@@ -32,11 +32,11 @@ class ThreadPresentationTest {
         )
         for (messages in snapshots) {
             val rows = transcriptRows(messages.takeLast(100))
-            assertNull(rows.first().message)
-            assertEquals(bottom, rows.first().key)
-            assertEquals(messages.last(), rows[1].message)
+            assertNull(rows.last().message)
+            assertEquals(bottom, rows.last().key)
+            assertEquals(messages.last(), rows[rows.lastIndex - 1].message)
             assertEquals(old[45], rows.single { it.key == history }.message)
-            assertEquals(messages.takeLast(100), rows.mapNotNull { it.message }.reversed())
+            assertEquals(messages.takeLast(100), rows.mapNotNull { it.message })
         }
     }
 
@@ -44,7 +44,7 @@ class ThreadPresentationTest {
         val messages = listOf("bottom", "bottom", "truncated", "0:bottom").map { message(1).copy(id = it) }
         val keys = transcriptRows(messages).map { it.key } + "truncated"
         assertEquals(keys.size, keys.distinct().size)
-        assertEquals(transcriptRows(emptyList()).first().key, keys.first())
+        assertEquals(transcriptRows(emptyList()).last().key, keys[keys.lastIndex - 1])
     }
 
     @Test fun approvalAndAnswerShareTheQuestionButKeepDifferentActions() {
@@ -118,14 +118,14 @@ class ThreadPresentationTest {
         val last = first.copy(text = "apply_patch · failed")
         val question = first.copy(text = "request_user_input · waiting_input")
         val input = listOf(message(0), first, last, question, first, message(1))
-        val compact = threadRows(input, ToolVisibility.COMPACT, follow = false)
+        val compact = threadRows(input, ToolVisibility.COMPACT)
         assertEquals(listOf(first, last), compact[1].steps)
         assertEquals("failed", compact[1].steps.chainStatus())
         assertEquals(question, compact[2].message)
         assertEquals(compact.size, compact.map { it.key }.distinct().size)
-        assertEquals(compact.reversed(), threadRows(input, ToolVisibility.EXPANDED, follow = true))
-        val hidden = threadRows(input, ToolVisibility.HIDDEN, follow = true)
-        assertEquals(listOf(message(1), question, message(0)), hidden.mapNotNull { it.message })
+        assertEquals(compact, threadRows(input, ToolVisibility.EXPANDED))
+        val hidden = threadRows(input, ToolVisibility.HIDDEN)
+        assertEquals(listOf(message(0), question, message(1)), hidden.mapNotNull { it.message })
     }
 
     @Test fun desktopChainsUseParentReferencesAndKeepInterleavedToolsInPlace() {
@@ -139,7 +139,7 @@ class ThreadPresentationTest {
         assertEquals(listOf(0, 2), rows.last().parents)
         assertTrue(callRows(run.takeLast(1)).single().parents.isEmpty())
         val solo = call("terminal", "exec_command", group = null)
-        val groups = threadRows(run + solo + call("other", "search", group = "other"), ToolVisibility.COMPACT, false)
+        val groups = threadRows(run + solo + call("other", "search", group = "other"), ToolVisibility.COMPACT)
         assertEquals(listOf(4, 1, 1), groups.filter { it.message != null }.map { it.steps.size })
         assertEquals("Инструменты · 4", run.chainTitle(false))
         assertEquals("Code Mode", run.first().callName)

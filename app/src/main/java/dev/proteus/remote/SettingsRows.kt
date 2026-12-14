@@ -1,10 +1,10 @@
 // Adapted from anomalyco/opencode-mobile, android/feature/settings/SettingsRows.kt (MIT).
 package dev.proteus.remote
 
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
@@ -19,6 +19,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.foundation.border
 import androidx.compose.ui.semantics.Role
@@ -72,7 +74,7 @@ internal fun SettingsDivider(inset: Boolean = false) {
 @Composable
 internal fun SettingsRowFrame(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
     Row(
-        modifier.fillMaxWidth().heightIn(min = 38.dp).padding(horizontal = 12.dp, vertical = 5.dp),
+        modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically, content = content,
     )
@@ -103,17 +105,17 @@ internal fun SettingsToggleRow(title: String, checked: Boolean, change: (Boolean
         SettingsRowText(title)
         // The whole row is the switch. Its visual indicator follows the compact desktop control.
         val scheme = MaterialTheme.colorScheme
-        val track by animateColorAsState(
-            if (checked) colors.selection else scheme.onSurface.copy(alpha = 0.1f), label = "track",
+        val progress by animateFloatAsState(
+            if (checked) 1f else 0f, animationSpec = tween(180), label = "settings-switch",
         )
-        val position by animateDpAsState(if (checked) 16.dp else 0.dp, label = "switch")
+        val track = lerp(scheme.onSurface.copy(alpha = 0.1f), colors.selection, progress)
+        val thumb = lerp(scheme.onSurfaceVariant, colors.onSelection, progress)
         val shape = ProteusShape.control
-        Box(Modifier.size(36.dp, 20.dp).background(track, shape)
-            .then(if (!checked) Modifier.border(0.75.dp, scheme.onSurfaceVariant, shape) else Modifier)
-            .padding(2.dp)) {
-            Box(Modifier.offset(x = position).size(16.dp).background(
-                if (checked) colors.onSelection else scheme.onSurfaceVariant, RoundedCornerShape(4.dp),
-            ))
+        Box(
+            Modifier.size(36.dp, 20.dp).background(track, shape)
+                .border(0.75.dp, scheme.onSurfaceVariant.copy(alpha = 1f - progress), shape).padding(2.dp),
+        ) {
+            Box(Modifier.offset(x = 16.dp * progress).size(16.dp).background(thumb, shape))
         }
     }
 }
@@ -123,17 +125,24 @@ internal fun <T> SettingsMenuRow(
     title: String, selection: T, options: List<T>, label: (T) -> String, select: (T) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    SettingsRowFrame(Modifier.clickable(role = Role.Button) { expanded = true }) {
-        SettingsRowText(title)
+    val angle by animateFloatAsState(if (expanded) 180f else 0f, tween(180), label = "settings-menu")
+    // Let the selected value wrap below the title at large font scales.
+    FlowRow(
+        Modifier.fillMaxWidth().clickable(role = Role.Button) { expanded = true }
+            .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, Modifier.padding(end = 10.dp), style = MaterialTheme.typography.bodyMedium)
         Box {
             Row(Modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest, ProteusShape.control)
                 .padding(horizontal = 7.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(label(selection), style = MaterialTheme.typography.bodySmall)
-                Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(14.dp),
+                Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(14.dp).rotate(angle),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenu(expanded, onDismissRequest = { expanded = false }, shape = ProteusShape.card) {
                 for (value in options) {
                     DropdownMenuItem(
                         text = { Text(label(value)) },
@@ -157,15 +166,23 @@ internal fun AppearanceModes(selected: AppearanceColorScheme, onSelect: (Appeara
     ) {
         for (option in AppearanceColorScheme.entries) {
             val active = selected == option
+            val fill by animateColorAsState(
+                if (active) colors.selection else colors.selection.copy(alpha = 0f),
+                animationSpec = tween(180), label = "mode-background",
+            )
+            val text by animateColorAsState(
+                if (active) colors.onSelection else scheme.onSurface,
+                animationSpec = tween(180), label = "mode-text",
+            )
             Box(
-                Modifier.weight(1f).heightIn(min = 34.dp).fillMaxHeight().clip(ProteusShape.control)
-                    .then(if (active) Modifier.background(colors.selection) else Modifier)
+                Modifier.weight(1f).heightIn(min = 48.dp).fillMaxHeight().clip(ProteusShape.control)
+                    .background(fill)
                     .selectable(active, role = Role.RadioButton) { onSelect(option) }.padding(4.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     option.title, style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center,
-                    color = if (active) colors.onSelection else scheme.onSurface,
+                    color = text,
                 )
             }
         }

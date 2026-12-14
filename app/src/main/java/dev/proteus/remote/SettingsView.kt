@@ -1,12 +1,8 @@
 // Adapted from anomalyco/opencode-mobile, android/feature/settings/{SettingsView,SessionsSettingsView}.kt (MIT).
 package dev.proteus.remote
 
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -23,6 +19,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -35,8 +32,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 
-private enum class SettingsPage(val title: String) {
-    ROOT("Настройки"), APPEARANCE("Оформление"), THEMES("Темы"), SESSIONS("Чаты"), CONNECTION("Подключение")
+internal enum class SettingsPage(val title: String, val parent: SettingsPage? = null) {
+    ROOT("Настройки"),
+    APPEARANCE("Оформление", ROOT),
+    THEMES("Темы", APPEARANCE),
+    SESSIONS("Чаты", ROOT),
+    CONNECTION("Подключение", ROOT),
 }
 
 @Composable
@@ -55,11 +56,8 @@ internal fun SettingsView(
     var confirmReset by rememberSaveable { mutableStateOf(false) }
     val state = rememberSaveableStateHolder()
     val back: () -> Unit = {
-        when (page) {
-            SettingsPage.ROOT -> dismiss()
-            SettingsPage.THEMES -> page = SettingsPage.APPEARANCE
-            else -> page = SettingsPage.ROOT
-        }
+        val parent = page.parent
+        if (parent == null) dismiss() else page = parent
     }
     // A separate modal window keeps the live session, scroll position and draft composed.
     Dialog(
@@ -80,11 +78,11 @@ internal fun SettingsView(
                 Modifier.fillMaxSize().background(colors.canvas).windowInsetsPadding(WindowInsets.safeDrawing),
                 contentAlignment = Alignment.TopCenter,
             ) {
-                AnimatedContent(page, transitionSpec = {
-                    val sign = if (targetState == SettingsPage.ROOT || initialState == SettingsPage.THEMES) -1 else 1
-                    (fadeIn(tween(140)) + slideInHorizontally(tween(170)) { sign * it / 12 }) togetherWith
-                        fadeOut(tween(95))
-                }, label = "settings-page") { screen ->
+                // As on Desktop, keep the page anchored while its contents change.
+                Crossfade(
+                    targetState = page, modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
+                    animationSpec = tween(260), label = "settings-page",
+                ) { screen ->
                     state.SaveableStateProvider(screen.name) {
                         when (screen) {
                             SettingsPage.THEMES -> ThemesSettingsView(settings, palettes, dark, update, back)
@@ -111,13 +109,14 @@ internal fun SettingsView(
         }
         if (confirmReset) {
             AlertDialog(
+                shape = ProteusShape.card,
                 onDismissRequest = { confirmReset = false },
                 title = { Text("Сбросить настройки?") },
                 text = { Text("Оформление и настройки чатов вернутся к исходным значениям. Привязка компьютера сохранится.") },
                 confirmButton = {
-                    TextButton(onClick = { confirmReset = false; update(MobileSettings()) }) { Text("Сбросить") }
+                    TextButton(shape = ProteusShape.control, onClick = { confirmReset = false; update(MobileSettings()) }) { Text("Сбросить") }
                 },
-                dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Отмена") } },
+                dismissButton = { TextButton(shape = ProteusShape.control, onClick = { confirmReset = false }) { Text("Отмена") } },
             )
         }
     }
@@ -131,14 +130,15 @@ internal fun SettingsPageScaffold(
     aboveList: (@Composable () -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
-    Column(
-        Modifier.widthIn(max = 720.dp).fillMaxSize().semantics { paneTitle = title },
-    ) {
+    val focus = LocalFocusManager.current
+    Column(Modifier.fillMaxSize().semantics { paneTitle = title }) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 4.dp, end = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Назад") }
+            IconButton(onClick = { focus.clearFocus(); back() }, shape = ProteusShape.control) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Назад")
+            }
             Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         }
         aboveList?.invoke()

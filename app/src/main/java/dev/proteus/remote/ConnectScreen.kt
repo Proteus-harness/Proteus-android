@@ -129,7 +129,7 @@ fun ConnectScreen(ui: ClientState, client: ClientSession) {
                 Spacer(Modifier.width(8.dp))
                 Text("Вставить код", style = PairingActionLabel, textAlign = TextAlign.Center)
             }
-            TextButton(onClick = { manual = true }, modifier = Modifier.fillMaxWidth()) {
+            TextButton(shape = ProteusShape.control, onClick = { manual = true }, modifier = Modifier.fillMaxWidth()) {
                 Text("Ввести вручную", color = colors.onSurfaceVariant, style = OpenCodeTextStyles.subheadline)
             }
         }
@@ -142,6 +142,7 @@ private fun ManualCode(done: (String?) -> Unit) {
     var value by remember { mutableStateOf("") }
     val focus = remember { FocusRequester() }
     AlertDialog(
+        shape = ProteusShape.card,
         onDismissRequest = { done(null) },
         title = { Text("Код подключения") },
         text = {
@@ -159,8 +160,8 @@ private fun ManualCode(done: (String?) -> Unit) {
                 singleLine = true,
             )
         },
-        confirmButton = { TextButton({ done(value) }, enabled = value.isNotBlank()) { Text("Продолжить") } },
-        dismissButton = { TextButton({ done(null) }) { Text("Отмена") } },
+        confirmButton = { TextButton(shape = ProteusShape.control, onClick = { done(value) }, enabled = value.isNotBlank()) { Text("Продолжить") } },
+        dismissButton = { TextButton(shape = ProteusShape.control, onClick = { done(null) }) { Text("Отмена") } },
     )
 }
 
@@ -174,7 +175,7 @@ fun OfflineScreen(client: ClientSession) {
         PairingActionButton(client::retry, MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.onPrimary) {
             Text("Подключиться", style = PairingActionLabel)
         }
-        TextButton({ confirm = true }, modifier = Modifier.fillMaxWidth()) { Text("Забыть компьютер", color = MaterialTheme.colorScheme.error) }
+        TextButton(shape = ProteusShape.control, onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) { Text("Забыть компьютер", color = MaterialTheme.colorScheme.error) }
     }
     if (confirm) ForgetDialog(client) { confirm = false }
 }
@@ -182,13 +183,14 @@ fun OfflineScreen(client: ClientSession) {
 @Composable
 fun ForgetDialog(client: ClientSession, onForgotten: () -> Unit = {}, dismiss: () -> Unit) {
     AlertDialog(
+        shape = ProteusShape.card,
         onDismissRequest = dismiss,
         title = { Text("Забыть компьютер?") },
         text = { Text("Ключ телефона и черновики будут удалены. Для нового подключения понадобится другой код. Чаты на компьютере сохранятся.") },
         confirmButton = {
-            TextButton({ dismiss(); client.forget(); onForgotten() }) { Text("Забыть", color = MaterialTheme.colorScheme.error) }
+            TextButton(shape = ProteusShape.control, onClick = { dismiss(); client.forget(); onForgotten() }) { Text("Забыть", color = MaterialTheme.colorScheme.error) }
         },
-        dismissButton = { TextButton(dismiss) { Text("Отмена") } },
+        dismissButton = { TextButton(dismiss, shape = ProteusShape.control) { Text("Отмена") } },
     )
 }
 

@@ -11,7 +11,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -19,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.res.imageResource
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -79,8 +79,8 @@ private fun Proteus(client: ClientSession) {
                             if (!ui.online && ui.selected == null && ui.chats.isEmpty()) {
                                 Box(Modifier.fillMaxSize()) {
                                     Working(ui.connectionLabel())
-                                    IconButton(LocalOpenSettings.current, Modifier.align(Alignment.TopEnd)) {
-                                        Icon(Icons.Rounded.Settings, "Настройки")
+                                    IconButton(LocalOpenSettings.current, Modifier.align(Alignment.TopEnd), shape = ProteusShape.control) {
+                                        Icon(painterResource(R.drawable.ic_settings), "Настройки", Modifier.size(20.dp))
                                     }
                                 }
                             } else Workspace(ui, client)
@@ -112,7 +112,7 @@ fun Notice(message: String, dismiss: () -> Unit) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(message, Modifier.weight(1f).padding(start = 16.dp, top = 12.dp, bottom = 12.dp), style = MaterialTheme.typography.bodyMedium)
-            IconButton(onClick = dismiss) { Icon(Icons.Rounded.Close, "Закрыть уведомление") }
+            IconButton(onClick = dismiss, shape = ProteusShape.control) { Icon(Icons.Rounded.Close, "Закрыть уведомление") }
         }
     }
 }

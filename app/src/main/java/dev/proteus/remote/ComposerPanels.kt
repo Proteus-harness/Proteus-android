@@ -228,15 +228,16 @@ internal fun ComposerDialog(
 ) {
     if (panel == ComposerPanel.CONFIRM) {
         AlertDialog(
+            shape = ProteusShape.card,
             onDismissRequest = dismiss, containerColor = MaterialTheme.colorScheme.surfaceContainer,
             title = { Text("Отправить повторно?") },
             text = { Text("Ответ от компьютера не пришёл. Предыдущая задача могла запуститься. Проверьте чат, чтобы не отправить её дважды.") },
             confirmButton = {
-                TextButton({ dismiss(); client.send(confirmed = true) }, enabled = ui.canSend && ui.unconfirmed) {
+                TextButton(shape = ProteusShape.control, onClick = { dismiss(); client.send(confirmed = true) }, enabled = ui.canSend && ui.unconfirmed) {
                     Text("Отправить ещё раз")
                 }
             },
-            dismissButton = { TextButton(dismiss) { Text("Проверить чат") } },
+            dismissButton = { TextButton(dismiss, shape = ProteusShape.control) { Text("Проверить чат") } },
         )
         return
     }

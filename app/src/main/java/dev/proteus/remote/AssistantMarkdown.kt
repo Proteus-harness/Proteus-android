@@ -259,11 +259,12 @@ private fun PageControls(page: Int, count: Int, streaming: Boolean, select: (Int
             Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            TextButton({ select(page - 1) }, enabled = page > 0) { Text("Назад") }
+            TextButton(shape = ProteusShape.control, onClick = { select(page - 1) }, enabled = page > 0) { Text("Назад") }
             Text("Часть ${page + 1} из $count", style = MaterialTheme.typography.labelMedium)
             TextButton(
                 { select(if (streaming && page + 1 == count - 1) -1 else page + 1) },
                 enabled = page < count - 1,
+                shape = ProteusShape.control,
             ) { Text("Далее") }
         }
     }

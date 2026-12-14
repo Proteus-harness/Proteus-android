@@ -67,16 +67,16 @@ internal fun ModelBadge(
     val gap = with(LocalDensity.current) { 4.dp.roundToPx() }
     val position = remember(gap) { AboveBadge(gap) }
     Row(
-        Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, bottom = 4.dp),
+        Modifier.padding(end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box {
             Row(
-                Modifier.heightIn(min = 32.dp).clip(ProteusShape.control)
-                    .background(if (open) colors.surfaceContainerHigh else colors.surfaceContainer)
+                Modifier.heightIn(min = 34.dp).clip(ProteusShape.control)
+                    .background(if (open) colors.surfaceContainerHighest else colors.surfaceContainer)
                     .clickable(enabled = ui.idle && !busy, role = Role.Button, onClickLabel = "Модель и рассуждения") {
                         focus.clearFocus()
-                        if (!error) client.refreshOptions()
+                        if (!error) client.ensureOptions()
                         show(if (fields.firstOrNull()?.id == ComposerChoices.EFFORT) ComposerPanel.EFFORT else ComposerPanel.MODEL)
                     }.padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -84,7 +84,7 @@ internal fun ModelBadge(
             ) {
                 Text(caption, Modifier.weight(1f, fill = false),
                     style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                if (busy) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                if (busy && fields.isEmpty()) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
                 if (error) Icon(Icons.Rounded.Warning, "Ошибка загрузки моделей", Modifier.size(15.dp), colors.error)
             }
             if (visible != null && open) {
@@ -95,7 +95,7 @@ internal fun ModelBadge(
                         color = colors.surfaceContainer, contentColor = colors.onSurface,
                         border = BorderStroke(0.75.dp, colors.outlineVariant),
                     ) {
-                        Column(Modifier.animateContentSize(tween(155), alignment = Alignment.BottomStart).padding(horizontal = 10.dp, vertical = 5.dp)) {
+                        Column(Modifier.animateContentSize(tween(230), alignment = Alignment.BottomStart).padding(horizontal = 10.dp, vertical = 5.dp)) {
                             ModelPages(visible, ui, client) { show(null) }
                         }
                     }

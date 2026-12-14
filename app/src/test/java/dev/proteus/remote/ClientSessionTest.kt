@@ -2,6 +2,7 @@ package dev.proteus.remote
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.TestScope
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
+import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ClientSessionTest {
@@ -44,6 +46,8 @@ class ClientSessionTest {
         var catalog = emptyList<Pair<String, Long>>()
         var missing: String? = null
         var canBrowse = false
+        var canCreateProject = false
+        var projectRequest: JsonObject? = null
         var newProject: String? = null
         var watching: String? = null
         var activeWatches = 0
@@ -52,11 +56,13 @@ class ClientSessionTest {
         var failCode: String? = null
         var blocked: String? = null
         var latest = snapshot("a")
+        var snapshotGate: CompletableDeferred<Unit>? = null
         var updates = Channel<ChatState>(Channel.UNLIMITED)
         var seenKey: ByteArray? = null
         var binary: ByteArray? = null
         var binaryAck: CompletableDeferred<Unit>? = null
         var optionAck: CompletableDeferred<Unit>? = null
+        var detailGate: CompletableDeferred<Unit>? = null
         var optionChanged: JsonObject? = null
         var selected = "opaque:base"
 
@@ -87,12 +93,23 @@ class ClientSessionTest {
                     newProject = request["project"]?.jsonPrimitive?.content
                     Reply.read("""{"type":"created","chat":"b"}""")
                 }
+                "create_project" -> {
+                    projectRequest = request
+                    Reply.read("""{"type":"created","chat":"new-folder"}""")
+                }
+                "tool_detail" -> {
+                    detailGate?.await()
+                    Reply.read(
+                        """{"type":"tool_detail","chat":"a","watch":"00000000-0000-0000-0000-00000000000f",
+                            "row":"row-5","detail":{"subject":"echo demo","output":"demo","truncated":false}}"""
+                    )
+                }
                 "folders" -> Reply.read("""{"type":"folders","current":null,"folders":[{"id":"00000000-0000-0000-0000-00000000002a","name":"Demo"}],"truncated":false}""")
                 "list" -> {
                     val rows = catalog.joinToString { (id, updated) ->
                         """{"id":"$id","title":"$id","workspace":"test","running":false,"pending":0,"updated_at_ms":$updated}"""
                     }
-                    Reply.read("""{"type":"chats","chats":[$rows],"folders":$canBrowse}""")
+                    Reply.read("""{"type":"chats","chats":[$rows],"folders":$canBrowse,"create_project":$canCreateProject}""")
                 }
                 "options", "set_option" -> {
                     val chat = request.getValue("chat").jsonPrimitive.content
@@ -114,6 +131,7 @@ class ClientSessionTest {
             watching = chat
             updates = Channel(Channel.UNLIMITED)
             try {
+                snapshotGate?.await()
                 onUpdate(latest.copy(chat = chat))
                 for (update in updates) onUpdate(update)
             } finally {
@@ -134,7 +152,9 @@ class ClientSessionTest {
     private fun TestScope.fixture(paired: Boolean = true): Fixture {
         val store = Memory()
         val host = DesktopDouble()
-        val app = ClientSession(backgroundScope, store, host, "Test", StandardTestDispatcher(testScheduler))
+        val app = ClientSession(
+            backgroundScope, store, host, "Test", StandardTestDispatcher(testScheduler), testScheduler.timeSource,
+        )
         app.start()
         runCurrent()
         assertEquals(Phase.UNPAIRED, app.state.value.phase)
@@ -158,6 +178,9 @@ class ClientSessionTest {
         runCurrent()
         val folder = f.app.folders(null).folders.single()
         assertEquals("Demo", folder.name)
+        f.app.createProject(folder, "Новая папка")
+        runCurrent()
+        assertFalse("create_project" in f.host.calls)
         f.app.openFolder(folder)
         runCurrent()
         assertEquals(folder.id, f.host.newProject)
@@ -165,6 +188,78 @@ class ClientSessionTest {
         assertEquals("b", f.host.watching)
         assertEquals(1, f.host.calls.count { it == "new" })
         assertFalse("send" in f.host.calls)
+    }
+
+    @Test fun creatingAChildOpensItsOwnIdleChatOnceWithoutStartingATask() = runTest {
+        val f = fixture(paired = false)
+        f.host.canBrowse = true
+        f.host.canCreateProject = true
+        f.app.pair()
+        runCurrent()
+        val parent = f.app.folders(null).folders.single()
+        f.app.createProject(parent, "nested/child")
+        runCurrent()
+        assertFalse("create_project" in f.host.calls)
+        f.app.createProject(parent, "  Проект 2.0  ")
+        f.app.createProject(parent, "Проект 2.0")
+        runCurrent()
+        val request = f.host.projectRequest!!
+        assertEquals(parent.id, request.getValue("parent").jsonPrimitive.content)
+        assertEquals("Проект 2.0", request.getValue("name").jsonPrimitive.content)
+        assertEquals("new-folder", f.host.watching)
+        val summary = f.app.state.value.chats.single()
+        assertEquals("Проект 2.0", summary.workspace)
+        assertNotEquals(parent.id, summary.project)
+        assertTrue(f.app.state.value.idle)
+        assertEquals(1, f.host.calls.count { it == "create_project" })
+        assertFalse(f.host.calls.any { it in setOf("new", "send", "send_files") })
+    }
+
+    @Test fun aPartiallyCreatedFolderIsNotRetriedOrOpenedAsItsParent() = runTest {
+        val f = fixture(paired = false)
+        f.host.canBrowse = true
+        f.host.canCreateProject = true
+        f.app.pair()
+        runCurrent()
+        val parent = f.app.folders(null).folders.single()
+        f.host.fail = "create_project"
+        f.host.failCode = "folder_created"
+        f.app.createProject(parent, "Проект")
+        runCurrent()
+        assertEquals(ServerError("folder_created").description, f.app.state.value.notice)
+        assertNull(f.app.state.value.selected)
+        assertNull(f.host.watching)
+        f.app.retry()
+        runCurrent()
+        assertEquals(1, f.host.calls.count { it == "create_project" })
+        assertFalse("new" in f.host.calls)
+    }
+
+    @Test fun toolDetailsAreOnDemandAndDoNotSurviveLeavingAndReturningToTheSameChat() = runTest {
+        val f = fixture()
+        val watch = UUID(0L, 15L).toString()
+        val row = Message("row-5", "tool", "exec", false, toolLayout = ToolLayout(watch = watch))
+        f.host.latest = snapshot("a").copy(messages = listOf(row))
+        f.app.select("a")
+        runCurrent()
+        assertFalse("tool_detail" in f.host.calls)
+        val other = runCatching { f.app.toolDetail("b", watch, row.id) }.exceptionOrNull()
+        assertEquals("stale", (other as ServerError).code)
+        assertEquals(ToolDetail("echo demo", "demo", false), f.app.toolDetail("a", watch, row.id))
+        f.host.detailGate = CompletableDeferred()
+        val delayed = async { runCatching { f.app.toolDetail("a", watch, row.id) }.exceptionOrNull() }
+        runCurrent()
+        assertEquals(2, f.host.calls.count { it == "tool_detail" })
+        f.app.select("b")
+        runCurrent()
+        f.app.select("a")
+        val cached = runCatching { f.app.toolDetail("a", watch, row.id) }.exceptionOrNull()
+        assertEquals("stale", (cached as ServerError).code)
+        runCurrent()
+        assertTrue(f.app.state.value.fresh)
+        f.host.detailGate!!.complete(Unit)
+        assertEquals("stale", (delayed.await() as ServerError).code)
+        assertEquals(2, f.host.calls.count { it == "tool_detail" })
     }
 
     @Test fun initialSelectionUsesNewestThenColdStartRestoresOnlyTheChatId() = runTest {
@@ -343,6 +438,155 @@ class ClientSessionTest {
         assertEquals("", f.app.state.value.draft)
     }
 
+    @Test fun returningShowsTheLastUpdateAndDraftButNeverReactivatesAnOldRequest() = runTest {
+        val f = fixture()
+        val approval = Pending.Approval("p", "Approval", "old detail")
+        val message = Message("msg", "assistant", "in progress", true)
+        f.app.select("a")
+        runCurrent()
+        f.app.edit("draft a")
+        f.host.updates.send(snapshot("a").copy(
+            messages = listOf(message), runId = "old", requests = listOf(approval),
+        ))
+        runCurrent()
+        f.app.prompt(approval)
+        assertEquals(approval, f.app.state.value.prompt)
+        f.app.select("b")
+        runCurrent()
+        f.app.edit("draft b")
+        f.host.snapshotGate = CompletableDeferred()
+        f.app.select("a")
+        val cached = f.app.state.value
+        assertEquals("draft a", cached.draft)
+        assertEquals("Базовая", cached.options.single().selectedName)
+        val preview = cached.thread!!
+        assertEquals(message.copy(streaming = false), preview.messages.single())
+        assertTrue(preview.requests.isEmpty())
+        assertNull(preview.runId)
+        assertNull(cached.prompt)
+        assertFalse(cached.fresh || cached.actionable || cached.canSend || cached.canCancel)
+        runCurrent()
+        assertEquals("a", f.host.watching)
+        val previous = f.host.calls.toList()
+        f.app.prompt(approval)
+        f.app.decide(true)
+        f.app.cancel()
+        f.app.send()
+        f.app.setOption("model", "opaque:next")
+        f.app.ensureOptions()
+        runCurrent()
+        assertEquals(previous, f.host.calls)
+        assertNull(f.app.state.value.prompt)
+        f.host.latest = snapshot("a").copy(title = "fresh")
+        f.host.snapshotGate!!.complete(Unit)
+        runCurrent()
+        assertEquals("fresh", f.app.state.value.thread!!.title)
+        assertTrue(f.app.state.value.canSend)
+        assertEquals(OptionsStatus.READY, f.app.state.value.optionsStatus)
+        assertEquals(2, f.host.calls.count { it == "options" })
+        assertEquals(1, f.host.activeWatches)
+    }
+
+    @Test fun modelPickerReusesTheLastReplyUntilExpiryOrExplicitRefresh() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        repeat(3) {
+            f.app.ensureOptions()
+            runCurrent()
+        }
+        assertEquals(1, f.host.calls.count { it == "options" })
+        f.app.setOption("model", "opaque:next")
+        runCurrent()
+        f.app.ensureOptions()
+        runCurrent()
+        assertEquals("Другая", f.app.state.value.options.single().selectedName)
+        assertEquals(1, f.host.calls.count { it == "options" })
+        f.host.selected = "opaque:base"
+        advanceTimeBy(60_001)
+        f.app.ensureOptions()
+        f.app.ensureOptions()
+        runCurrent()
+        assertEquals("Базовая", f.app.state.value.options.single().selectedName)
+        assertEquals(2, f.host.calls.count { it == "options" })
+        f.app.refresh()
+        assertFalse(f.app.state.value.actionable)
+        runCurrent()
+        assertEquals(3, f.host.calls.count { it == "options" })
+    }
+
+    @Test fun reconnectExpiresHiddenChatSettingsAndChangingDesktopClearsAllPreviewsAndDrafts() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.app.edit("a private draft")
+        f.app.select("b")
+        runCurrent()
+        f.app.stop()
+        runCurrent()
+        f.host.selected = "opaque:next"
+        f.app.start()
+        runCurrent()
+        f.app.select("a")
+        assertEquals("Базовая", f.app.state.value.options.single().selectedName)
+        runCurrent()
+        assertEquals("Другая", f.app.state.value.options.single().selectedName)
+        f.app.stop()
+        runCurrent()
+        val old = f.store.saved!!
+        val other = if (old.desktop.peer.startsWith("0")) "1" else "0"
+        f.store.saved = Identity(Desktop(other.repeat(64), null), old.secret.copyOf())
+        f.app.start()
+        runCurrent()
+        assertNull(f.app.state.value.selected)
+        for (chat in listOf("a", "b")) {
+            f.app.select(chat)
+            assertNull(f.app.state.value.thread)
+            assertTrue(f.app.state.value.options.isEmpty())
+            assertEquals("", f.app.state.value.draft)
+        }
+    }
+
+    @Test fun missingChatAndManualDisconnectDropCachedMessages() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.app.select("b")
+        runCurrent()
+        f.host.missing = "a"
+        f.app.select("a")
+        assertNotNull(f.app.state.value.thread)
+        runCurrent()
+        assertNull(f.app.state.value.selected)
+        f.app.select("a")
+        assertNull(f.app.state.value.thread)
+        assertTrue(f.app.state.value.options.isEmpty())
+        f.app.disconnect()
+        f.app.retry()
+        runCurrent()
+        f.app.select("b")
+        assertNull(f.app.state.value.thread)
+        assertTrue(f.app.state.value.options.isEmpty())
+    }
+
+    @Test fun recentChatsEvictByRecencyAndSkipOversizedPreviews() {
+        val recent = RecentChats(limit = 2, budget = 100)
+        fun preview(id: String) = RecentChats.Preview(snapshot(id), emptyList(), null)
+        recent.put(preview("a"))
+        recent.put(preview("b"))
+        recent.put(recent.take("a")!!)
+        recent.put(preview("c"))
+        recent.put(preview("x".repeat(60)))
+        assertNull(recent.take("b"))
+        assertNotNull(recent.take("a"))
+        assertNotNull(recent.take("c"))
+        assertNull(recent.take("x".repeat(60)))
+        recent.put(preview("a".repeat(30)))
+        recent.put(preview("b".repeat(30)))
+        assertNull(recent.take("a".repeat(30)))
+        assertNotNull(recent.take("b".repeat(30)))
+    }
+
     @Test fun chatOptionsRefreshAfterWatchAndReconnectButNotOnEveryDelta() = runTest {
         val f = fixture()
         f.app.select("a")
@@ -397,8 +641,10 @@ class ClientSessionTest {
         assertEquals("Базовая", f.app.state.value.options.single().selectedName)
         assertEquals(OptionsStatus.READY, f.app.state.value.optionsStatus)
         f.app.select("a")
+        assertEquals("Другая", f.app.state.value.options.single().selectedName)
         runCurrent()
         assertEquals("Другая", f.app.state.value.options.single().selectedName)
+        assertEquals(2, f.host.calls.count { it == "options" })
     }
 
     @Test fun optionalSettingsDoNotBreakOlderPeersOrOrdinarySends() = runTest {

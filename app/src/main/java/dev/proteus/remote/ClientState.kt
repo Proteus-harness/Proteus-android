@@ -25,6 +25,7 @@ data class ClientState(
     val cancelledRun: String? = null,
     val invitationPeer: String? = null,
     val supportsFolders: Boolean = false,
+    val supportsCreateProject: Boolean = false,
 ) {
     val online get() = phase == Phase.READY
     val actionable get() = online && fresh && sending == null
@@ -33,9 +34,13 @@ data class ClientState(
     val canPick get() = paired && selected != null && !importing && sending != Action.SEND
     val canCancel get() = actionable && thread?.runId != null && thread.runId != cancelledRun
 
-    fun withoutLiveData() = copy(
-        fresh = false, route = Route.UNKNOWN, sending = null,
+    internal fun awaitingSnapshot() = copy(
+        fresh = false, thread = thread?.preview(), prompt = null, answers = emptyMap(),
         optionsStatus = OptionsStatus.IDLE,
+    )
+
+    fun withoutLiveData() = awaitingSnapshot().copy(
+        route = Route.UNKNOWN, sending = null,
         notice = if (sending != null) INTERRUPTED else notice,
     )
 

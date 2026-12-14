@@ -22,11 +22,14 @@ import androidx.compose.ui.unit.dp
 
 // Proteus Desktop: chat/tool_chain.rs, tool_chain/nesting.rs and tool_row.rs.
 @Composable
-internal fun ToolActivity(steps: List<Message>, expandedByDefault: Boolean) {
+internal fun ToolActivity(
+    steps: List<Message>, expandedByDefault: Boolean, live: Boolean, details: CallDetails,
+    fetch: suspend (String, String) -> ToolDetail,
+) {
     val fold = steps.size > 1 || steps.first().toolLayout?.chain != null
     var open by rememberSaveable(expandedByDefault) { mutableStateOf(expandedByDefault) }
     val rows = remember(steps) { callRows(steps) }
-    val opened = remember(expandedByDefault) { mutableStateMapOf<Int, Boolean>() }
+    val opened = remember(expandedByDefault, steps.first().toolLayout?.watch) { mutableStateMapOf<Int, Boolean>() }
     Column(Modifier.fillMaxWidth()) {
         if (fold) {
             CallHeader(steps.chainTitle(open), steps.chainStatus(), open, null, null) {
@@ -51,10 +54,8 @@ internal fun ToolActivity(steps: List<Message>, expandedByDefault: Boolean) {
                                 if (expanded) rows.filter { row.index in it.parents }.forEach { opened.remove(it.index) }
                                 opened[row.index] = !expanded
                             }
-                            Reveal(expanded && children == 0) {
-                                val lines = info?.lines?.let { " · Строк вывода: $it" }.orEmpty()
-                                Text(statusLabel(status) + lines, Modifier.padding(start = 22.dp, bottom = 6.dp),
-                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Reveal(expanded && (info?.watch != null || children == 0)) {
+                                ToolPreview(call, statusLabel(status), live, details, fetch)
                             }
                         }
                     }
@@ -68,8 +69,8 @@ internal fun ToolActivity(steps: List<Message>, expandedByDefault: Boolean) {
 private fun Reveal(visible: Boolean, body: @Composable () -> Unit) {
     AnimatedVisibility(
         visible,
-        enter = expandVertically(tween(165), expandFrom = Alignment.Top) + fadeIn(tween(130)),
-        exit = shrinkVertically(tween(145), shrinkTowards = Alignment.Top) + fadeOut(tween(105)),
+        enter = expandVertically(tween(245), expandFrom = Alignment.Top) + fadeIn(tween(190)),
+        exit = shrinkVertically(tween(210), shrinkTowards = Alignment.Top) + fadeOut(tween(145)),
     ) { body() }
 }
 
@@ -79,7 +80,7 @@ private fun CallHeader(
 ) {
     val colors = MaterialTheme.colorScheme
     val muted = colors.onSurfaceVariant
-    val angle by animateFloatAsState(if (open) 90f else 0f, tween(145), label = "tool-chevron")
+    val angle by animateFloatAsState(if (open) 90f else 0f, tween(210), label = "tool-chevron")
     Row(
         Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClick = toggle)
             .semantics { stateDescription = if (open) "Развёрнуто" else "Свёрнуто" }

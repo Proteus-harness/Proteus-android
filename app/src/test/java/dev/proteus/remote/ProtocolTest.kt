@@ -38,6 +38,64 @@ class ProtocolTest {
         assertEquals("running", step.toolStatus)
         val nested = parse(""","tool_layout":{"chain":"r","parent":"p","patch":[3,1],"lines":4}""")
         assertEquals(ToolLayout(chain = "r", parent = "p", patch = 3 to 1, lines = 4), nested.toolLayout)
+        val watch = UUID(0L, 15L).toString()
+        assertEquals(watch, parse(""","tool_layout":{"watch":"$watch"}""").toolLayout?.watch)
+        assertThrows(ProtocolError::class.java) { parse(""","tool_layout":{"watch":"invalid"}""") }
+    }
+
+    @Test fun toolDetailBelongsToExactlyOneChatWatchAndRow() {
+        val watch = UUID(0L, 15L).toString()
+        val request = Request.toolDetail("a", watch, "row-5")
+        assertEquals(setOf("op", "chat", "watch", "row"), request.keys)
+        assertEquals(JsonPrimitive("tool_detail"), request["op"])
+        assertEquals(JsonPrimitive("a"), request["chat"])
+        assertEquals(JsonPrimitive(watch), request["watch"])
+        assertEquals(JsonPrimitive("row-5"), request["row"])
+        fun reply(subject: String, output: String) = Reply.read(
+            """{"type":"tool_detail","chat":"a","watch":"$watch","row":"row-5",
+                "detail":{"subject":"$subject","output":"$output","truncated":true}}"""
+        )
+        val valid = reply("echo demo", "demo")
+        assertEquals(ToolDetail("echo demo", "demo", true), Reply.toolDetail(valid, "a", watch, "row-5"))
+        assertThrows(ProtocolError::class.java) { Reply.toolDetail(valid, "b", watch, "row-5") }
+        assertThrows(ProtocolError::class.java) { Reply.toolDetail(valid, "a", UUID(0L, 16L).toString(), "row-5") }
+        assertThrows(ProtocolError::class.java) { Reply.toolDetail(valid, "a", watch, "row-6") }
+        val long = "x".repeat(16_385)
+        assertThrows(ProtocolError::class.java) { Reply.toolDetail(reply(long, ""), "a", watch, "row-5") }
+        assertThrows(ProtocolError::class.java) { Reply.toolDetail(reply("", long), "a", watch, "row-5") }
+    }
+
+    @Test fun folderNamesAreSingleVisibleComponentsWithinCodePointAndUtf8Limits() {
+        val invalid = listOf(
+            "", " ", " leading", "trailing ", ".", "..", ".hidden", "/tmp", "../sibling",
+            "nested/child", "nested\\child", "tab\tname", "nul\u0000name", "x\u202ey", "x\u2069y",
+            "a".repeat(129), "я".repeat(128), "😀".repeat(64),
+        )
+        invalid.forEach { assertFalse(it, validFolderName(it)) }
+        assertTrue(validFolderName("Проект 2.0"))
+        assertTrue(validFolderName("a".repeat(128)))
+        assertTrue(validFolderName("я".repeat(127) + "x"))
+        assertTrue(validFolderName("😀" + "a".repeat(127)))
+    }
+
+    @Test fun projectCreationRequiresAnAdvertisedCapabilityAndUsesOnlyAnOpaqueParentAndAName() {
+        assertFalse(Reply.supportsCreateProject(Reply.read("""{"type":"chats","folders":true}""")))
+        assertFalse(Reply.supportsCreateProject(Reply.read("""{"type":"chats","create_project":false}""")))
+        assertTrue(Reply.supportsCreateProject(Reply.read("""{"type":"chats","create_project":true}""")))
+        val parent = UUID(0L, 42L).toString()
+        val response = Reply.read(
+            """{"type":"folders","current":null,"truncated":false,
+                "folders":[{"id":"$parent","name":"Demo","subtitle":"Projects"}]}"""
+        )
+        assertEquals(ProjectFolderRef(parent, "Demo", "Projects"), Reply.folders(response, null).folders.single())
+        val request = Request.createProject(parent, "Проект 2.0")
+        assertEquals(setOf("op", "id", "parent", "name"), request.keys)
+        assertEquals(JsonPrimitive("create_project"), request["op"])
+        assertEquals(JsonPrimitive(parent), request["parent"])
+        assertEquals(JsonPrimitive("Проект 2.0"), request["name"])
+        assertEquals(4, UUID.fromString(request.getValue("id").jsonPrimitive.content).version())
+        assertNotEquals(request["id"], Request.createProject(parent, "Проект 2.0")["id"])
+        assertThrows(IllegalArgumentException::class.java) { Request.createProject("/tmp", "Demo") }
     }
 
     @Test fun ticketAcceptsExactlyTheSupportedFields() {

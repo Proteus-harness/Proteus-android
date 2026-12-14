@@ -9,9 +9,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-/** The first row in the reversed list always represents the end of the thread.
- * Compose keeps the first visible key and its offset on a new snapshot. At the
- * end that key must never move. In history it belongs to the message being read. */
+/** Keep the same anchor keys as older rows leave the visible window. */
 internal data class TranscriptRow(
     val key: String, val message: Message?, val steps: List<Message> = emptyList(),
 )
@@ -27,7 +25,7 @@ internal fun transcriptRows(messages: List<Message>): List<TranscriptRow> {
             add(TranscriptRow("$ordinal:${message.id}", message))
         }
         add(TranscriptRow("bottom", null))
-    }.asReversed()
+    }
 }
 
 internal data class ThreadLayout(val heightDp: Int) {
@@ -144,7 +142,7 @@ internal fun Message.detailText(): String {
 
 // Preserve remote order and stable identifiers when the desktop moves its 100-row window.
 // Questions remain visible independently of the preference for activity summaries.
-internal fun threadRows(messages: List<Message>, tools: ToolVisibility, follow: Boolean): List<TranscriptRow> {
+internal fun threadRows(messages: List<Message>, tools: ToolVisibility): List<TranscriptRow> {
     val raw = transcriptRows(messages)
     val grouped = buildList {
         val steps = mutableListOf<TranscriptRow>()
@@ -155,7 +153,7 @@ internal fun threadRows(messages: List<Message>, tools: ToolVisibility, follow: 
                 steps.clear()
             }
         }
-        for (row in raw.asReversed()) {
+        for (row in raw) {
             val message = row.message
             val groupable = message?.role == "tool" &&
                 message.toolName != QUESTION_TOOL && !message.text.startsWith(QUESTION_TOOL + " · ")
@@ -174,7 +172,7 @@ internal fun threadRows(messages: List<Message>, tools: ToolVisibility, follow: 
         }
         flush()
     }
-    return if (follow) grouped.asReversed() else grouped
+    return grouped
 }
 
 internal val Message.stepStatus get() = toolStatus ?: text.substringAfterLast(" · ", "")

@@ -38,9 +38,11 @@ data class Message(
 data class ToolLayout(
     val chain: String? = null, val parent: String? = null,
     val calls: Int? = null, val patch: Pair<Int, Int>? = null, val lines: Int? = null,
+    val watch: String? = null,
 )
 
-data class ProjectFolderRef(val id: String, val name: String)
+data class ToolDetail(val subject: String, val output: String, val truncated: Boolean)
+data class ProjectFolderRef(val id: String, val name: String, val subtitle: String? = null)
 data class ProjectFolders(
     val current: ProjectFolderRef?, val folders: List<ProjectFolderRef>, val truncated: Boolean,
 )
@@ -82,6 +84,10 @@ class ServerError(val code: String) : Exception() {
         "unauthorized" -> "Доступ не подтверждён. Проверьте подключённые устройства на компьютере."
         "expired" -> "Код истёк или уже использован. Получите новый код на компьютере."
         "invalid" -> "Проверьте данные и повторите попытку."
+        "invalid_folder_name" -> "Укажите имя папки без пути и точки в начале."
+        "folder_exists" -> "Такое имя уже занято."
+        "folder_creation_failed" -> "Не удалось создать папку. Проверьте права на запись."
+        "folder_created" -> "Папка создана, но чат не открылся. Выберите папку ещё раз."
         "not_found" -> "Чат или запрос больше не доступен."
         "busy" -> "В этом чате уже выполняется задача."
         "stale" -> "Состояние чата изменилось. Проверьте последние сообщения."
@@ -112,6 +118,17 @@ object Request {
     fun folders(parent: String?) = build("folders") {
         if (parent != null) put("parent", UUID.fromString(parent).toString())
     }
+    fun createProject(parent: String, name: String) = build("create_project", true) {
+        put("parent", UUID.fromString(parent).toString())
+        put("name", name)
+    }
+
+    fun toolDetail(chat: String, watch: String, row: String) = build("tool_detail") {
+        put("chat", chat)
+        put("watch", UUID.fromString(watch).toString())
+        put("row", row)
+    }
+
     fun create(project: String? = null) = build("new", true) {
         if (project != null) put("project", UUID.fromString(project).toString())
     }
@@ -226,11 +243,27 @@ object Reply {
         if (type(obj) != expected) throw ProtocolError()
     }
 
+    fun supportsCreateProject(obj: JsonObject) = parse {
+        obj["create_project"] != null && obj.flag("create_project")
+    }
+
+    fun toolDetail(obj: JsonObject, chat: String, watch: String, row: String): ToolDetail = parse {
+        expect(obj, "tool_detail")
+        require(obj.id("chat") == chat && obj.id("watch") == watch && obj.id("row") == row)
+        val detail = obj.getValue("detail") as JsonObject
+        ToolDetail(detail.string("subject"), detail.string("output"), detail.flag("truncated")).also {
+            require(it.subject.length <= 16384 && it.output.length <= 16384)
+        }
+    }
+
     fun supportsFolders(obj: JsonObject) = parse { obj["folders"] != null && obj.flag("folders") }
 
     fun folders(obj: JsonObject, expected: String?): ProjectFolders = parse {
         expect(obj, "folders")
-        fun folder(row: JsonObject) = ProjectFolderRef(UUID.fromString(row.id()).toString(), row.id("name"))
+        fun folder(row: JsonObject) = ProjectFolderRef(
+            UUID.fromString(row.id()).toString(), row.id("name"),
+            row["subtitle"]?.takeUnless { it == JsonNull }?.let { row.string("subtitle") },
+        )
         val current = obj["current"]?.takeUnless { it == JsonNull }?.let { folder(it as JsonObject) }
         require(current?.id == expected)
         val children = obj.rows("folders").map(::folder)
@@ -247,6 +280,7 @@ object Reply {
         return ToolLayout(
             chain = obj["chain"]?.let { obj.id("chain") }, parent = obj["parent"]?.let { obj.id("parent") },
             calls = count("calls"), lines = count("lines"), patch = patch,
+            watch = obj["watch"]?.let { UUID.fromString(obj.id("watch")).toString() },
         )
     }
 
