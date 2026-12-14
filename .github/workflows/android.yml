@@ -13,6 +13,9 @@ jobs:
   apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
+    outputs:
+      artifact: ${{ steps.apk.outputs.name }}
+      variant: ${{ steps.apk.outputs.variant }}
     env:
       CARGO_BUILD_JOBS: '3'
       SIGN_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && vars.ANDROID_SIGN_RELEASE == 'true' }}
@@ -60,12 +63,14 @@ jobs:
           if [[ "$SIGN_RELEASE" == true ]]; then variant=release; fi
           dir="app/build/outputs/apk/$variant"
           version=$(jq -er '.elements[0].versionName' "$dir/output-metadata.json")
-          if [[ "$variant" == release && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::The signing tag must match v$version"
+          base=${version%-ci.$GITHUB_RUN_NUMBER}
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$base" ]]; then
+            echo "::error::The release tag must match v$base"
             exit 1
           fi
           name="Proteus-Android-$version-$variant-${GITHUB_SHA:0:8}"
           echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "variant=$variant" >> "$GITHUB_OUTPUT"
           mkdir dist
           if [[ "$variant" == debug ]]; then cp "$dir/app-debug.apk" "dist/$name.apk"; fi
 
@@ -103,3 +108,44 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
+
+  publish:
+    needs: apk
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.apk.outputs.artifact }}
+          path: release
+      - name: Publish verified Android APK and checksum
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VARIANT: ${{ needs.apk.outputs.variant }}
+          NAME: ${{ needs.apk.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]
+          [[ "$NAME" =~ ^Proteus-Android-[0-9A-Za-z._-]+$ ]]
+          sha256sum -- "$NAME.apk" | diff -u SHA256SUMS -
+          echo 'Android 10+ · arm64-v8a и x86_64. Скачайте APK из раздела Assets.' > notes.md
+          echo >> notes.md
+          if [[ "$VARIANT" == release ]]; then
+            echo 'Подписанная сборка Proteus. Для обновления поверх прежней версии нужна та же подпись.' >> notes.md
+          else
+            echo 'Тестовая сборка Proteus CI. Устанавливается рядом с Proteus и требует отдельной привязки. Отладочная подпись меняется между сборками.' >> notes.md
+          fi
+          if status=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            [[ "$status" == true ]] || { echo 'Release already published'; exit 1; }
+          else
+            gh release create "$TAG" --verify-tag --draft --prerelease \
+              --title "Proteus Android $TAG" --notes-file notes.md
+          fi
+          gh release upload "$TAG" "$NAME.apk" SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false --prerelease --notes-file notes.md
