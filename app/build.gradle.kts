@@ -3,6 +3,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val rust = rootProject.layout.projectDirectory.dir("native")
+val androidTargets = rust.file("android-targets.tsv")
+val androidAbis = providers.fileContents(androidTargets).asText.map { table ->
+    table.lineSequence().filter(String::isNotEmpty).map { it.substringBefore('\t') }.toList()
+}
 val androidNdk = "23.2.8568313"
 val ciRun = providers.gradleProperty("ciRunNumber").orNull?.toInt()
 
@@ -17,7 +22,7 @@ android {
         targetSdk = 36
         versionCode = 9
         versionName = "0.2.3"
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        ndk { abiFilters += androidAbis.get() }
     }
     // Early phone installations were signed on the developer machine. Build an
     // update for those users only when explicitly requested on that machine.
@@ -62,7 +67,6 @@ dependencies {
 }
 
 // Gradle tracks sources, not the contents of Cargo's potentially large target directory.
-val rust = rootProject.layout.projectDirectory.dir("native")
 val rustInputs = rust.asFileTree.matching {
     include("src/**/*.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build.sh")
 }
@@ -107,6 +111,7 @@ androidComponents.onVariants { variant ->
     variant.sources.res?.addGeneratedSourceDirectory(artwork, DesktopResources::resources)
     val task = tasks.register<BuildIroh>("build${target}Iroh") {
         inputs.files(rustInputs)
+        inputs.file(androidTargets)
         inputs.property("ndkVersion", androidNdk)
         source.set(rust)
         ndk.set(androidComponents.sdkComponents.ndkDirectory)

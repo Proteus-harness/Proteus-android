@@ -18,7 +18,7 @@ class ThreadPresentationTest {
 
     @Test fun bottomAndReadingAnchorsSurviveSendStreamingAndTheSlidingWindow() {
         val old = List(100, ::message)
-        val initial = transcriptRows(old)
+        val initial = threadRows(old, ToolVisibility.COMPACT)
         val bottom = initial.last().key
         val history = initial.first { it.message == old[45] }.key
         val sent = Message("100", "user", "Вопрос", false)
@@ -31,7 +31,7 @@ class ThreadPresentationTest {
             old + sent + answered,
         )
         for (messages in snapshots) {
-            val rows = transcriptRows(messages.takeLast(100))
+            val rows = threadRows(messages.takeLast(100), ToolVisibility.COMPACT)
             assertNull(rows.last().message)
             assertEquals(bottom, rows.last().key)
             assertEquals(messages.last(), rows[rows.lastIndex - 1].message)
@@ -42,9 +42,9 @@ class ThreadPresentationTest {
 
     @Test fun repeatedAndOpaqueMessageIdsNeverCollideWithTheBottomOrTruncationNotice() {
         val messages = listOf("bottom", "bottom", "truncated", "0:bottom").map { message(1).copy(id = it) }
-        val keys = transcriptRows(messages).map { it.key } + "truncated"
+        val keys = threadRows(messages, ToolVisibility.COMPACT).map { it.key } + "truncated"
         assertEquals(keys.size, keys.distinct().size)
-        assertEquals(transcriptRows(emptyList()).last().key, keys[keys.lastIndex - 1])
+        assertEquals(threadRows(emptyList(), ToolVisibility.COMPACT).last().key, keys[keys.lastIndex - 1])
     }
 
     @Test fun approvalAndAnswerShareTheQuestionButKeepDifferentActions() {
@@ -128,6 +128,21 @@ class ThreadPresentationTest {
         assertEquals(listOf(message(0), question, message(1)), hidden.mapNotNull { it.message })
     }
 
+    @Test fun hiddenAndGroupedCallsKeepTheOrdinalsOfVisibleRepeatedIds() {
+        val answer = Message("same", "assistant", "Ответ", true)
+        val legacy = Message("same", "tool", "read · done", false)
+        val solo = legacy.copy(toolLayout = ToolLayout())
+        val question = legacy.copy(toolName = "request_user_input", text = "waiting_input")
+        val input = listOf(legacy, answer, legacy, solo, legacy, question, answer)
+        val hidden = threadRows(input, ToolVisibility.HIDDEN)
+        val compact = threadRows(input, ToolVisibility.COMPACT)
+        assertEquals(listOf("1:same", "5:same", "6:same", "bottom"), hidden.map { it.key })
+        assertEquals(listOf("tools:0:same", "1:same", "tools:2:same", "tools:4:same", "5:same", "6:same", "bottom"),
+            compact.map { it.key })
+        assertEquals(listOf(legacy, solo), compact[2].steps)
+        assertEquals(question, hidden[1].message)
+    }
+
     @Test fun desktopChainsUseParentReferencesAndKeepInterleavedToolsInPlace() {
         fun call(id: String, name: String, parent: String? = null, group: String? = "root") =
             Message(id, "tool", name, false, toolName = name, toolStatus = "done",
@@ -138,6 +153,7 @@ class ThreadPresentationTest {
         assertEquals(listOf(0, 0, 1, 2), rows.map { it.depth })
         assertEquals(listOf(0, 2), rows.last().parents)
         assertTrue(callRows(run.takeLast(1)).single().parents.isEmpty())
+        assertEquals(listOf(1, 0, 1, 0), rows.map { it.childCount })
         val solo = call("terminal", "exec_command", group = null)
         val groups = threadRows(run + solo + call("other", "search", group = "other"), ToolVisibility.COMPACT)
         assertEquals(listOf(4, 1, 1), groups.filter { it.message != null }.map { it.steps.size })
@@ -147,6 +163,23 @@ class ThreadPresentationTest {
         assertEquals("Команда · 5", active.chainTitle(false))
         assertEquals("Инструменты · 5", active.chainTitle(true))
         assertEquals("running", (active + solo.copy(toolStatus = "failed")).chainStatus())
+    }
+
+    @Test fun nestedCountsUseTheClosestVisibleCodeModeAncestorAndNotTheWireCount() {
+        fun call(id: String, name: String, parent: String? = null) =
+            Message(id, "tool", name, false, toolName = name, toolLayout = ToolLayout(parent = parent, calls = 9))
+        val inner = call("inner", "code_mode", "plain")
+        val steps = listOf(
+            call("outer", "code_mode"), call("plain", "read", "outer"), inner,
+            call("leaf", "read", "inner"), call("unseen", "read", "missing"),
+            call("inner", "ordinary"), call("latest-ref", "read", "inner"),
+        )
+        val rows = callRows(steps)
+        assertEquals(listOf(2, 0, 1, 0, 0, 0, 0), rows.map { it.childCount })
+        assertEquals(listOf(0, 2), rows[3].parents)
+        assertTrue(rows.last().parents.isEmpty())
+        assertEquals(9, rows[0].call.toolLayout?.calls)
+        assertEquals(0, callRows(steps.takeLast(1)).single().childCount)
     }
 
     @Test fun timestampsReturnAfterAnHourOfInactivityOrOnTheNextDay() {

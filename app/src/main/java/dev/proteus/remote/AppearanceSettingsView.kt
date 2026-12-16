@@ -39,11 +39,11 @@ internal fun LazyListScope.appearanceSections(
     settings: MobileSettings,
     palettes: Map<Appearance, ColorScheme>,
     dark: Boolean,
-    update: (MobileSettings) -> Unit,
+    update: UpdateMobileSettings,
     themes: () -> Unit,
 ) {
     settingsSection("mode", "Режим", "В режиме «Авто» оформление меняется вместе с Android.") {
-        AppearanceModes(settings.mode) { update(settings.copy(mode = it)) }
+        AppearanceModes(settings.mode) { update { copy(mode = it) } }
     }
     settingsSection("theme") {
         SettingsRowFrame(Modifier.clickable(role = Role.Button, onClick = themes)) {
@@ -53,10 +53,10 @@ internal fun LazyListScope.appearanceSections(
     }
     settingsSection("text", "Читаемость") {
         SettingsMenuRow("Размер текста", settings.textScale, TextScale.entries, { "${it.percent} %" }) {
-            update(settings.copy(textScale = it))
+            update { copy(textScale = it) }
         }
         SettingsDivider()
-        SettingsToggleRow("Повышенный контраст", settings.highContrast) { update(settings.copy(highContrast = it)) }
+        SettingsToggleRow("Повышенный контраст", settings.highContrast) { update { copy(highContrast = it) } }
     }
 }
 
@@ -65,8 +65,8 @@ internal fun ThemesSettingsView(
     settings: MobileSettings,
     palettes: Map<Appearance, ColorScheme>,
     dark: Boolean,
-    update: (MobileSettings) -> Unit,
-    back: () -> Unit,
+    update: UpdateMobileSettings,
+    back: () -> Boolean,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     val focus = LocalFocusManager.current
@@ -127,7 +127,7 @@ internal fun ThemesSettingsView(
                     SettingsRowFrame(
                         Modifier.selectable(selected, role = Role.RadioButton) {
                             focus.clearFocus()
-                            update(settings.copy(theme = id))
+                            update { copy(theme = id) }
                         },
                     ) {
                         ThemeSwatchTile(id, palettes, dark)

@@ -233,7 +233,11 @@ internal fun ComposerDialog(
             title = { Text("Отправить повторно?") },
             text = { Text("Ответ от компьютера не пришёл. Предыдущая задача могла запуститься. Проверьте чат, чтобы не отправить её дважды.") },
             confirmButton = {
-                TextButton(shape = ProteusShape.control, onClick = { dismiss(); client.send(confirmed = true) }, enabled = ui.canSend && ui.unconfirmed) {
+                TextButton(
+                    shape = ProteusShape.control,
+                    onClick = { dismiss(); client.send(ui.draftVisit, confirmed = true) },
+                    enabled = ui.canSend && ui.unconfirmed,
+                ) {
                     Text("Отправить ещё раз")
                 }
             },

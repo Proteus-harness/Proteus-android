@@ -24,6 +24,11 @@ data class ChatSummary(
     val project: String? = null, val hue: Int? = null,
 )
 
+// Admission includes the optional project features. A later list poll only refreshes rows.
+internal data class DirectoryReply(
+    val chats: List<ChatSummary>, val supportsFolders: Boolean, val supportsCreateProject: Boolean,
+)
+
 data class ChatState(
     val chat: String, val title: String, val runId: String?, val messages: List<Message>,
     val requests: List<Pending>, val truncated: Boolean,
@@ -46,6 +51,13 @@ data class ProjectFolderRef(val id: String, val name: String, val subtitle: Stri
 data class ProjectFolders(
     val current: ProjectFolderRef?, val folders: List<ProjectFolderRef>, val truncated: Boolean,
 )
+
+// Shared by the picker and ClientSession. Keep in sync with Desktop valid_folder_name.
+internal fun validFolderName(name: String): Boolean =
+    name.isNotEmpty() && name == name.trim() && !name.startsWith('.') &&
+        name.codePointCount(0, name.length) <= 128 && name.encodeToByteArray().size <= 255 &&
+        name.none { it.isISOControl() || it == '/' || it.code == 92 ||
+            it.code in 0x202a..0x202e || it.code in 0x2066..0x2069 }
 
 sealed class Pending {
     abstract val id: String
@@ -242,6 +254,10 @@ object Reply {
     fun expect(obj: JsonObject, expected: String) {
         if (type(obj) != expected) throw ProtocolError()
     }
+
+    internal fun directory(obj: JsonObject) = DirectoryReply(
+        list(obj), supportsFolders(obj), supportsCreateProject(obj),
+    )
 
     fun supportsCreateProject(obj: JsonObject) = parse {
         obj["create_project"] != null && obj.flag("create_project")

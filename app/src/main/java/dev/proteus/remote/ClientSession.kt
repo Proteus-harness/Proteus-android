@@ -28,6 +28,9 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
+private const val DIRECTORY_REFRESH_MS = 12_000L
+private const val INVALID_REPLY = "Не удалось прочитать ответ. Проверьте версии Proteus на обоих устройствах."
+
 // Optional navigation preference, independent of the transport identity and transcript.
 interface LastChatStore {
     fun lastChat(peer: String): String?
@@ -65,12 +68,15 @@ class ClientSession(
     private val editing = MutableStateFlow<DraftPhotoEditor?>(null)
     internal val photoEditor = editing.asStateFlow()
     private val readLock = Mutex()
-    private var picker: Pair<String, PickKind>? = null
+    private var picker: PickKind? = null
+    private var nextDraftVisit = 0L
     private var optionsJob: Job? = null
     private val recent = RecentChats()
     private var optionsCheckedAt: TimeMark? = null
     private val target = MutableStateFlow(Target(null))
-    private val directoryOpen = MutableStateFlow(false)
+    // Boolean StateFlow conflates a close and reopen in the same dispatcher turn.
+    private class DrawerVisit
+    private val drawerVisit = MutableStateFlow<DrawerVisit?>(null)
     private val navigation = store as? LastChatStore
     private var peer: String? = null
 
@@ -136,7 +142,7 @@ class ClientSession(
         imports.values.toList().forEach { it.cancel() }
         imports.clear()
         drafts.clear()
-        directoryOpen.value = false
+        drawerVisit.value = null
         peer = null
         target.value = Target(null)
     }
@@ -177,10 +183,12 @@ class ClientSession(
                 var backoff = 1_000L
                 while (visible && enabled && isActive) {
                     try {
+                        val previousPeer = peer
                         val client = establish() ?: return@withLock
                         try {
-                            val directory = client.call(Request.list())
-                            val chats = Reply.list(directory)
+                            val listedDrawer = drawerVisit.value
+                            val directory = initialDirectory(client, previousPeer) ?: return@withLock
+                            val chats = directory.chats
                             val route = client.route()
                             currentCoroutineContext().ensureActive()
                             if (!enabled) return@withLock
@@ -194,11 +202,11 @@ class ClientSession(
                             }
                             ui = ui.copy(
                                 phase = Phase.READY, chats = chats, fresh = ui.selected == null,
-                                route = route, sending = null, supportsFolders = Reply.supportsFolders(directory),
-                                supportsCreateProject = Reply.supportsCreateProject(directory),
+                                route = route, sending = null, supportsFolders = directory.supportsFolders,
+                                supportsCreateProject = directory.supportsCreateProject,
                             )
                             backoff = 1_000L
-                            connected(client)
+                            connected(client, listedDrawer)
                         } finally {
                             connectedScope = null
                             remote = null
@@ -219,6 +227,22 @@ class ClientSession(
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun initialDirectory(client: Remote, previousPeer: String?): DirectoryReply? {
+        val response = client.call(Request.list())
+        return try {
+            Reply.directory(response)
+        } catch (invalid: ProtocolError) {
+            currentCoroutineContext().ensureActive()
+            if (!enabled) return null
+            // A rejected catalog is not a revocation. Keep this peer's drafts, but
+            // require an explicit retry and a fresh watch before acting.
+            if (previousPeer == null || previousPeer != peer || Reply.type(response) != "chats") throw invalid
+            enabled = false
+            ui = ui.withoutLiveData().copy(phase = Phase.OFFLINE, notice = INVALID_REPLY)
+            null
         }
     }
 
@@ -294,14 +318,32 @@ class ClientSession(
     private fun handleFailure(error: Exception): Boolean {
         val description = when (error) {
             is ServerError -> if (error.code == "unavailable" && ui.paired) return false else error.description
-            is ProtocolError -> "Не удалось прочитать ответ. Проверьте версии Proteus на обоих устройствах."
+            is ProtocolError -> INVALID_REPLY
             else -> if (ui.paired) return false else "Подключение не удалось. Проверьте сеть и получите новый код на компьютере."
         }
         failed(description)
         return true
     }
 
-    private suspend fun connected(client: Remote) = coroutineScope {
+    // The full screen owns freshness and connection failure. A sidebar is only
+    // a reader: updating it cannot make a pending chat snapshot actionable.
+    private suspend fun Remote.refreshDirectory(destination: Target, visit: DrawerVisit? = null) {
+        fun current() = ui.online && target.value == destination && (visit == null || drawerVisit.value === visit)
+        val chats = try {
+            Reply.list(call(Request.list()))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (visit == null || error is ServerError && error.code == "unauthorized") throw error
+            if (current()) notice("Не удалось обновить список чатов.")
+            return
+        }
+        currentCoroutineContext().ensureActive()
+        if (current()) ui = ui.copy(chats = chats, fresh = visit == null || ui.fresh)
+    }
+
+    private suspend fun connected(client: Remote, listedDrawer: DrawerVisit?) = coroutineScope {
         connectedScope = this
         remote = client
         // Even a short reconnect can install a new provider list on Desktop.
@@ -310,26 +352,13 @@ class ClientSession(
         // The drawer is a second reader. Opening it must not interrupt the
         // selected chat's stream or mark a stale transcript as actionable.
         launch {
-            directoryOpen.collectLatest { open ->
-                if (!open) return@collectLatest
+            drawerVisit.collectLatest { visit ->
+                if (visit == null) return@collectLatest
+                // On reconnect the same open sidebar already received the admission list.
+                if (visit === listedDrawer) delay(DIRECTORY_REFRESH_MS)
                 while (currentCoroutineContext().isActive && ui.selected != null) {
-                    val destination = target.value
-                    try {
-                        val chats = Reply.list(client.call(Request.list()))
-                        currentCoroutineContext().ensureActive()
-                        if (ui.online && directoryOpen.value && target.value == destination) {
-                            ui = ui.copy(chats = chats)
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        currentCoroutineContext().ensureActive()
-                        if (error is ServerError && error.code == "unauthorized") throw error
-                        if (directoryOpen.value && target.value == destination) {
-                            notice("Не удалось обновить список чатов.")
-                        }
-                    }
-                    delay(12_000)
+                    client.refreshDirectory(target.value, visit)
+                    delay(DIRECTORY_REFRESH_MS)
                 }
             }
         }
@@ -345,11 +374,10 @@ class ClientSession(
             val initial = first
             first = false
             if (destination.chat == null) {
-                if (initial) delay(12_000)
+                if (initial) delay(DIRECTORY_REFRESH_MS)
                 while (currentCoroutineContext().isActive) {
-                    val chats = Reply.list(client.call(Request.list()))
-                    if (ui.online && target.value == destination) ui = ui.copy(chats = chats, fresh = true)
-                    delay(12_000)
+                    client.refreshDirectory(destination)
+                    delay(DIRECTORY_REFRESH_MS)
                 }
             } else {
                 try {
@@ -395,7 +423,7 @@ class ClientSession(
     fun notice(message: String?) { ui = ui.copy(notice = message) }
 
     internal fun showDirectory(open: Boolean) {
-        directoryOpen.value = open && ui.selected != null
+        drawerVisit.value = if (open && ui.selected != null) drawerVisit.value ?: DrawerVisit() else null
     }
 
     fun select(chat: String?) {
@@ -408,6 +436,7 @@ class ClientSession(
         optionsCheckedAt = preview?.checkedAt
         ui = (drafts[chat] ?: MessageDraft()).apply(ui.copy(
             selected = chat, fresh = false, thread = preview?.thread, prompt = null, answers = emptyMap(),
+            draftVisit = if (chat == null) 0 else ++nextDraftVisit,
             cancelledRun = null, options = preview?.options.orEmpty(), optionsStatus = OptionsStatus.IDLE,
         ), chat in imports)
         target.value = Target(chat, target.value.revision + 1)
@@ -422,8 +451,12 @@ class ClientSession(
         target.value = target.value.copy(revision = target.value.revision + 1)
     }
 
-    fun edit(text: String) {
-        val chat = ui.selected ?: return
+    // A delayed IME, picker or confirm callback belongs to its own composer.
+    // A fresh watch in the same chat does not invalidate that composer.
+    private fun draftChat(visit: Long) = ui.selected?.takeIf { ui.draftVisit == visit }
+
+    internal fun edit(visit: Long, text: String) {
+        val chat = draftChat(visit) ?: return
         if (text.length > MAX_TEXT) {
             notice("Слишком длинное сообщение. Лимит — 32 000 байт.")
             return
@@ -492,30 +525,30 @@ class ClientSession(
         showDraft(chat, draft)
     }
 
-    internal fun cancelImport() {
-        val chat = ui.selected ?: return
+    internal fun cancelImport(visit: Long) {
+        val chat = draftChat(visit) ?: return
         imports.remove(chat)?.cancel()
         drafts[chat]?.let { showDraft(chat, it) }
     }
 
     // The system picker may background the Activity. Its result belongs only
-    // to the chat that launched it, even after rotation or a reconnect.
-    internal fun beginPick(kind: PickKind): Boolean {
-        val chat = ui.selected ?: return false
+    // to the composer that launched it, even after rotation or a reconnect.
+    internal fun beginPick(visit: Long, kind: PickKind): Boolean {
+        if (draftChat(visit) == null) return false
         if (!ui.canPick || picker != null || editing.value != null) return false
         if (ui.attachments.size >= MAX_FILES) {
             notice(TOO_MANY)
             return false
         }
-        picker = chat to kind
+        picker = kind
         return true
     }
 
-    internal fun picked(kind: PickKind, sources: List<PickedFile>) {
-        val (chat, requested) = picker ?: return
-        if (kind != requested) return
+    internal fun picked(visit: Long, kind: PickKind, sources: List<PickedFile>) {
+        val chat = draftChat(visit) ?: return
+        if (kind != picker) return
         picker = null
-        if (sources.isEmpty() || chat != ui.selected || !ui.canPick) return
+        if (sources.isEmpty() || !ui.canPick) return
         if (sources.size + ui.attachments.size > MAX_FILES) {
             notice(TOO_MANY)
             return
@@ -652,7 +685,7 @@ class ClientSession(
     private fun createInProject(
         project: String?, folderName: String? = null, request: JsonObject = Request.create(project),
     ) {
-        if (!ui.actionable || ui.selected != null && !directoryOpen.value) return
+        if (!ui.actionable || ui.selected != null && drawerVisit.value == null) return
         val destination = target.value
         mutate(Action.CREATE, request) {
             val chat = Reply.created(it)
@@ -668,8 +701,8 @@ class ClientSession(
         }
     }
 
-    fun send(confirmed: Boolean = false) {
-        val chat = ui.selected ?: return
+    internal fun send(visit: Long, confirmed: Boolean = false) {
+        val chat = draftChat(visit) ?: return
         val draft = drafts[chat] ?: return
         if (editing.value != null || draft.unconfirmed && !confirmed) return
         val text = draft.text
@@ -750,6 +783,7 @@ class ClientSession(
         val client = remote ?: return
         val live = connectedScope ?: return
         if (!ui.actionable || !live.isActive) return
+        val destination = target.value
         ui = ui.copy(sending = action, notice = null)
         live.launch {
             try {
@@ -759,7 +793,6 @@ class ClientSession(
                 if (action != Action.CREATE && action != Action.SET_OPTION) Reply.expect(reply, "ok")
                 success(reply)
                 ui = ui.copy(sending = null)
-                if (action == Action.SET_OPTION && ui.optionsStatus == OptionsStatus.IDLE) ensureOptions()
             } catch (_: ProtocolError) {
                 // A malformed ACK does not prove whether the action ran.
                 throw java.io.IOException()
@@ -768,11 +801,16 @@ class ClientSession(
                 if (!ui.online) return@launch
                 rejected()
                 ui = ui.copy(sending = null, notice = error.description)
-                if (error.code in setOf("stale", "busy", "not_found")) {
-                    prompt(null)
-                    refresh()
-                } else if (action == Action.SET_OPTION) refreshOptions()
+                // Reconcile only the watch that issued the action, not a later navigation.
+                if (target.value == destination) {
+                    if (error.code in setOf("stale", "busy", "not_found")) {
+                        prompt(null)
+                        refresh()
+                    } else if (action == Action.SET_OPTION) refreshOptions()
+                }
             }
+            // A new chat may have deferred its first options read until this command settled.
+            if (action == Action.SET_OPTION && ui.optionsStatus == OptionsStatus.IDLE) ensureOptions()
         }
     }
 }

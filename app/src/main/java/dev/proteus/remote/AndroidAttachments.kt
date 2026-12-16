@@ -21,7 +21,7 @@ import kotlin.math.roundToInt
 // Both contracts grant access only to the selected content URIs. Read once
 // into the in-memory draft. Never persist URIs, permissions or a device path.
 @Composable
-internal fun attachmentPicker(client: ClientSession): (PickKind) -> Unit {
+internal fun attachmentPicker(client: ClientSession, visit: Long): (PickKind) -> Unit {
     // Keep the full-screen preview outside lazy chips and transient pickers.
     // The same attachment may be visible in both the strip and the menu.
     DraftPhotoViewer(client)
@@ -31,7 +31,7 @@ internal fun attachmentPicker(client: ClientSession): (PickKind) -> Unit {
         val sources = uris.take(MAX_FILES + 1).map { uri ->
             PickedFile { budget -> resolver.readSelection(uri, kind, budget) }
         }
-        client.picked(kind, sources)
+        client.picked(visit, kind, sources)
     }
     val documents = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
         complete(PickKind.FILE, it)
@@ -43,7 +43,7 @@ internal fun attachmentPicker(client: ClientSession): (PickKind) -> Unit {
         complete(PickKind.REDUCED, it)
     }
     return { kind ->
-        if (client.beginPick(kind)) {
+        if (client.beginPick(visit, kind)) {
             try {
                 when (kind) {
                     PickKind.FILE -> documents.launch(arrayOf("*/*"))
@@ -51,7 +51,7 @@ internal fun attachmentPicker(client: ClientSession): (PickKind) -> Unit {
                     PickKind.REDUCED -> reduced.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 }
             } catch (_: RuntimeException) {
-                client.picked(kind, emptyList())
+                client.picked(visit, kind, emptyList())
                 client.notice("Не удалось открыть системный выбор. Попробуйте ещё раз.")
             }
         }

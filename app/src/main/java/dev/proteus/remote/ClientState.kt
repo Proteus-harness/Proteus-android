@@ -26,6 +26,7 @@ data class ClientState(
     val invitationPeer: String? = null,
     val supportsFolders: Boolean = false,
     val supportsCreateProject: Boolean = false,
+    internal val draftVisit: Long = 0,
 ) {
     val online get() = phase == Phase.READY
     val actionable get() = online && fresh && sending == null

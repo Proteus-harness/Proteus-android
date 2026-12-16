@@ -102,10 +102,11 @@ python3 scripts/check_update.py new.apk previous.apk
 
 ```sh
 rustup toolchain install 1.100.1 --profile minimal
-rustup target add --toolchain 1.100.1 aarch64-linux-android x86_64-linux-android
+bash native/build.sh install-targets
 ./gradlew --no-daemon --console=plain :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 ```
 
+Архитектуры для Gradle, Rust и проверки APK заданы в `native/android-targets.tsv`.
 Один отладочный APK для обеих архитектур появится в `app/build/outputs/apk/debug/app-debug.apk`. Подпись предназначена для разработки.
 
 Gradle собирает `native/` с `cargo build --locked` по закреплённому `Cargo.lock`. Библиотека `libproteus_phone.so` создаётся во время сборки для каждой архитектуры с выравниванием сегментов ELF на 16 КиБ. Готовые библиотеки в репозиторий не входят. JVM-тесты используют отдельную сборку того же крейта с локальным тестовым сервером. В APK этого сервера нет.
@@ -150,4 +151,5 @@ Gradle Wrapper распространяется на условиях [Apache Li
 [OpenCode Mobile для Android](https://github.com/anomalyco/opencode-mobile/tree/bdcbb71c76036f1cc018ff04bfc40f5f39e08881/android).
 [Использованные части и лицензии](THIRD_PARTY.md). Логотип и две палитры Proteus
 берутся из [Desktop](https://github.com/Proteus-harness/Proteus-desktop).
-Их копии проверяет `python3 scripts/sync_desktop.py`.
+Перед установкой инструментов сборки CI сверяет обе копии с `branding/desktop.json`.
+Локально ту же проверку без сети запускает `python3 scripts/sync_desktop.py`.

@@ -20,6 +20,21 @@ internal fun invitation(): String {
 }
 
 class ProtocolTest {
+    @Test fun mixedFrameBoundariesDecodeOnlyTheCurrentUtf8Slice() = runTest {
+        val text = "до\nстрока 🌎\n\nпосле\n"
+        val bytes = text.encodeToByteArray()
+        for (split in 1 until bytes.size) {
+            val chunks = ArrayDeque(listOf(bytes.copyOfRange(0, split), bytes.copyOfRange(split, bytes.size)))
+            val lines = Lines { chunks.removeFirstOrNull() ?: byteArrayOf() }
+            for (expected in listOf("до", "строка 🌎", "", "после")) assertEquals(expected, lines.next())
+            assertNull(lines.next())
+        }
+        val broken = ArrayDeque(listOf(byteArrayOf(97, 10, -30), byteArrayOf(-126, 10, 98, 10)))
+        val partial = Lines { broken.removeFirstOrNull() ?: byteArrayOf() }
+        assertEquals("a", partial.next())
+        assertTrue(runCatching { partial.next() }.exceptionOrNull() is ProtocolError)
+    }
+
     @Test
     fun messageMetadataIsOptionalAcrossDesktopVersions() {
         fun parse(extra: String): Message {

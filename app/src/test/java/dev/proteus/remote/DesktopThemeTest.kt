@@ -27,9 +27,6 @@ class DesktopThemeTest {
                 }
             }
         }
-        assertEquals(Appearance.GRAPHITE, Appearance.fromSetting("missing"))
-        assertEquals(Appearance.GRAPHITE, Appearance.SYSTEM.resolved(true))
-        assertEquals(Appearance.LIGHT, Appearance.SYSTEM.resolved(false))
     }
 
     @Test

@@ -97,7 +97,7 @@ fun Workspace(ui: ClientState, client: ClientSession) {
                         focus.clearFocus()
                         if (wide) sidebar = !sidebar else scope.launch { drawer.open() }
                     }
-                    key(selected) { ThreadScreen(ui, client) }
+                    key(ui.draftVisit) { ThreadScreen(ui, client) }
                 } else {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         EmptyState("Proteus", "Выберите чат или создайте новый.")

@@ -37,7 +37,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun ThreadScreen(ui: ClientState, client: ClientSession) {
-    val pick = attachmentPicker(client)
+    val pick = attachmentPicker(client, ui.draftVisit)
     val thread = ui.thread
     if (thread == null) {
         Working("Открываем чат…")
@@ -348,7 +348,7 @@ private fun Composer(
     fun submit() {
         if (!canSend) return
         focus.clearFocus()
-        if (ui.unconfirmed) open(ComposerPanel.CONFIRM) else client.send()
+        if (ui.unconfirmed) open(ComposerPanel.CONFIRM) else client.send(ui.draftVisit)
     }
     Surface(
         shape = ProteusShape.card, color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -361,7 +361,7 @@ private fun Composer(
                 layout = layout,
                 input = {
                     ComposerInput(
-                        ui.draft, client::edit, layout.composerLines,
+                        ui.draft, { client.edit(ui.draftVisit, it) }, layout.composerLines,
                         KeyboardOptions(
                             capitalization = KeyboardCapitalization.Sentences,
                             imeAction = if (settings.returnKeySends) ImeAction.Send else ImeAction.Default,
@@ -380,7 +380,7 @@ private fun Composer(
                 },
                 leading = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        AddButton(ui, client::cancelImport) { open(ComposerPanel.ATTACHMENTS) }
+                        AddButton(ui, { client.cancelImport(ui.draftVisit) }) { open(ComposerPanel.ATTACHMENTS) }
                         if (!layout.inlineStop) {
                             ModelBadge(ui, client, layout, visible = panel) { panel = it }
                         }

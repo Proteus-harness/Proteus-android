@@ -56,6 +56,20 @@ class DirectoryTest {
         )) assertEquals(8, directory.groups.getValue("1").take(directory.previewLimit).size)
     }
 
+    @Test fun flatAndGroupedViewsShareTheSameQueueSelectionAndStableTies() {
+        val tied = rows.map { it.copy(updated = 4L) }
+        val all = Directory(tied, "", ChatFilter.ALL)
+        assertEquals(listOf("a", "b", "c", "d"), all.recent.map { it.id })
+        assertEquals(listOf("1", "2", "3"), all.groups.keys.toList())
+        assertEquals(listOf("a", "d"), all.groups.getValue("1").map { it.id })
+        val scoped = Directory(tied, "", ChatFilter.RUNNING, "1")
+        assertEquals(ChatFilter.ALL, scoped.visible)
+        assertEquals(listOf("a", "d"), scoped.recent.map { it.id })
+        assertEquals(scoped.recent, scoped.groups.getValue("1"))
+        assertEquals(2, scoped.count(ChatFilter.PENDING))
+        assertEquals(0, scoped.count(ChatFilter.RUNNING))
+    }
+
     @Test fun unnamedChatsRemainSearchableByTheirDisplayedLabel() {
         val unnamed = rows.first().copy(title = "", workspace = "", project = null)
         assertEquals(listOf(unnamed), Directory(listOf(unnamed), "новый чат", ChatFilter.ALL).recent)

@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify pinned Desktop artwork and themes
+        run: python3 scripts/sync_desktop.py
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -34,7 +36,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             native/target
-          key: android-rust-${{ runner.os }}-${{ hashFiles('native/Cargo.*', 'native/rust-toolchain.toml', 'native/build.sh', '.github/workflows/android.yml') }}
+          key: android-rust-${{ runner.os }}-${{ hashFiles('native/Cargo.*', 'native/rust-toolchain.toml', 'native/android-targets.tsv', 'native/build.sh', '.github/workflows/android.yml') }}
 
       - name: Install Android SDK and NDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
@@ -47,7 +49,7 @@ jobs:
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
           cd native
           rustup toolchain install --no-self-update --profile minimal
-          rustup target add aarch64-linux-android x86_64-linux-android
+          bash build.sh install-targets
           rustup target list --installed
 
       - name: Build, run JVM and iroh loopback tests, and lint
@@ -97,9 +99,10 @@ jobs:
           if [[ "$SIGN_RELEASE" == true ]]; then
             python3 ../scripts/check_update.py *.apk
           fi
-          for abi in arm64-v8a x86_64; do
+          abis=$(bash ../native/build.sh android-abis)
+          while IFS= read -r abi; do
             unzip -t *.apk "lib/$abi/libproteus_phone.so"
-          done
+          done <<< "$abis"
           sha256sum *.apk > SHA256SUMS
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

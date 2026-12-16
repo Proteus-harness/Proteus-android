@@ -15,15 +15,19 @@ class MobileSettingsTest {
         assertFalse(settings.returnKeySends)
         assertTrue(settings.autoScroll)
         assertEquals(ToolVisibility.COMPACT, settings.tools)
-        for (appearance in Appearance.entries) {
-            val migrated = MobileSettings.read(mapOf("palette" to appearance.name))
-            for (systemDark in listOf(false, true)) {
-                val dark = migrated.mode.resolveIsDark(systemDark)
-                assertEquals(appearance.resolved(systemDark), proteusVariant(migrated.theme, dark))
-            }
+        fun checkLegacy(name: String, light: Appearance, dark: Appearance = light) {
+            val migrated = MobileSettings.read(mapOf("palette" to name))
+            fun resolved(systemDark: Boolean) = proteusVariant(migrated.theme, migrated.mode.resolveIsDark(systemDark))
+            assertEquals(light, resolved(false))
+            assertEquals(dark, resolved(true))
             assertFalse(migrated.values().containsKey("palette"))
             assertEquals(migrated, MobileSettings.read(migrated.values()))
         }
+        checkLegacy("GRAPHITE", Appearance.GRAPHITE)
+        checkLegacy("SLATE", Appearance.SLATE)
+        checkLegacy("LIGHT", Appearance.LIGHT)
+        checkLegacy("SYSTEM", Appearance.LIGHT, Appearance.GRAPHITE)
+        checkLegacy("missing", Appearance.GRAPHITE)
     }
 
     @Test

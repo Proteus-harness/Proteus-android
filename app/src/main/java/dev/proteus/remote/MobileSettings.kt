@@ -17,10 +17,21 @@ internal enum class TextScale(val percent: Int) {
 internal const val GRAPHITE_ID = "proteus-graphite"
 internal const val SLATE_ID = "proteus-slate"
 
-// Stable IDs are independent of the labels in the picker.
+// Only actual Desktop palettes belong here. System brightness is a mode,
+// and the light palette is shared by both selectable Proteus themes.
+internal enum class Appearance(val label: String, val themeId: String? = null) {
+    GRAPHITE("Proteus Graphite", GRAPHITE_ID),
+    SLATE("Proteus Slate", SLATE_ID),
+    LIGHT("Proteus Light"),
+}
+
+internal fun proteusVariant(id: String, dark: Boolean): Appearance? {
+    val selected = Appearance.entries.find { it.themeId == id } ?: return null
+    return if (dark) selected else Appearance.LIGHT
+}
+
 internal val mobileThemes = buildMap {
-    put(GRAPHITE_ID, "Proteus Graphite")
-    put(SLATE_ID, "Proteus Slate")
+    Appearance.entries.forEach { palette -> palette.themeId?.let { put(it, palette.label) } }
     AppTheme.entries.forEach { put(it.id, it.title) }
 }
 
@@ -88,12 +99,17 @@ internal data class MobileSettings(
     }
 }
 
+// A row only describes its own change. The save boundary supplies the latest state.
+internal typealias UpdateMobileSettings = (MobileSettings.() -> MobileSettings) -> Unit
+
 internal class MobileSettingsStore(private val preferences: SharedPreferences) {
     fun read() = MobileSettings.read(preferences.all)
 
-    fun write(settings: MobileSettings) {
+    fun applyEdit(current: MobileSettings, edit: MobileSettings.() -> MobileSettings): MobileSettings {
+        val next = current.edit()
+        if (next == current) return current
         preferences.edit {
-            for ((key, value) in settings.values()) {
+            for ((key, value) in next.values()) {
                 when (value) {
                     is String -> putString(key, value)
                     is Boolean -> putBoolean(key, value)
@@ -103,6 +119,7 @@ internal class MobileSettingsStore(private val preferences: SharedPreferences) {
             }
             remove("palette")
         }
+        return next
     }
 }
 

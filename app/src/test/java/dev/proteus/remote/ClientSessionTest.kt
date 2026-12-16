@@ -21,6 +21,97 @@ import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ClientSessionTest {
+    private fun ClientSession.edit(text: String) = edit(state.value.draftVisit, text)
+    private fun ClientSession.send(confirmed: Boolean = false) = send(state.value.draftVisit, confirmed)
+    private fun ClientSession.beginPick(kind: PickKind) = beginPick(state.value.draftVisit, kind)
+    private fun ClientSession.picked(kind: PickKind, files: List<PickedFile>) = picked(state.value.draftVisit, kind, files)
+    private fun ClientSession.cancelImport() = cancelImport(state.value.draftVisit)
+
+    @Test fun lateDraftInputCannotChangeOrSendANewerVisit() = runTest {
+        val f = fixture()
+        val app = f.app
+        app.select("a")
+        runCurrent()
+        app.edit("Draft A")
+        val left = app.state.value.draftVisit
+
+        app.select("b")
+        runCurrent()
+        app.edit("Draft B")
+        app.edit(left, "late input A")
+        assertEquals("Draft B", app.state.value.draft)
+        app.send(left)
+        runCurrent()
+        assertFalse("send" in f.host.calls)
+
+        app.select("a")
+        runCurrent()
+        assertEquals("Draft A", app.state.value.draft)
+        val returned = app.state.value.draftVisit
+        app.edit(returned, "New draft A")
+        app.edit(left, "late again")
+        assertEquals("New draft A", app.state.value.draft)
+        app.refresh()
+        runCurrent()
+        app.stop()
+        runCurrent()
+        app.start()
+        runCurrent()
+        app.edit(returned, "Updated after reconnect")
+        assertEquals("Updated after reconnect", app.state.value.draft)
+        app.send(returned)
+        runCurrent()
+        assertEquals(1, f.host.calls.count { it == "send" })
+    }
+
+    @Test fun staleTextSendDoesNotSubmitTheSelectedChatsDraft() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.app.edit("Draft A")
+        val previous = f.app.state.value.draftVisit
+        f.app.select("b")
+        runCurrent()
+        f.app.edit("Draft B")
+        f.app.send(previous, confirmed = true)
+        runCurrent()
+        assertEquals("Draft B", f.app.state.value.draft)
+        assertFalse("send" in f.host.calls)
+    }
+
+    @Test fun latePickerResultCannotConsumeTheSameKindRequestedInTheNextChat() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        val old = f.app.state.value.draftVisit
+        assertTrue(f.app.beginPick(old, PickKind.FILE))
+        f.app.select("b")
+        runCurrent()
+        val current = f.app.state.value.draftVisit
+        assertTrue(f.app.beginPick(current, PickKind.FILE))
+        f.app.picked(old, PickKind.FILE, listOf(PickedFile { DraftFile("old.txt", false, byteArrayOf(1)) }))
+        runCurrent()
+        assertTrue(f.app.state.value.attachments.isEmpty())
+        f.app.picked(current, PickKind.FILE, listOf(PickedFile { DraftFile("new.txt", false, byteArrayOf(2)) }))
+        runCurrent()
+        assertEquals("new.txt", f.app.state.value.attachments.single().name)
+    }
+
+    @Test fun aPastComposerCannotCancelTheNextChatsImport() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        val stale = f.app.state.value.draftVisit
+        f.app.select("b")
+        runCurrent()
+        assertTrue(f.app.beginPick(PickKind.FILE))
+        f.app.picked(PickKind.FILE, listOf(PickedFile { DraftFile("b.txt", false, byteArrayOf(1)) }))
+        assertTrue(f.app.state.value.importing)
+        f.app.cancelImport(stale)
+        runCurrent()
+        assertEquals("b.txt", f.app.state.value.attachments.single().name)
+    }
+
     private class Memory : IdentityStore, LastChatStore {
         private var last: Pair<String, String?>? = null
         override fun lastChat(peer: String) = last?.takeIf { it.first == peer }?.second
@@ -45,6 +136,7 @@ class ClientSessionTest {
         var path = Route.RELAY
         var catalog = emptyList<Pair<String, Long>>()
         var missing: String? = null
+        var nextDirectory: CompletableDeferred<JsonObject>? = null
         var canBrowse = false
         var canCreateProject = false
         var projectRequest: JsonObject? = null
@@ -106,6 +198,10 @@ class ClientSessionTest {
                 }
                 "folders" -> Reply.read("""{"type":"folders","current":null,"folders":[{"id":"00000000-0000-0000-0000-00000000002a","name":"Demo"}],"truncated":false}""")
                 "list" -> {
+                    nextDirectory?.let {
+                        nextDirectory = null
+                        return it.await()
+                    }
                     val rows = catalog.joinToString { (id, updated) ->
                         """{"id":"$id","title":"$id","workspace":"test","running":false,"pending":0,"updated_at_ms":$updated}"""
                     }
@@ -307,6 +403,56 @@ class ClientSessionTest {
         assertFalse("send" in f.host.calls || "new" in f.host.calls)
     }
 
+    @Test fun invalidDirectoryCannotReplaceTheRememberedChatBeforeReady() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.app.disconnect()
+        runCurrent()
+        val peer = f.store.saved!!.desktop.peer
+        assertEquals("a", f.store.lastChat(peer))
+        f.host.nextDirectory = CompletableDeferred(Reply.read(
+            """{"type":"chats","chats":[{"id":"b","title":"","workspace":"test","running":false,
+                "pending":0,"updated_at_ms":10}],"folders":true,"create_project":"yes"}"""
+        ))
+        f.app.retry()
+        runCurrent()
+        assertEquals(Phase.OFFLINE, f.app.state.value.phase)
+        assertEquals("a", f.store.lastChat(peer))
+        assertEquals(0, f.host.activeWatches)
+    }
+
+    @Test fun malformedReconnectDoesNotDiscardDraftOrGrantActionsBeforeAValidRetry() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.app.edit("draft")
+        f.app.stop()
+        runCurrent()
+        f.host.nextDirectory = CompletableDeferred(Reply.read("""{"type":"chats","chats":[],"folders":1}"""))
+        f.app.start()
+        runCurrent()
+        assertEquals(Phase.OFFLINE, f.app.state.value.phase)
+        assertFalse(f.app.state.value.actionable)
+        assertEquals(0, f.host.activeWatches)
+        advanceTimeBy(30_001)
+        assertEquals(2, f.host.opened)
+        f.app.retry()
+        runCurrent()
+        assertEquals("a", f.host.watching)
+        assertEquals("draft", f.app.state.value.draft)
+        assertFalse("send" in f.host.calls)
+        f.app.stop()
+        runCurrent()
+        f.host.fail = "list"
+        f.host.failCode = "unauthorized"
+        f.app.start()
+        runCurrent()
+        assertEquals(Phase.OFFLINE, f.app.state.value.phase)
+        assertNull(f.app.state.value.selected)
+        assertEquals("", f.app.state.value.draft)
+    }
+
     @Test fun intentionalDirectorySurvivesReconnectAndPeriodicRefresh() = runTest {
         val f = fixture()
         f.host.catalog = listOf("a" to 1L, "b" to 2L)
@@ -350,6 +496,45 @@ class ClientSessionTest {
         app.select("a")
         runCurrent()
         assertEquals("Сохраняется", app.state.value.draft)
+    }
+
+    @Test fun reconnectWithVisibleSidebarConsumesTheHandshakeListOnlyOnce() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        f.app.showDirectory(true)
+        runCurrent()
+        f.app.edit("keep")
+        f.app.stop()
+        runCurrent()
+        val before = f.host.calls.count { it == "list" }
+        f.host.catalog = listOf("a" to 2L, "b" to 1L)
+        f.app.start()
+        runCurrent()
+        assertEquals(listOf("a", "b"), f.app.state.value.chats.map { it.id })
+        assertEquals("keep", f.app.state.value.draft)
+        assertEquals(1, f.host.activeWatches)
+        advanceTimeBy(11_999)
+        assertEquals(before + 1, f.host.calls.count { it == "list" })
+        advanceTimeBy(2)
+        assertEquals(before + 2, f.host.calls.count { it == "list" })
+    }
+
+    @Test fun reopenBeforeDispatchRejectsThePreviousDrawerRead() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        val old = CompletableDeferred<JsonObject>()
+        f.host.nextDirectory = old
+        f.app.showDirectory(true)
+        runCurrent()
+        f.host.catalog = listOf("a" to 2L, "b" to 1L)
+        f.app.showDirectory(false)
+        f.app.showDirectory(true)
+        old.complete(Reply.read("""{"type":"chats","chats":[]}"""))
+        runCurrent()
+        assertEquals(listOf("a", "b"), f.app.state.value.chats.map { it.id })
+        assertEquals(1, f.host.activeWatches)
+        assertEquals(3, f.host.calls.count { it == "list" })
     }
 
     @Test fun failedDrawerCatalogKeepsTheCurrentWatchAndDraft() = runTest {
@@ -645,6 +830,61 @@ class ClientSessionTest {
         runCurrent()
         assertEquals("Другая", f.app.state.value.options.single().selectedName)
         assertEquals(2, f.host.calls.count { it == "options" })
+    }
+
+    @Test fun refusedOptionMustNotRestartTheNextChatOrLeaveItsOptionsDeferred() = runTest {
+        for (warm in listOf(false, true)) for (code in listOf("stale", "busy", "not_found", "invalid")) {
+            val f = fixture()
+            if (warm) {
+                f.app.select("b")
+                runCurrent()
+            }
+            f.app.select("a")
+            runCurrent()
+            f.host.optionAck = CompletableDeferred()
+            f.app.setOption("model", "opaque:next")
+            runCurrent()
+            f.app.select("b")
+            runCurrent()
+            val stream = f.host.updates
+            f.host.optionAck!!.completeExceptionally(ServerError(code))
+            runCurrent()
+            assertSame(stream, f.host.updates)
+            assertEquals(ServerError(code).description, f.app.state.value.notice)
+            assertEquals(OptionsStatus.READY, f.app.state.value.optionsStatus)
+            assertEquals("opaque:base", f.app.state.value.options.single().value)
+            assertEquals(2, f.host.calls.count { it == "options" })
+            assertEquals(1, f.host.calls.count { it == "set_option" })
+            f.app.disconnect()
+            runCurrent()
+        }
+    }
+
+    @Test fun lateUploadRefusalRestoresItsDraftWithoutResettingAnotherChat() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.app.edit("first")
+        assertTrue(f.app.beginPick(PickKind.FILE))
+        f.app.picked(PickKind.FILE, listOf(PickedFile { DraftFile("x", false, byteArrayOf(7)) }))
+        runCurrent()
+        f.host.binaryAck = CompletableDeferred()
+        f.app.send()
+        runCurrent()
+        f.app.select("b")
+        f.app.edit("second")
+        runCurrent()
+        val stream = f.host.updates
+        f.host.binaryAck!!.completeExceptionally(ServerError("busy"))
+        runCurrent()
+        assertSame(stream, f.host.updates)
+        assertEquals("second", f.app.state.value.draft)
+        f.app.select("a")
+        runCurrent()
+        assertEquals("first", f.app.state.value.draft)
+        assertEquals("x", f.app.state.value.attachments.single().name)
+        assertFalse(f.app.state.value.unconfirmed)
+        assertEquals(1, f.host.calls.count { it == "send_files" })
     }
 
     @Test fun optionalSettingsDoNotBreakOlderPeersOrOrdinarySends() = runTest {

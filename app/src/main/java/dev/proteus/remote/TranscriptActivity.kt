@@ -43,15 +43,16 @@ internal fun ToolActivity(
                     val visible = row.parents.all { opened[it] == true }
                     val call = row.call
                     val info = call.toolLayout
-                    val children = if (call.toolName == "code_mode")
-                        rows.count { it.parents.lastOrNull() == row.index } else 0
+                    val children = row.childCount
                     val nested = info?.calls?.takeIf { it > 0 } ?: children
                     val expanded = opened[row.index] == true
                     Reveal(visible) {
                         Column(Modifier.padding(start = (12 * row.depth).dp)) {
                             val status = if (call.stepRunning) "running" else call.stepStatus
                             CallHeader(call.callName, status, expanded, info?.patch, nested) {
-                                if (expanded) rows.filter { row.index in it.parents }.forEach { opened.remove(it.index) }
+                                if (expanded) for (descendant in rows) {
+                                    if (row.index in descendant.parents) opened.remove(descendant.index)
+                                }
                                 opened[row.index] = !expanded
                             }
                             Reveal(expanded && (info?.watch != null || children == 0)) {

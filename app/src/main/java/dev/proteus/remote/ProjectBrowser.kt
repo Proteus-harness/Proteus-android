@@ -27,6 +27,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 
 @Composable
 internal fun ProjectBrowser(
@@ -36,38 +37,48 @@ internal fun ProjectBrowser(
     create: ((ProjectFolderRef, String) -> Unit)?,
     open: (ProjectFolderRef) -> Unit,
 ) {
-    var path by remember { mutableStateOf(emptyList<ProjectFolderRef>()) }
-    // Keep recent listings while walking back through the picker. Always revalidate before creation.
+    var visit by remember { mutableStateOf(FolderVisit()) }
+    val inspected = visit
+    val path = inspected.path
+    val selected = inspected.selected
+    // Cached folders can be browsed again, but opening/creation requires a fresh reply.
     val recent = remember { linkedMapOf<String?, ProjectFolders>() }
-    var page by remember(path) { mutableStateOf(recent[path.lastOrNull()?.id]) }
-    var naming by remember(path) { mutableStateOf(false) }
-    var checked by remember(path) { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var page by remember(inspected) { mutableStateOf<FolderPage>(FolderPage.Checking(recent[selected?.id])) }
+    var naming by remember(inspected) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
-    val selected = path.lastOrNull()
-    fun back() {
-        if (path.isEmpty()) dismiss() else path = path.dropLast(1)
+    fun back(from: FolderVisit) {
+        val previous = visit.back(from)
+        if (previous != null) visit = previous else {
+            visit = FolderVisit()
+            dismiss()
+        }
     }
-    BackHandler { back() }
-    LaunchedEffect(path) {
-        error = null
+    fun readyProject(id: String): ProjectFolderRef? =
+        if (enabled) visit.readyProject(inspected, page, id) else null
+
+    BackHandler { back(visit) }
+    LaunchedEffect(inspected) {
         try {
             val fresh = browse(selected?.id)
-            page = fresh
+            ensureActive()
+            if (visit !== inspected) return@LaunchedEffect
+            if (!inspected.accepts(fresh)) throw ProtocolError()
+            page = FolderPage.Ready(fresh)
             recent[selected?.id] = fresh
             if (recent.size > 12) recent.remove(recent.keys.first())
-            checked = true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            page = null
-            error = if (e is ServerError && e.code == "not_found") "Папка больше недоступна."
+            ensureActive()
+            if (visit !== inspected) return@LaunchedEffect
+            val reason = if (e is ServerError && e.code == "not_found") "Папка больше недоступна."
                 else "Не удалось открыть папки на компьютере."
+            page = FolderPage.Failed(reason)
         }
     }
     Column(Modifier.fillMaxSize().background(colors.surfaceContainerLow).padding(horizontal = 8.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(::back, Modifier.size(40.dp)) {
+            IconButton({ back(inspected) }, Modifier.size(40.dp)) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Назад", Modifier.size(18.dp))
             }
             Column(Modifier.weight(1f)) {
@@ -78,12 +89,16 @@ internal fun ProjectBrowser(
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (selected != null && create != null) {
-                IconButton({ naming = true }, Modifier.size(42.dp), enabled = enabled && checked) {
+                IconButton(
+                    { if (readyProject(selected.id) != null) naming = true },
+                    Modifier.size(42.dp), enabled = readyProject(selected.id) != null,
+                ) {
                     Icon(Icons.Rounded.Add, "Создать папку", Modifier.size(20.dp))
                 }
             }
         }
-        val listing = page?.takeIf { it.current?.id == selected?.id }
+        val listing = page.listing?.takeIf(inspected::accepts)
+        val error = (page as? FolderPage.Failed)?.reason
         if (listing == null && error == null) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
         Crossfade(listing, Modifier.weight(1f), animationSpec = tween(220), label = "folders") { shown ->
             if (shown == null || shown.folders.isEmpty()) {
@@ -97,7 +112,9 @@ internal fun ProjectBrowser(
                     items(shown.folders, key = { it.id }) { child ->
                         Row(
                             Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
-                                .clickable(enabled = enabled && shown == listing, role = Role.Button) { path = path + child }
+                                .clickable(enabled = enabled && shown == listing, role = Role.Button) {
+                                    if (enabled) visit = visit.enter(inspected, page, shown, child)
+                                }
                                 .heightIn(min = 40.dp).padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -121,19 +138,15 @@ internal fun ProjectBrowser(
         }
         listing?.current?.let { project ->
             if (naming && create != null) {
-                NameProject(project, listing.folders, dismiss = { naming = false }) { create(project, it) }
+                NameProject(project, listing.folders, dismiss = { naming = false }) { name ->
+                    readyProject(project.id)?.let { create(it, name) }
+                }
             }
-            Button({ open(project) }, Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                enabled = enabled && checked, shape = ProteusShape.control) { Text("Открыть как проект") }
+            Button({ readyProject(project.id)?.let(open) }, Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                enabled = readyProject(project.id) != null, shape = ProteusShape.control) { Text("Открыть как проект") }
         }
     }
 }
-
-internal fun validFolderName(name: String): Boolean =
-    name.isNotEmpty() && name == name.trim() && !name.startsWith('.') &&
-        name.codePointCount(0, name.length) <= 128 && name.encodeToByteArray().size <= 255 &&
-        name.none { it.isISOControl() || it == '/' || it.code == 92 ||
-            it.code in 0x202a..0x202e || it.code in 0x2066..0x2069 }
 
 @Composable
 private fun NameProject(

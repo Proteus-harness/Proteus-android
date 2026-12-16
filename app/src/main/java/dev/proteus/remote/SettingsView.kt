@@ -14,6 +14,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
@@ -32,13 +33,10 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 
-internal enum class SettingsPage(val title: String, val parent: SettingsPage? = null) {
-    ROOT("Настройки"),
-    APPEARANCE("Оформление", ROOT),
-    THEMES("Темы", APPEARANCE),
-    SESSIONS("Чаты", ROOT),
-    CONNECTION("Подключение", ROOT),
-}
+private val settingsVisitSaver = Saver<SettingsVisit, Any>(
+    save = { it.page.name },
+    restore = { SettingsVisit.restore(it) },
+)
 
 @Composable
 internal fun SettingsView(
@@ -48,20 +46,27 @@ internal fun SettingsView(
     colors: SettingsColors,
     palettes: Map<Appearance, ColorScheme>,
     dark: Boolean,
-    update: (MobileSettings) -> Unit,
+    update: UpdateMobileSettings,
     dismiss: () -> Unit,
 ) {
-    var page by rememberSaveable { mutableStateOf(SettingsPage.ROOT) }
+    var visit by rememberSaveable(stateSaver = settingsVisitSaver) { mutableStateOf(SettingsVisit()) }
     var confirmForget by rememberSaveable { mutableStateOf(false) }
     var confirmReset by rememberSaveable { mutableStateOf(false) }
     val state = rememberSaveableStateHolder()
-    val back: () -> Unit = {
-        val parent = page.parent
-        if (parent == null) dismiss() else page = parent
+    fun close() {
+        visit = SettingsVisit()
+        dismiss()
+    }
+
+    fun back(from: SettingsVisit?): Boolean {
+        val next = visit.back(from)
+        if (next === visit) return false
+        if (next == null) close() else visit = next
+        return true
     }
     // A separate modal window keeps the live session, scroll position and draft composed.
     Dialog(
-        onDismissRequest = back,
+        onDismissRequest = { back(visit) },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         val view = LocalView.current
@@ -80,21 +85,27 @@ internal fun SettingsView(
             ) {
                 // As on Desktop, keep the page anchored while its contents change.
                 Crossfade(
-                    targetState = page, modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
+                    targetState = visit.page, modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
                     animationSpec = tween(260), label = "settings-page",
                 ) { screen ->
+                    val source = visit.takeIf { it.page == screen }
+                    val pageBack = { back(source) }
                     state.SaveableStateProvider(screen.name) {
                         when (screen) {
-                            SettingsPage.THEMES -> ThemesSettingsView(settings, palettes, dark, update, back)
-                            else -> SettingsPageScaffold(screen.title, back) {
+                            SettingsPage.THEMES -> ThemesSettingsView(settings, palettes, dark, update, pageBack)
+                            else -> SettingsPageScaffold(screen.title, pageBack) {
                                 when (screen) {
-                                    SettingsPage.ROOT -> rootSections(ui, settings, { page = it }, { confirmReset = true })
+                                    SettingsPage.ROOT -> rootSections(
+                                        ui, settings,
+                                        open = { visit = visit.open(source, it) },
+                                        reset = { if (visit.owns(source)) confirmReset = true },
+                                    )
                                     SettingsPage.APPEARANCE -> appearanceSections(settings, palettes, dark, update) {
-                                        page = SettingsPage.THEMES
+                                        visit = visit.open(source, SettingsPage.THEMES)
                                     }
                                     SettingsPage.SESSIONS -> sessionsSections(settings, update)
                                     SettingsPage.CONNECTION -> connectionSections(
-                                        ui, disconnect = { dismiss(); client.disconnect() }, forget = { confirmForget = true },
+                                        ui, disconnect = { close(); client.disconnect() }, forget = { confirmForget = true },
                                     )
                                     SettingsPage.THEMES -> Unit
                                 }
@@ -105,7 +116,7 @@ internal fun SettingsView(
             }
         }
         if (confirmForget) {
-            ForgetDialog(client, onForgotten = dismiss) { confirmForget = false }
+            ForgetDialog(client, onForgotten = ::close) { confirmForget = false }
         }
         if (confirmReset) {
             AlertDialog(
@@ -114,7 +125,7 @@ internal fun SettingsView(
                 title = { Text("Сбросить настройки?") },
                 text = { Text("Оформление и настройки чатов вернутся к исходным значениям. Привязка компьютера сохранится.") },
                 confirmButton = {
-                    TextButton(shape = ProteusShape.control, onClick = { confirmReset = false; update(MobileSettings()) }) { Text("Сбросить") }
+                    TextButton(shape = ProteusShape.control, onClick = { confirmReset = false; update { MobileSettings() } }) { Text("Сбросить") }
                 },
                 dismissButton = { TextButton(shape = ProteusShape.control, onClick = { confirmReset = false }) { Text("Отмена") } },
             )
@@ -126,7 +137,7 @@ internal fun SettingsView(
 @Composable
 internal fun SettingsPageScaffold(
     title: String,
-    back: () -> Unit,
+    back: () -> Boolean,
     aboveList: (@Composable () -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
@@ -136,7 +147,7 @@ internal fun SettingsPageScaffold(
             Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 4.dp, end = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = { focus.clearFocus(); back() }, shape = ProteusShape.control) {
+            IconButton(onClick = { if (back()) focus.clearFocus() }, shape = ProteusShape.control) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Назад")
             }
             Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
@@ -245,24 +256,24 @@ private fun LazyListScope.connectionSections(
     }
 }
 
-private fun LazyListScope.sessionsSections(settings: MobileSettings, update: (MobileSettings) -> Unit) {
+private fun LazyListScope.sessionsSections(settings: MobileSettings, update: UpdateMobileSettings) {
     settingsSection("composer", "Ввод") {
-        SettingsToggleRow("Отправлять по Enter", settings.returnKeySends) { update(settings.copy(returnKeySends = it)) }
+        SettingsToggleRow("Отправлять по Enter", settings.returnKeySends) { update { copy(returnKeySends = it) } }
     }
     settingsSection("transcript", "Переписка") {
         SettingsMenuRow("Вызовы инструментов", settings.tools, ToolVisibility.entries, { it.title }) {
-            update(settings.copy(tools = it))
+            update { copy(tools = it) }
         }
         SettingsDivider()
-        SettingsToggleRow("Отметки времени", settings.showTimestamps) { update(settings.copy(showTimestamps = it)) }
+        SettingsToggleRow("Отметки времени", settings.showTimestamps) { update { copy(showTimestamps = it) } }
         SettingsDivider()
-        SettingsToggleRow("Автопрокрутка", settings.autoScroll) { update(settings.copy(autoScroll = it)) }
+        SettingsToggleRow("Автопрокрутка", settings.autoScroll) { update { copy(autoScroll = it) } }
         SettingsDivider()
-        SettingsToggleRow("Не гасить экран при ответе", settings.keepScreenOn) { update(settings.copy(keepScreenOn = it)) }
+        SettingsToggleRow("Не гасить экран при ответе", settings.keepScreenOn) { update { copy(keepScreenOn = it) } }
     }
     settingsSection("list", "Список чатов") {
-        SettingsToggleRow("Группировать по проектам", settings.groupByProject) { update(settings.copy(groupByProject = it)) }
+        SettingsToggleRow("Группировать по проектам", settings.groupByProject) { update { copy(groupByProject = it) } }
         SettingsDivider()
-        SettingsToggleRow("Значки проектов", settings.showProjectIcons) { update(settings.copy(showProjectIcons = it)) }
+        SettingsToggleRow("Значки проектов", settings.showProjectIcons) { update { copy(showProjectIcons = it) } }
     }
 }

@@ -14,20 +14,6 @@ internal data class TranscriptRow(
     val key: String, val message: Message?, val steps: List<Message> = emptyList(),
 )
 
-internal fun transcriptRows(messages: List<Message>): List<TranscriptRow> {
-    val occurrences = mutableMapOf<String, Int>()
-    return buildList {
-        for (message in messages) {
-            // Remote IDs are opaque and can repeat. Avoid absolute indexes:
-            // the desktop moves its 100-row window while a run is streaming.
-            val ordinal = occurrences[message.id] ?: 0
-            occurrences[message.id] = ordinal + 1
-            add(TranscriptRow("$ordinal:${message.id}", message))
-        }
-        add(TranscriptRow("bottom", null))
-    }
-}
-
 internal data class ThreadLayout(val heightDp: Int) {
     val compact get() = heightDp < 320
     val inlineStop get() = heightDp < 180
@@ -142,37 +128,42 @@ internal fun Message.detailText(): String {
 
 // Preserve remote order and stable identifiers when the desktop moves its 100-row window.
 // Questions remain visible independently of the preference for activity summaries.
-internal fun threadRows(messages: List<Message>, tools: ToolVisibility): List<TranscriptRow> {
-    val raw = transcriptRows(messages)
-    val grouped = buildList {
-        val steps = mutableListOf<TranscriptRow>()
-        fun flush() {
-            if (steps.isNotEmpty()) {
-                val first = steps.first()
-                add(first.copy(key = "tools:" + first.key, steps = steps.mapNotNull { it.message }))
-                steps.clear()
-            }
-        }
-        for (row in raw) {
-            val message = row.message
-            val groupable = message?.role == "tool" &&
-                message.toolName != QUESTION_TOOL && !message.text.startsWith(QUESTION_TOOL + " · ")
-            if (groupable) {
-                if (tools == ToolVisibility.HIDDEN) continue
-                val layout = message?.toolLayout
-                val previous = steps.lastOrNull()?.message?.toolLayout
-                // Missing layout is a legacy peer. Empty layout is an explicit solo call.
-                if (layout?.chain != previous?.chain) flush()
-                steps.add(row)
-                if (layout != null && layout.chain == null) flush()
-            } else {
-                flush()
-                add(row)
-            }
-        }
-        flush()
+internal fun threadRows(messages: List<Message>, tools: ToolVisibility): List<TranscriptRow> = buildList {
+    val occurrences = mutableMapOf<String, Int>()
+    var steps: MutableList<Message>? = null
+    var chainKey = ""
+
+    fun flush() {
+        val calls = steps ?: return
+        add(TranscriptRow(chainKey, calls.first(), calls))
+        steps = null
     }
-    return grouped
+
+    for (message in messages) {
+        // IDs can repeat even across a hidden and a visible row. Count both
+        // before filtering so changing the view cannot steal a scroll anchor.
+        val ordinal = occurrences[message.id] ?: 0
+        occurrences[message.id] = ordinal + 1
+        val groupable = message.role == "tool" &&
+            message.toolName != QUESTION_TOOL && !message.text.startsWith("$QUESTION_TOOL · ")
+        if (!groupable) {
+            flush()
+            add(TranscriptRow("$ordinal:${message.id}", message))
+            continue
+        }
+        if (tools == ToolVisibility.HIDDEN) continue
+        val layout = message.toolLayout
+        // Missing layout is a legacy peer. Empty layout is an explicit solo call.
+        if (layout?.chain != steps?.last()?.toolLayout?.chain) flush()
+        val calls = steps ?: ArrayList<Message>().also {
+            steps = it
+            chainKey = "tools:$ordinal:${message.id}"
+        }
+        calls.add(message)
+        if (layout != null && layout.chain == null) flush()
+    }
+    flush()
+    add(TranscriptRow("bottom", null))
 }
 
 internal val Message.stepStatus get() = toolStatus ?: text.substringAfterLast(" · ", "")
@@ -217,7 +208,12 @@ internal fun List<Message>.chainTitle(open: Boolean): String {
 }
 
 // Match Desktop's indentation without reordering parallel calls.
-internal data class CallRow(val call: Message, val index: Int, val depth: Int, val parents: List<Int>)
+internal data class CallRow(val call: Message, val index: Int, val depth: Int, val parents: List<Int>) {
+    var childCount = 0
+        private set
+
+    fun addChild() { childCount++ }
+}
 
 internal fun callRows(steps: List<Message>): List<CallRow> {
     val byId = mutableMapOf<String, Int>()
@@ -226,6 +222,9 @@ internal fun callRows(steps: List<Message>): List<CallRow> {
         val parent = call.toolLayout?.parent?.let { byId[it] }?.let { result[it] }
         val parents = if (parent?.call?.toolName == "code_mode") parent.parents + parent.index
             else parent?.parents.orEmpty()
+        // A visible child belongs to its nearest Code Mode ancestor,
+        // even when one or more intervening calls are ordinary tools.
+        if (parents.isNotEmpty()) result[parents.last()].addChild()
         result += CallRow(call, index, minOf((parent?.depth ?: -1) + 1, 4), parents)
         byId[call.id] = index
     }

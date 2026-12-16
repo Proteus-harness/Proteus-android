@@ -15,28 +15,12 @@ import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import kotlinx.serialization.json.*
 
-internal enum class Appearance(val label: String) {
-    GRAPHITE("Proteus Graphite"),
-    SLATE("Proteus Slate"),
-    LIGHT("Proteus Light"),
-    SYSTEM("Как в системе");
-
-    fun resolved(dark: Boolean) = when (this) {
-        SYSTEM -> if (dark) GRAPHITE else LIGHT
-        else -> this
-    }
-
-    companion object {
-        fun fromSetting(setting: String?) = entries.find { it.name == setting } ?: GRAPHITE
-    }
-}
-
 // Only opaque color roles used by mobile controls are resolved. Named values
 // below match the neutral scale in Desktop's gpui-component default-colors.
 internal fun desktopColors(source: String): Map<Appearance, ColorScheme> {
     val all = Json.parseToJsonElement(source).jsonObject.getValue("themes").jsonArray
         .associate { it.jsonObject.getValue("name").jsonPrimitive.content to it.jsonObject }
-    return Appearance.entries.filterNot { it == Appearance.SYSTEM }.associateWith { theme ->
+    return Appearance.entries.associateWith { theme ->
         val data = all.getValue(theme.label)
         val dark = data.getValue("mode").jsonPrimitive.content == "dark"
         val roles = data.getValue("colors").jsonObject
@@ -84,12 +68,6 @@ internal fun desktopColors(source: String): Map<Appearance, ColorScheme> {
             inverseSurface = foreground, inverseOnSurface = background,
         )
     }
-}
-
-internal fun proteusVariant(id: String, dark: Boolean): Appearance? = when (id) {
-    GRAPHITE_ID -> if (dark) Appearance.GRAPHITE else Appearance.LIGHT
-    SLATE_ID -> if (dark) Appearance.SLATE else Appearance.LIGHT
-    else -> null
 }
 
 @Immutable
@@ -153,15 +131,10 @@ internal fun DesktopTheme(ui: ClientState, client: ClientSession, content: @Comp
     }
     val focus = LocalFocusManager.current
     val open = remember(focus) { { focus.clearFocus(); show = true } }
-    val update: (MobileSettings) -> Unit = remember(store) {
-        { next ->
-            if (settings != next) {
-                store.write(next)
-                settings = next
-            }
-        }
+    val update: UpdateMobileSettings = remember(store) {
+        { edit -> settings = store.applyEdit(settings, edit) }
     }
-    val group: (Boolean) -> Unit = remember(update) { { update(settings.copy(groupByProject = it)) } }
+    val group: (Boolean) -> Unit = remember(update) { { grouped -> update { copy(groupByProject = grouped) } } }
     CompositionLocalProvider(
         LocalSetGroupByProject provides group,
         LocalDensity provides scaled,
