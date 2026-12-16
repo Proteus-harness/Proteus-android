@@ -1,0 +1,29 @@
+[package]
+name = "proteus-gpui-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "proteus_lab"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+unicode-segmentation = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile.git", rev = "391d8b5bf9803020cf6eba09c5d0758d21fd17f5", default-features = false, features = ["clipboard"] }
+gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15"
+log = "0.4"
+
+[profile.release]
+opt-level = "s"
+strip = true
+debug = false
+panic = "abort"
+
+[profile.release.build-override]
+opt-level = 0

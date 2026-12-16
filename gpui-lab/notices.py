@@ -1,0 +1,56 @@
+"""Build a compact, offline-readable set of notices from the locked packages."""
+from collections import defaultdict
+from pathlib import Path
+import json
+import subprocess
+import sys
+
+
+# These MIT-only archives omit the text. Copyright attributions for Taffy and
+# HarfRust come from LICENSE at their .cargo_vcs_info.json revisions; SeaHash
+# lists its authors in Cargo.toml. The permission notice is shared below.
+MIT = {
+    'harfrust-0.5.2': 'Copyright (c) HarfBuzz developers\nCopyright (c) 2020 Yevhenii Reizner',
+    'taffy-0.15.1': 'Copyright (c) 2018 Visly Inc.\nCopyright (c) 2026 Taffy Authors',
+    'seahash-4.1.0': 'Copyright (c) ticki, Tom Almeida and SeaHash contributors',
+}
+
+
+def main():
+    target = {'arm64-v8a': 'aarch64-linux-android', 'x86_64': 'x86_64-linux-android'}[sys.argv[1]]
+    packages = json.loads(subprocess.check_output([
+        'cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target
+    ]))['packages']
+    mobile, = [pkg for pkg in packages if pkg['name'] == 'gpui-mobile']
+    print(Path(mobile['manifest_path']).parent)
+    terms = defaultdict(list)
+    mit = Path('../app/src/main/assets/licenses/OpenCode-Mobile-MIT.txt').read_text()
+    terms[mit].append('OpenCode Mobile (visual reference)')
+    for pkg in packages:
+        ident = pkg['name'] + '-' + pkg['version']
+        folder = Path(pkg['manifest_path']).parent
+        name = f"{ident} ({pkg['license']})"
+        notices = sorted(f for f in folder.iterdir() if f.is_file() and
+                         f.name.lower().startswith(('license', 'licence', 'copying', 'notice')))
+        if notices:
+            for path in notices:
+                terms[path.read_text()].append(name + ' / ' + path.name)
+        elif ident in MIT:
+            terms[mit.replace('Copyright (c) 2026 Anomaly', MIT[ident])].append(name)
+        elif 'Apache-2.0' in pkg['license']:
+            terms[Path('../LICENSE-APACHE').read_text()].append(name)
+        elif pkg['name'] == 'proteus-gpui-lab':
+            terms[Path('../LICENSE-GPL').read_text()].append(name)
+        else:
+            raise ValueError(f'Missing notice for {name}')
+    with Path(sys.argv[2]).open('w', encoding='utf-8') as out:
+        print('Proteus GPUI Lab — dependencies, including build tools and alternative licenses.', file=out)
+        print('Modified gpui-mobile and gpui-pre-wgpu: file-backed Android fonts (compat.py).', file=out)
+        if target.startswith('x86_64'):
+            print('Modified wgpu-hal 30.0.2: semaphore padding for Goldfish (compat.py).', file=out)
+        for text, names in terms.items():
+            print('\n---\n' + '\n'.join(names) + '\n\n' + text, file=out)
+
+
+if __name__ == '__main__':
+    main()

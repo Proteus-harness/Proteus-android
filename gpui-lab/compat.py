@@ -1,0 +1,108 @@
+"""Prepare ABI-local source patches from Cargo.lock without editing Cargo's cache."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+target = sys.argv[1]
+packages = json.loads(subprocess.check_output([
+    'cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target
+]))['packages']
+# Keep a separate manifest so Cargo treats the adjusted packages as path
+# dependencies. A global paths= override would also affect wgpu-hal 29.
+out = Path('build') / target
+out.mkdir(parents=True, exist_ok=True)
+manifest = Path('Cargo.toml').read_text().replace('[lib]', '[lib]\npath = "../../src/lib.rs"')
+lock = Path('Cargo.lock').read_text()
+patches = {}
+
+
+def write_changed(path, text):
+    if not path.exists() or path.read_text() != text:
+        path.write_text(text)
+
+
+def patch(name, version, path, transform):
+    global lock
+    pkg, = [p for p in packages if p['name'] == name and p['version'] == version]
+    source = Path(pkg['manifest_path']).parent
+    dest = out / name
+    edited = transform((source / path).read_text())
+    if not (dest / path).is_file() or (dest / path).read_text() != edited:
+        shutil.copytree(source, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git', 'target'))
+        (dest / path).write_text(edited)
+    source_id = pkg['source']
+    registry = 'crates-io' if source_id.startswith('registry+') else source_id.split('?')[0].removeprefix('git+')
+    patches.setdefault(registry, []).append(name)
+    # The only lockfile change permitted is the source of each patched crate.
+    start = lock.index(f'[[package]]\nname = "{name}"\nversion = "{version}"\n')
+    end = lock.index('\n[[package]]', start)
+    lines = lock[start:end].splitlines(keepends=True)
+    if f'source = "{source_id}"\n' not in lines:
+        raise ValueError(f'Unexpected source of {name}')
+    lock = lock[:start] + ''.join(line for line in lines if not line.startswith(('source =', 'checksum ='))) + lock[end:]
+
+
+def replace_once(text, needle, replacement):
+    if text.count(needle) != 1:
+        raise ValueError('Dependency no longer matches patch: ' + needle[:60])
+    return text.replace(needle, replacement)
+
+
+def file_fonts(text):
+    needle = '    pub fn new_without_system_fonts('
+    return replace_once(text, needle, '''    // Proteus: Android's read-only system fonts can be mapped on demand.
+    // Only called at platform startup, before any family lookups.
+    #[cfg(target_os = "android")]
+    pub fn register_android_fonts(&self, paths: &[&str]) {
+        use std::os::unix::fs::MetadataExt;
+        let mut state = self.0.write();
+        let db = state.font_system.db_mut();
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            let std::result::Result::Ok(file) = std::fs::metadata(path) else { continue };
+            if seen.insert((file.dev(), file.ino())) {
+                if let Err(error) = db.load_font_file(path) {
+                    log::warn!("cannot map system font {path}: {error}");
+                }
+            }
+        }
+    }
+
+''' + needle)
+
+
+def android_fonts(text):
+    # Keep upstream's full fallback list and separate CBDT emoji detection.
+    start = text.index('            for path in font_paths {')
+    end = text.index('            // ── Emoji font:', start)
+    text = text[:start] + '            text_system.register_android_fonts(font_paths);\n\n' + text[end:]
+    return replace_once(text, 'log::warn!("no system fonts found in /system/fonts/");',
+                        'log::debug!("no additional in-memory fonts");')
+
+
+def goldfish(text):
+    # Goldfish gfxstream's on_vkQueueSubmit reads pWaitSemaphoreValues even
+    # when only the signals use timeline semaphores. Vulkan ignores the values
+    # of binary semaphores. Supply aligned dummy entries on both sides.
+    needle = '        let mut uses_timeline = false;'
+    return replace_once(text, needle, '''        // Proteus: avoid a null value array on Android Goldfish.
+        if !wait_semaphores.values.is_empty() || !signal_semaphores.values.is_empty() {
+            wait_semaphores.pad_values();
+            signal_semaphores.pad_values();
+        }
+''' + needle)
+
+
+patch('gpui-pre-wgpu', '0.3.12', 'src/cosmic_text_system.rs', file_fonts)
+patch('gpui-mobile', '0.1.0', 'src/android/platform.rs', android_fonts)
+if target == 'x86_64-linux-android':
+    patch('wgpu-hal', '30.0.2', 'src/vulkan/semaphore_list.rs', goldfish)
+for registry, names in patches.items():
+    manifest += f'\n[patch."{registry}"]\n'
+    for name in names:
+        manifest += f'{name} = {{ path = "{name}" }}\n'
+write_changed(out / 'Cargo.toml', manifest)
+write_changed(out / 'Cargo.lock', lock)
