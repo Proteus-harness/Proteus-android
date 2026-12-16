@@ -8,6 +8,11 @@ val androidTargets = rust.file("android-targets.tsv")
 val androidAbis = providers.fileContents(androidTargets).asText.map { table ->
     table.lineSequence().filter(String::isNotEmpty).map { it.substringBefore('\t') }.toList()
 }
+// Only filter APK contents. Both libraries still come from the same locked
+// Rust build; a regular build (including CI) stays universal.
+val phoneAbi = providers.gradleProperty("phoneAbi").orNull?.also {
+    require(it in androidAbis.get()) { "Unsupported phoneAbi: $it" }
+}
 val androidNdk = "23.2.8568313"
 val ciRun = providers.gradleProperty("ciRunNumber").orNull?.toInt()
 
@@ -20,10 +25,18 @@ android {
         applicationId = "dev.proteus.remote"
         minSdk = 29
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.2.4"
-        ndk { abiFilters += androidAbis.get() }
+        versionCode = 11
+        versionName = "0.2.5"
+        ndk { abiFilters += phoneAbi?.let { listOf(it) } ?: androidAbis.get() }
     }
+    buildTypes.getByName("release") {
+        isMinifyEnabled = true
+        isShrinkResources = true
+        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+    }
+    // Direct downloads are not compressed by Play. Extract the selected ABI
+    // on install instead of keeping both libraries uncompressed in the APK.
+    packaging.jniLibs.useLegacyPackaging = true
     // Early phone installations were signed on the developer machine. Build an
     // update for those users only when explicitly requested on that machine.
     if (providers.gradleProperty("localPhoneUpdate").orNull == "true") {
