@@ -51,6 +51,15 @@ internal fun LazyListScope.appearanceSections(
             ThemeSwatchTile(settings.theme, palettes, dark)
         }
     }
+    settingsSection("geometry", "Интерфейс") {
+        SettingsMenuRow("Скругление углов", settings.corners, Corners.entries, { "${it.dp} dp" }) {
+            update { copy(corners = it) }
+        }
+        SettingsDivider()
+        SettingsMenuRow("Размер виджетов чата", settings.widgetSize, WidgetSize.entries, { "${it.percent} %" }) {
+            update { copy(widgetSize = it) }
+        }
+    }
     settingsSection("text", "Читаемость") {
         SettingsMenuRow("Размер текста", settings.textScale, TextScale.entries, { "${it.percent} %" }) {
             update { copy(textScale = it) }

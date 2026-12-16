@@ -12,7 +12,25 @@ import kotlinx.serialization.json.JsonPrimitive
 /** Keep the same anchor keys as older rows leave the visible window. */
 internal data class TranscriptRow(
     val key: String, val message: Message?, val steps: List<Message> = emptyList(),
+    val footer: TurnFooter? = null,
 )
+
+internal data class TurnFooter(val end: Message, val answer: List<String>) {
+    fun caption(settings: MobileSettings, zone: ZoneId): String = buildList {
+        if (settings.showTimestamps) end.timestampMs?.let {
+            add(clock.format(Instant.ofEpochMilli(it).atZone(zone)))
+        }
+        if (settings.showTps) end.turn?.tps?.let { rate ->
+            add(if (rate > 0 && rate < 0.05) "<0,1 TPS" else String.format(russian, "%.1f TPS", rate))
+        }
+        if (settings.showModel) end.turn?.model?.let { add(it) }
+    }.joinToString("  ·  ")
+
+    companion object {
+        private val russian = Locale.forLanguageTag("ru")
+        private val clock = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+    }
+}
 
 internal data class ThreadLayout(val heightDp: Int) {
     val compact get() = heightDp < 320
@@ -128,7 +146,9 @@ internal fun Message.detailText(): String {
 
 // Preserve remote order and stable identifiers when the desktop moves its 100-row window.
 // Questions remain visible independently of the preference for activity summaries.
-internal fun threadRows(messages: List<Message>, tools: ToolVisibility): List<TranscriptRow> = buildList {
+internal fun threadRows(
+    messages: List<Message>, tools: ToolVisibility, completeTail: Boolean = false,
+): List<TranscriptRow> = buildList {
     val occurrences = mutableMapOf<String, Int>()
     var steps: MutableList<Message>? = null
     var chainKey = ""
@@ -139,7 +159,28 @@ internal fun threadRows(messages: List<Message>, tools: ToolVisibility): List<Tr
         steps = null
     }
 
+    // Use the server's turn boundary, even if the last tool was folded or
+    // hidden. On older peers, allow copying after a visible reply settles.
+    val parts = mutableListOf<String>()
+    var last: Message? = null
+    fun finish() {
+        flush()
+        val end = last ?: return
+        if (isNotEmpty() && last().message?.role != "user" && !end.streaming &&
+            (end.turn != null || parts.isNotEmpty())) {
+            this[lastIndex] = last().copy(footer = TurnFooter(end, parts.toList()))
+        }
+        parts.clear()
+        last = null
+    }
+
     for (message in messages) {
+        if (message.role == "user") {
+            if (!message.id.startsWith("queued-")) finish()
+        } else {
+            if (message.role == "assistant" && message.text.isNotBlank()) parts.add(message.text)
+            last = message
+        }
         // IDs can repeat even across a hidden and a visible row. Count both
         // before filtering so changing the view cannot steal a scroll anchor.
         val ordinal = occurrences[message.id] ?: 0
@@ -149,9 +190,13 @@ internal fun threadRows(messages: List<Message>, tools: ToolVisibility): List<Tr
         if (!groupable) {
             flush()
             add(TranscriptRow("$ordinal:${message.id}", message))
+            if (message.turn != null) finish()
             continue
         }
-        if (tools == ToolVisibility.HIDDEN) continue
+        if (tools == ToolVisibility.HIDDEN) {
+            if (message.turn != null) finish()
+            continue
+        }
         val layout = message.toolLayout
         // Missing layout is a legacy peer. Empty layout is an explicit solo call.
         if (layout?.chain != steps?.last()?.toolLayout?.chain) flush()
@@ -160,9 +205,9 @@ internal fun threadRows(messages: List<Message>, tools: ToolVisibility): List<Tr
             chainKey = "tools:$ordinal:${message.id}"
         }
         calls.add(message)
-        if (layout != null && layout.chain == null) flush()
+        if (message.turn != null) finish() else if (layout != null && layout.chain == null) flush()
     }
-    flush()
+    if (completeTail) finish() else flush()
     add(TranscriptRow("bottom", null))
 }
 

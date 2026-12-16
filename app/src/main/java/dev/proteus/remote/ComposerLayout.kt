@@ -27,11 +27,14 @@ internal fun ComposerLayout(
     ) { children, constraints ->
         val width = constraints.maxWidth
         val target = 48.dp.roundToPx()
-        val trailingControl = children[2].measure(Constraints.fixed(target, target))
-        val leadingWidth = (width - target - 4.dp.roundToPx()).coerceAtLeast(target)
+        // The stop button remains independent of the send-to-queue action.
+        val trailingControl = children[2].measure(Constraints(maxWidth = 2 * target, maxHeight = target))
+        val leadingWidth = (width - trailingControl.width - 4.dp.roundToPx()).coerceAtLeast(target)
         val leadingControls = children[1].measure(Constraints(maxWidth = leadingWidth, maxHeight = target))
-        val inset = (if (layout.inlineStop) 52.dp else 10.dp).roundToPx()
-        val inputWidth = (width - 2 * inset).coerceAtLeast(0)
+        val gap = 4.dp.roundToPx()
+        val start = if (layout.inlineStop) leadingControls.width + gap else 10.dp.roundToPx()
+        val end = if (layout.inlineStop) trailingControl.width + gap else start
+        val inputWidth = (width - start - end).coerceAtLeast(0)
         val reserve = layout.composerReserveDp.dp.roundToPx()
         val field = children[0].measure(
             Constraints(
@@ -43,8 +46,8 @@ internal fun ComposerLayout(
         val inputY = if (layout.inlineStop) (height - field.height) / 2 else 6.dp.roundToPx()
         layout(width, height) {
             leadingControls.placeRelative(0, height - leadingControls.height)
-            trailingControl.placeRelative(width - target, height - target)
-            field.placeRelative(inset, inputY)
+            trailingControl.placeRelative(width - trailingControl.width, height - trailingControl.height)
+            field.placeRelative(start, inputY)
         }
     }
 }

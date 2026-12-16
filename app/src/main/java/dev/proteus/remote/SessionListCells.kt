@@ -31,7 +31,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 internal val AttentionColor = Color(0xffff9500)
-private val RowShape = ProteusShape.control
+private val RowShape @Composable get() = ProteusShape.control
 
 @Composable
 internal fun QueueShortcut(queue: ChatFilter, count: Int, current: Boolean, choose: () -> Unit) {

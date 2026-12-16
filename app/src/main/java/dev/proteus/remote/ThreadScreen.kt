@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -57,10 +58,10 @@ fun ThreadScreen(ui: ClientState, client: ClientSession) {
                     Transcript(thread, ui.online && ui.fresh, client)
                 }
             }
-            if (running && !layout.inlineStop) RunStatus(ui)
             if (thread.requests.isNotEmpty() && ui.online && ui.fresh) {
+                if (running && !layout.inlineStop) RunStatus(ui)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    if (running) ComposerAction(ui, client, false) {}
+                    if (running) ComposerAction(ui, stopping = true, enabled = ui.canCancel, onClick = client::cancel)
                     Box(Modifier.weight(1f)) {
                         PendingActions(thread.requests, ui.actionable, layout, client::prompt)
                     }
@@ -80,7 +81,10 @@ private fun BoxScope.Transcript(thread: ChatState, live: Boolean, client: Client
     val stamps = remember(thread.messages, prefs.showTimestamps, zone) {
         if (prefs.showTimestamps) threadTimestamps(thread.messages, zone) else emptyMap()
     }
-    val rows = remember(thread.messages, prefs.tools) { threadRows(thread.messages, prefs.tools) }
+    val completeTail = live && thread.runId == null && thread.requests.isEmpty()
+    val rows = remember(thread.messages, prefs.tools, completeTail) {
+        threadRows(thread.messages, prefs.tools, completeTail)
+    }
     val end = rows.lastIndex + if (thread.truncated) 1 else 0
     val state = rememberLazyListState(end)
     val scope = rememberCoroutineScope()
@@ -127,6 +131,7 @@ private fun BoxScope.Transcript(thread: ChatState, live: Boolean, client: Client
                     message.role == "assistant" -> AssistantMarkdown(message.text, message.streaming)
                     else -> Detail(message)
                 }
+                row.footer?.let { TurnCaption(it, zone) }
             }
         }
     }
@@ -141,6 +146,25 @@ private fun BoxScope.Transcript(thread: ChatState, live: Boolean, client: Client
             modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp).size(44.dp)
                 .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, ProteusShape.control),
         ) { Icon(Icons.Rounded.KeyboardArrowDown, "К последнему сообщению") }
+    }
+}
+
+@Composable
+private fun TurnCaption(footer: TurnFooter, zone: ZoneId) {
+    val prefs = LocalAppSettings.current
+    val caption = remember(footer, prefs, zone) { footer.caption(prefs, zone) }
+    if (caption.isEmpty() && footer.answer.isEmpty()) return
+    Row(Modifier.fillMaxWidth().heightIn(min = 30.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (footer.answer.isNotEmpty()) {
+            val answer = remember(footer.answer) { footer.answer.joinToString("\n\n") }
+            CopyText(answer, "Ответ", "Копировать ответ")
+        }
+        val type = MaterialTheme.typography.labelMedium
+        Text(
+            caption, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = type.copy(fontSize = type.fontSize * prefs.widgetScale),
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -230,7 +254,7 @@ private fun Detail(message: Message) {
 @Composable
 private fun RunStatus(ui: ClientState) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+        Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -245,9 +269,9 @@ private fun RunStatus(ui: ClientState) {
 }
 
 @Composable
-private fun ComposerAction(ui: ClientState, client: ClientSession, canSend: Boolean, send: () -> Unit) {
-    val stopping = ui.thread?.runId != null
-    val enabled = if (stopping) ui.canCancel else canSend
+private fun ComposerAction(ui: ClientState, stopping: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val scale = LocalAppSettings.current.widgetScale
+    val queue = !stopping && ui.thread?.runId != null
     val colors = MaterialTheme.colorScheme
     val face by animateColorAsState(
         when {
@@ -262,18 +286,23 @@ private fun ComposerAction(ui: ClientState, client: ClientSession, canSend: Bool
         else -> colors.onPrimary
     }
     IconButton(
-        onClick = if (stopping) client::cancel else send,
+        onClick = onClick,
         enabled = enabled,
         modifier = Modifier.size(48.dp).semantics {
-            contentDescription = if (stopping) "Остановить задачу" else "Отправить задачу"
+            contentDescription = when {
+                stopping -> "Остановить задачу"
+                queue -> "Добавить в очередь"
+                else -> "Отправить задачу"
+            }
             if (stopping) stateDescription = ui.runLabel()
         },
     ) {
-        Box(Modifier.size(26.dp).background(face, ProteusShape.control), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(26.dp * scale).background(face, ProteusShape.control), contentAlignment = Alignment.Center) {
             when {
-                ui.sending == Action.SEND || ui.sending == Action.CANCEL ->
+                ui.sending == (if (stopping) Action.CANCEL else Action.SEND) ->
                     CircularProgressIndicator(Modifier.size(17.dp), color = ink, strokeWidth = 2.dp)
-                stopping -> Box(Modifier.size(14.dp).background(ink, RoundedCornerShape(3.dp)))
+                stopping -> Box(Modifier.size(14.dp * scale).background(ink, RoundedCornerShape(3.dp)))
+                queue -> Icon(Icons.AutoMirrored.Rounded.Send, null, Modifier.size(17.dp * scale), tint = ink)
                 else -> Canvas(Modifier.size(15.dp)) {
                     val tip = Offset(center.x, 2.dp.toPx())
                     val stroke = 2.dp.toPx()
@@ -344,12 +373,14 @@ private fun Composer(
         panel = next
     }
     val settings = LocalAppSettings.current
+    val running = ui.thread?.runId != null
     val canSend = ui.canSend && !tooLong && (ui.draft.isNotBlank() || ui.attachments.isNotEmpty())
     fun submit() {
         if (!canSend) return
         focus.clearFocus()
         if (ui.unconfirmed) open(ComposerPanel.CONFIRM) else client.send(ui.draftVisit)
     }
+    ModelBadge(ui, client, layout, visible = panel) { panel = it }
     Surface(
         shape = ProteusShape.card, color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -375,18 +406,21 @@ private fun Composer(
                                     true
                                 }
                             },
-                        send = ::submit,
+                        queued = running, send = ::submit,
                     )
                 },
                 leading = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         AddButton(ui, { client.cancelImport(ui.draftVisit) }) { open(ComposerPanel.ATTACHMENTS) }
-                        if (!layout.inlineStop) {
-                            ModelBadge(ui, client, layout, visible = panel) { panel = it }
-                        }
+                        if (running && !layout.inlineStop) RunStatus(ui)
                     }
                 },
-                trailing = { ComposerAction(ui, client, canSend, ::submit) },
+                trailing = {
+                    Row {
+                        if (running) ComposerAction(ui, stopping = true, enabled = ui.canCancel, onClick = client::cancel)
+                        ComposerAction(ui, stopping = false, enabled = canSend, onClick = ::submit)
+                    }
+                },
             )
         }
     }

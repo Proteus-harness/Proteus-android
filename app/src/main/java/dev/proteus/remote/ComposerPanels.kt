@@ -110,6 +110,7 @@ internal object ComposerChoices {
 @Composable
 internal fun ComposerInput(
     value: String, change: (String) -> Unit, lines: Int, keyboard: KeyboardOptions, modifier: Modifier,
+    queued: Boolean,
     send: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -125,7 +126,7 @@ internal fun ComposerInput(
                 contentAlignment = Alignment.CenterStart,
             ) {
                 if (value.isEmpty()) Text(
-                    "Сообщение для Proteus", style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant,
+                    if (queued) "Добавить в очередь…" else "Сообщение для Proteus", style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 input()
@@ -144,7 +145,7 @@ internal fun AddButton(ui: ClientState, cancel: () -> Unit, open: () -> Unit) {
             } else Icon(
                 Icons.Rounded.Add,
                 if (ui.attachments.isEmpty()) "Прикрепить фото или файл" else "Вложения, " + ui.attachments.size,
-                Modifier.size(23.dp),
+                Modifier.size(23.dp * LocalAppSettings.current.widgetScale),
             )
         }
         if (ui.attachments.isNotEmpty()) {

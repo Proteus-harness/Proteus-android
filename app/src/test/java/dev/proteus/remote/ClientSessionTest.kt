@@ -772,6 +772,109 @@ class ClientSessionTest {
         assertNotNull(recent.take("b".repeat(30)))
     }
 
+    @Test fun queueUsesOneSendAndNeverCancelsOrBypassesARequest() = runTest {
+        val f = fixture()
+        val active = snapshot("a").copy(runId = "one")
+        f.host.latest = active
+        f.app.select("a")
+        runCurrent()
+        val state = f.app.state
+        assertTrue(state.value.canSend && state.value.canCancel && !state.value.idle)
+        f.app.edit("Второе сообщение")
+        f.app.send()
+        f.app.send()
+        assertFalse(state.value.canSend)
+        runCurrent()
+        assertEquals("", state.value.draft)
+        assertTrue(state.value.canCancel)
+        assertFalse("cancel" in f.host.calls)
+        f.host.updates.send(active.copy(requests = listOf(Pending.Approval("p", "", ""))))
+        runCurrent()
+        f.app.edit("Ещё одно")
+        f.app.send()
+        assertFalse(state.value.canSend)
+        f.app.cancel()
+        runCurrent()
+        f.host.updates.send(active)
+        runCurrent()
+        assertFalse(state.value.canSend)
+        f.app.send()
+        runCurrent()
+        assertEquals(1, f.host.calls.count { it == "send" })
+        assertEquals("Ещё одно", state.value.draft)
+    }
+
+    @Test fun chooseWhileRunningCanBeUndoneAndWaitsForIdleEvenAcrossQueueUpdates() = runTest {
+        val f = fixture()
+        f.host.latest = snapshot("a").copy(runId = "one")
+        f.app.select("a")
+        runCurrent()
+        val visit = f.app.state.value.draftVisit
+        fun pick(value: String) = f.app.chooseOption(visit, "model", "opaque:$value")
+        pick("next")
+        assertEquals(DeferredChoice("model", "opaque:next"), f.app.state.value.deferred)
+        pick("base")
+        assertNull(f.app.state.value.deferred)
+        pick("next")
+        f.host.updates.send(snapshot("a").copy(runId = "two"))
+        f.host.updates.send(snapshot("a").copy(requests = listOf(Pending.OnDesktop("x", ""))))
+        runCurrent()
+        assertNull(f.host.optionChanged)
+        repeat(2) { f.host.updates.send(snapshot("a")) }
+        runCurrent()
+        assertNull(f.app.state.value.deferred)
+        assertEquals("opaque:next", f.app.state.value.options.single().value)
+        assertEquals(1, f.host.calls.count { it == "set_option" })
+        assertFalse("cancel" in f.host.calls)
+    }
+
+    @Test fun cachedModelCanBePickedWhileRefreshingAndIsAppliedOnlyAfterConfirmation() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        f.app.refreshOptions()
+        assertEquals(OptionsStatus.LOADING, f.app.state.value.optionsStatus)
+        f.app.chooseOption(f.app.state.value.draftVisit, "model", "opaque:next")
+        assertNotNull(f.app.state.value.deferred)
+        assertNull(f.host.optionChanged)
+        runCurrent()
+        assertEquals("opaque:next", f.app.state.value.options.single().value)
+        assertEquals(1, f.host.calls.count { it == "set_option" })
+    }
+
+    @Test fun deferredChoicesDoNotFollowNavigationOrReconnectAndUnconfirmedQueueIsNotReplayed() = runTest {
+        val f = fixture()
+        f.host.latest = snapshot("a").copy(runId = "r")
+        f.app.select("a")
+        runCurrent()
+        val old = f.app.state.value.draftVisit
+        f.app.chooseOption(old, "model", "opaque:next")
+        f.app.select("b")
+        runCurrent()
+        f.app.select("a")
+        runCurrent()
+        f.app.chooseOption(old, "model", "opaque:next")
+        assertNull(f.app.state.value.deferred)
+        f.app.chooseOption(f.app.state.value.draftVisit, "model", "opaque:next")
+        assertNotNull(f.app.state.value.deferred)
+        f.host.fail = "send"
+        f.app.edit("Дополнение")
+        f.app.send()
+        runCurrent()
+        assertNull(f.app.state.value.deferred)
+        assertTrue(f.app.state.value.unconfirmed)
+        f.host.fail = null
+        f.host.latest = snapshot("a")
+        advanceTimeBy(1_001)
+        runCurrent()
+        f.app.send()
+        runCurrent()
+        assertTrue(f.app.state.value.idle)
+        assertEquals("Дополнение", f.app.state.value.draft)
+        assertEquals(1, f.host.calls.count { it == "send" })
+        assertNull(f.host.optionChanged)
+    }
+
     @Test fun chatOptionsRefreshAfterWatchAndReconnectButNotOnEveryDelta() = runTest {
         val f = fixture()
         f.app.select("a")

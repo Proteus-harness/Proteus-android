@@ -418,6 +418,7 @@ class ClientSession(
             answers = if (prompt == null) emptyMap() else ui.answers,
             cancelledRun = ui.cancelledRun?.takeIf { it == snapshot.runId },
         )
+        applyDeferred()
     }
 
     fun notice(message: String?) { ui = ui.copy(notice = message) }
@@ -437,7 +438,7 @@ class ClientSession(
         ui = (drafts[chat] ?: MessageDraft()).apply(ui.copy(
             selected = chat, fresh = false, thread = preview?.thread, prompt = null, answers = emptyMap(),
             draftVisit = if (chat == null) 0 else ++nextDraftVisit,
-            cancelledRun = null, options = preview?.options.orEmpty(), optionsStatus = OptionsStatus.IDLE,
+            cancelledRun = null, deferred = null, options = preview?.options.orEmpty(), optionsStatus = OptionsStatus.IDLE,
         ), chat in imports)
         target.value = Target(chat, target.value.revision + 1)
         if (chat != null) peer?.let { navigation?.rememberChat(it, chat) }
@@ -607,7 +608,11 @@ class ClientSession(
                 if (error is ServerError && error.code == "unauthorized") throw error
                 if (ui.online && target.value == destination) {
                     val unsupported = error is ServerError && error.code in setOf("unsupported", "invalid")
-                    ui = ui.copy(optionsStatus = if (unsupported) OptionsStatus.UNSUPPORTED else OptionsStatus.ERROR)
+                    ui = ui.copy(
+                        optionsStatus = if (unsupported) OptionsStatus.UNSUPPORTED else OptionsStatus.ERROR,
+                        deferred = null,
+                        notice = if (ui.deferred != null) "Не удалось подтвердить выбор модели" else ui.notice,
+                    )
                 }
                 return@launch
             }
@@ -615,8 +620,31 @@ class ClientSession(
             if (ui.online && target.value == destination) {
                 optionsCheckedAt = clock.markNow()
                 ui = ui.copy(options = settings, optionsStatus = OptionsStatus.READY)
+                applyDeferred()
             }
         }
+    }
+
+    // At most one intent, scoped to this watch. An effort belongs to the
+    // current model, so never replay it after selecting another route.
+    internal fun chooseOption(visit: Long, id: String, value: String) {
+        if (draftChat(visit) == null || !ui.canChoose) return
+        val field = ui.options.singleOrNull { it.id == id } ?: return
+        if (field.options.none { it.value == value }) return
+        ui = ui.copy(deferred = if (field.value == value) null else DeferredChoice(id, value))
+        applyDeferred()
+    }
+
+    private fun applyDeferred() {
+        val choice = ui.deferred ?: return
+        if (!ui.idle || ui.optionsStatus != OptionsStatus.READY) return
+        ui = ui.copy(deferred = null)
+        val setting = ui.options.singleOrNull { it.id == choice.setting }
+        if (setting == null || setting.options.none { it.value == choice.value }) {
+            notice("Выбранный вариант больше недоступен")
+            return
+        }
+        setOption(choice.setting, choice.value)
     }
 
     fun setOption(id: String, value: String) {
@@ -811,6 +839,8 @@ class ClientSession(
             }
             // A new chat may have deferred its first options read until this command settled.
             if (action == Action.SET_OPTION && ui.optionsStatus == OptionsStatus.IDLE) ensureOptions()
+            // The idle frame can win the race with a send/cancel ACK.
+            applyDeferred()
         }
     }
 }

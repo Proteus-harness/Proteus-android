@@ -3,6 +3,7 @@ package dev.proteus.remote
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -137,7 +138,7 @@ private fun Paragraph(block: MarkdownBlock.Prose, streaming: Boolean) {
                 val box = androidx.compose.foundation.shape.RoundedCornerShape(4.dp)
                 Box(
                     Modifier.padding(top = 2.dp).size(16.dp)
-                        .then(if (block.checked) Modifier.background(colors.primary, box)
+                        .then(if (block.checked) Modifier.background(colors.secondary, box)
                         else Modifier.border(1.dp, colors.outline, box))
                         .semantics {
                             role = Role.Checkbox
@@ -146,10 +147,10 @@ private fun Paragraph(block: MarkdownBlock.Prose, streaming: Boolean) {
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (block.checked) Icon(Icons.Rounded.Check, null, Modifier.size(14.dp), colors.onPrimary)
+                    if (block.checked) Icon(Icons.Rounded.Check, null, Modifier.size(14.dp), colors.onSecondary)
                 }
             }
-            MarkdownBody(text, style, streaming, Modifier.weight(1f), muted = block.quote > 0)
+            MarkdownBody(text, style, streaming, Modifier.weight(1f), muted = block.checked || block.quote > 0)
         }
     }
 }
@@ -180,7 +181,7 @@ private fun CodeBlock(block: MarkdownBlock.Code, streaming: Boolean) {
                         style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
-                    CopyCode(source)
+                    CopyText(source, "Код", "Копировать код")
                 }
             }
             MarkdownBody(
@@ -192,7 +193,7 @@ private fun CodeBlock(block: MarkdownBlock.Code, streaming: Boolean) {
 }
 
 @Composable
-private fun CopyCode(source: String) {
+internal fun CopyText(source: String, name: String, description: String) {
     val context = LocalContext.current
     var copied by remember(source) { mutableStateOf(false) }
     if (copied) LaunchedEffect(Unit) {
@@ -203,17 +204,18 @@ private fun CopyCode(source: String) {
         onClick = {
             try {
                 val clipboard = checkNotNull(context.getSystemService(ClipboardManager::class.java))
-                clipboard.setPrimaryClip(ClipData.newPlainText("Код", source))
+                clipboard.setPrimaryClip(ClipData.newPlainText(name, source))
                 copied = true
             } catch (_: RuntimeException) {
-                Toast.makeText(context, "Не удалось скопировать код", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Не удалось скопировать текст", Toast.LENGTH_SHORT).show()
             }
         },
         enabled = source.isNotEmpty(),
-        modifier = Modifier.size(34.dp),
+        modifier = Modifier.size((34.dp * LocalAppSettings.current.widgetScale).coerceIn(34.dp, 48.dp)),
     ) {
-        if (copied) Icon(Icons.Rounded.Check, "Скопировано", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.tertiary)
-        else Icon(painterResource(R.drawable.ic_clipboard), "Копировать код", Modifier.size(16.dp),
+        val size = Modifier.size(16.dp * LocalAppSettings.current.widgetScale)
+        if (copied) Icon(Icons.Rounded.Check, "Скопировано", size, tint = MaterialTheme.colorScheme.tertiary)
+        else Icon(painterResource(R.drawable.ic_clipboard), description, size,
             tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -289,18 +291,23 @@ private fun MarkdownTable(block: MarkdownBlock.Table, streaming: Boolean) {
             (em * (length * 0.68f) + 26.dp).coerceIn(96.dp, 272.dp)
         }
     }
-    Surface(shape = ProteusShape.card, color = colors.surfaceContainer) {
+    Surface(
+        shape = ProteusShape.control, color = colors.surfaceContainer,
+        border = BorderStroke(0.75.dp, colors.outlineVariant),
+    ) {
         Column {
             Column(Modifier.horizontalScroll(rememberScrollState()).width(IntrinsicSize.Max)) {
                 for (i in -1 until rows.size) {
                     val header = i == -1
                     val cells = if (header) block.header else rows[i]
                     if (!header) HorizontalDivider(color = colors.outlineVariant)
-                    Row(if (header) Modifier.background(colors.surfaceContainerHigh) else Modifier) {
+                    Row(Modifier.height(IntrinsicSize.Min)) {
                         cells.forEachIndexed { index, cell ->
+                            if (index > 0) VerticalDivider(thickness = 0.75.dp, color = colors.outlineVariant)
                             Text(
                                 styledText(cell), Modifier.width(widths[index]).padding(horizontal = 10.dp, vertical = 8.dp),
                                 style = MaterialTheme.typography.bodyMedium,
+                                color = if (header) colors.onSurfaceVariant else colors.onSurface,
                                 fontWeight = if (header) FontWeight.SemiBold else FontWeight.Normal,
                                 textAlign = when (block.alignment[index]) {
                                     ColumnAlign.START -> TextAlign.Start

@@ -16,6 +16,32 @@ class ThreadPresentationTest {
     )
     private fun message(i: Int) = Message("$i", "assistant", "Строка $i", false)
 
+    @Test fun aFoldedOrHiddenFinalToolCarriesOneFooterForOnlyTheAssistantParts() {
+        val utc = java.time.ZoneOffset.UTC
+        val settings = MobileSettings()
+        val step = Message("step", "tool", "exec · done", false)
+        val end = step.copy(id = "last", timestampMs = 60_000L, turn = TurnInfo(24.8, "Orion"))
+        val rows = listOf(message(0), step, message(1), step, end, Message("queued-next", "user", "…", false))
+        for (visibility in ToolVisibility.entries) {
+            val footer = threadRows(rows, visibility, completeTail = true).mapNotNull { it.footer }.single()
+            assertEquals(listOf("Строка 0", "Строка 1"), footer.answer)
+            assertEquals("00:01  ·  24,8 TPS  ·  Orion", footer.caption(settings, utc))
+            assertEquals("Orion", footer.caption(settings.copy(showTimestamps = false, showTps = false), utc))
+            assertEquals("00:01  ·  24,8 TPS", footer.caption(settings.copy(showModel = false), utc))
+        }
+        val tiny = TurnFooter(message(2).copy(turn = TurnInfo(0.01)), emptyList())
+        assertEquals("<0,1 TPS", tiny.caption(settings, utc))
+    }
+
+    @Test fun queuedInputDoesNotCloseTheTurnOrMixTwoRepliesOnALegacyDesktop() {
+        val pending = Message("queued-q", "user", "В очереди · Далее", false)
+        val rows = listOf(message(1), pending)
+        assertTrue(threadRows(rows, ToolVisibility.COMPACT).none { it.footer != null })
+        val next = rows.first().copy(id = "q", role = "user")
+        val settled = threadRows(listOf(message(1), next, message(2)), ToolVisibility.COMPACT, completeTail = true)
+        assertEquals(listOf(listOf("Строка 1"), listOf("Строка 2")), settled.mapNotNull { it.footer?.answer })
+    }
+
     @Test fun bottomAndReadingAnchorsSurviveSendStreamingAndTheSlidingWindow() {
         val old = List(100, ::message)
         val initial = threadRows(old, ToolVisibility.COMPACT)

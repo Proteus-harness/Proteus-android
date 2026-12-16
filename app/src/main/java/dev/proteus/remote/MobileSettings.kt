@@ -14,6 +14,14 @@ internal enum class TextScale(val percent: Int) {
     SMALL(90), NORMAL(100), LARGE(115), EXTRA_LARGE(130)
 }
 
+internal enum class Corners(val dp: Int) {
+    SQUARE(0), SLIGHT(6), NORMAL(14), ROUND(22)
+}
+
+internal enum class WidgetSize(val percent: Int) {
+    COMPACT(85), NORMAL(100), LARGE(115), EXTRA_LARGE(130)
+}
+
 internal const val GRAPHITE_ID = "proteus-graphite"
 internal const val SLATE_ID = "proteus-slate"
 
@@ -48,6 +56,10 @@ internal data class MobileSettings(
     val theme: String = GRAPHITE_ID,
     val mode: AppearanceColorScheme = AppearanceColorScheme.Dark,
     val textScale: TextScale = TextScale.NORMAL,
+    val corners: Corners = Corners.NORMAL,
+    val widgetSize: WidgetSize = WidgetSize.NORMAL,
+    val showTps: Boolean = true,
+    val showModel: Boolean = true,
     val highContrast: Boolean = false,
     val returnKeySends: Boolean = false,
     val autoScroll: Boolean = true,
@@ -57,10 +69,16 @@ internal data class MobileSettings(
     val showTimestamps: Boolean = true,
     val keepScreenOn: Boolean = false,
 ) {
+    val widgetScale get() = widgetSize.percent / 100f
+
     fun values(): Map<String, Any> = mapOf(
         "theme" to theme,
         "mode" to mode.rawValue,
         "textScale" to textScale.percent,
+        "corners" to corners.dp,
+        "widgetSize" to widgetSize.percent,
+        "showTps" to showTps,
+        "showModel" to showModel,
         "highContrast" to highContrast,
         "returnKeySends" to returnKeySends,
         "autoScroll" to autoScroll,
@@ -86,6 +104,10 @@ internal data class MobileSettings(
                 theme = (values["theme"] as? String)?.takeIf { it in mobileThemes } ?: oldTheme,
                 mode = AppearanceColorScheme.entries.find { it.rawValue == values["mode"] } ?: oldMode,
                 textScale = TextScale.entries.find { it.percent == values["textScale"] } ?: defaults.textScale,
+                corners = Corners.entries.find { it.dp == values["corners"] } ?: defaults.corners,
+                widgetSize = WidgetSize.entries.find { it.percent == values["widgetSize"] } ?: defaults.widgetSize,
+                showTps = values["showTps"] as? Boolean ?: defaults.showTps,
+                showModel = values["showModel"] as? Boolean ?: defaults.showModel,
                 highContrast = values["highContrast"] as? Boolean ?: defaults.highContrast,
                 returnKeySends = values["returnKeySends"] as? Boolean ?: defaults.returnKeySends,
                 autoScroll = values["autoScroll"] as? Boolean ?: defaults.autoScroll,

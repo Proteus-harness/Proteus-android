@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.double
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
@@ -38,7 +39,11 @@ data class Message(
     val id: String, val role: String, val text: String, val streaming: Boolean,
     val timestampMs: Long? = null, val toolName: String? = null, val toolStatus: String? = null,
     val toolLayout: ToolLayout? = null,
+    val turn: TurnInfo? = null,
 )
+
+// A server-identified end, not a local estimate from connection speed.
+data class TurnInfo(val tps: Double? = null, val model: String? = null)
 
 data class ToolLayout(
     val chain: String? = null, val parent: String? = null,
@@ -356,6 +361,12 @@ object Reply {
                     toolName = row["tool_name"]?.let { row.string("tool_name") },
                     toolStatus = row["tool_status"]?.let { row.string("tool_status") },
                     toolLayout = (row["tool_layout"] as? JsonObject)?.let(::toolLayout),
+                    turn = (row["turn"] as? JsonObject)?.let { info ->
+                        TurnInfo(
+                            info["tps"]?.let { info.numberOrFlag("tps").double.takeIf { it.isFinite() && it >= 0 } },
+                            info["model"]?.let { info.string("model").takeIf { it.length <= 256 && it.isNotBlank() } },
+                        )
+                    },
                 )
             },
             obj.rows("requests").map { request(it) }

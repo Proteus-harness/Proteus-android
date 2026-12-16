@@ -36,6 +36,10 @@ class MobileSettingsTest {
             theme = AppTheme.Nord.id,
             mode = AppearanceColorScheme.Dark,
             textScale = TextScale.EXTRA_LARGE,
+            widgetSize = WidgetSize.COMPACT,
+            corners = Corners.SQUARE,
+            showTps = false,
+            showModel = false,
             highContrast = true,
             returnKeySends = true,
             autoScroll = false,
@@ -47,12 +51,14 @@ class MobileSettingsTest {
         )
         assertEquals(changed, MobileSettings.read(changed.values()))
         val edited = changed.values() + mapOf(
+            "corners" to -10, "widgetSize" to 2000, "showTps" to 1, "showModel" to "false",
             "theme" to "unknown", "mode" to true, "tools" to "future", "textScale" to -3, "extra" to 52,
         )
         assertEquals(
             changed.copy(
                 theme = GRAPHITE_ID, mode = AppearanceColorScheme.Dark,
                 tools = ToolVisibility.COMPACT, textScale = TextScale.NORMAL,
+                corners = Corners.NORMAL, widgetSize = WidgetSize.NORMAL, showTps = true, showModel = true,
             ),
             MobileSettings.read(edited),
         )

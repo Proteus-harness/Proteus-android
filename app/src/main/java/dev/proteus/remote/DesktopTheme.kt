@@ -141,7 +141,8 @@ internal fun DesktopTheme(ui: ClientState, client: ClientSession, content: @Comp
         LocalOpenSettings provides open,
         LocalAppSettings provides settings,
     ) {
-        MaterialTheme(colorScheme = scheme, shapes = ProteusShapes, typography = OpenCodeTypography) {
+        val shapes = remember(settings.corners) { proteusShapes(settings.corners) }
+        MaterialTheme(colorScheme = scheme, shapes = shapes, typography = OpenCodeTypography) {
             content()
             if (show) {
                 SettingsView(

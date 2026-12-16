@@ -267,6 +267,10 @@ private fun LazyListScope.sessionsSections(settings: MobileSettings, update: Upd
         SettingsDivider()
         SettingsToggleRow("Отметки времени", settings.showTimestamps) { update { copy(showTimestamps = it) } }
         SettingsDivider()
+        SettingsToggleRow("Скорость ответа (TPS)", settings.showTps) { update { copy(showTps = it) } }
+        SettingsDivider()
+        SettingsToggleRow("Модель под ответом", settings.showModel) { update { copy(showModel = it) } }
+        SettingsDivider()
         SettingsToggleRow("Автопрокрутка", settings.autoScroll) { update { copy(autoScroll = it) } }
         SettingsDivider()
         SettingsToggleRow("Не гасить экран при ответе", settings.keepScreenOn) { update { copy(keepScreenOn = it) } }

@@ -20,7 +20,7 @@ internal class RecentChats(
                 256L + 2L * (row.id.length + row.role.length + row.text.length +
                     row.toolName.orEmpty().length + row.toolStatus.orEmpty().length +
                     row.toolLayout?.chain.orEmpty().length + row.toolLayout?.parent.orEmpty().length +
-                    row.toolLayout?.watch.orEmpty().length)
+                    row.toolLayout?.watch.orEmpty().length + row.turn?.model.orEmpty().length)
             } + options.sumOf { field ->
                 128L + 2L * (field.id.length + field.name.length + field.value.length) +
                     field.options.sumOf { option ->

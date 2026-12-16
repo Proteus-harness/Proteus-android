@@ -10,12 +10,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Warning
@@ -56,41 +58,61 @@ internal fun ModelBadge(
     val fields = remember(ui.options) { ComposerChoices.fields(ui.options) }
     val busy = ui.optionsStatus == OptionsStatus.LOADING || ui.sending == Action.SET_OPTION
     val error = ui.optionsStatus == OptionsStatus.ERROR
-    if (ui.optionsStatus == OptionsStatus.UNSUPPORTED || fields.isEmpty() && !busy && !error) return
+    val available = ui.optionsStatus != OptionsStatus.UNSUPPORTED && (fields.isNotEmpty() || busy || error)
+    val prefs = LocalAppSettings.current
+    val scale = prefs.widgetScale
+    val rate = if (prefs.showTps) ui.thread?.messages?.lastOrNull { it.turn != null }?.turn?.tps else null
+    if (!available && rate == null) return
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
     val open = visible?.settingId != null
+    val queued = ui.deferred
     val caption = fields.mapNotNull { field ->
-        if (field.id == ComposerChoices.MODEL) ComposerChoices.current(field)
-        else field.effortSteps().firstOrNull { it.value == field.value }?.name
+        val pending = queued?.takeIf { it.setting == field.id }
+        val value = pending?.value ?: field.value
+        when {
+            field.id == ComposerChoices.MODEL -> ComposerChoices.current(field.copy(value = value))
+            queued?.setting == ComposerChoices.MODEL -> null
+            else -> field.effortSteps().firstOrNull { it.value == value }?.name
+        }
     }.joinToString(" · ").ifBlank { "Модель" }
     val gap = with(LocalDensity.current) { 4.dp.roundToPx() }
     val position = remember(gap) { AboveBadge(gap) }
+    val type = MaterialTheme.typography.bodyMedium
+    val style = type.copy(fontSize = type.fontSize * scale, lineHeight = type.lineHeight * scale)
+    val shape = ProteusShape.card.copy(bottomStart = CornerSize(0.dp), bottomEnd = CornerSize(0.dp))
     Row(
-        Modifier.padding(end = 2.dp),
+        Modifier.padding(horizontal = 24.dp).fillMaxWidth().clip(shape).background(colors.surfaceContainer),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box {
-            Row(
-                Modifier.heightIn(min = 34.dp).clip(ProteusShape.control)
-                    .background(if (open) colors.surfaceContainerHighest else colors.surfaceContainer)
-                    .clickable(enabled = ui.idle && !busy, role = Role.Button, onClickLabel = "Модель и рассуждения") {
+        Box(Modifier.weight(1f)) {
+            if (available) Row(
+                Modifier.fillMaxWidth().heightIn(min = maxOf(48.dp, 44.dp * scale))
+                    .then(if (open) Modifier.background(colors.surfaceContainerHighest) else Modifier)
+                    .clickable(role = Role.Button, onClickLabel = "Модель и рассуждения") {
                         focus.clearFocus()
                         if (!error) client.ensureOptions()
                         show(if (fields.firstOrNull()?.id == ComposerChoices.EFFORT) ComposerPanel.EFFORT else ComposerPanel.MODEL)
-                    }.padding(horizontal = 6.dp),
+                    }.padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(caption, Modifier.weight(1f, fill = false),
-                    style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                if (busy && fields.isEmpty()) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
-                if (error) Icon(Icons.Rounded.Warning, "Ошибка загрузки моделей", Modifier.size(15.dp), colors.error)
+                Text(
+                    if (queued == null) caption else "→ $caption", Modifier.weight(1f, fill = false),
+                    color = if (queued != null) colors.secondary else colors.onSurface,
+                    style = style, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                )
+                val icon = Modifier.size(16.dp * scale)
+                when {
+                    busy -> CircularProgressIndicator(icon, strokeWidth = 1.5.dp)
+                    error -> Icon(Icons.Rounded.Warning, "Ошибка загрузки моделей", icon, colors.error)
+                    else -> Icon(Icons.Rounded.KeyboardArrowDown, null, icon, colors.onSurfaceVariant)
+                }
             }
             if (visible != null && open) {
                 Popup(position, onDismissRequest = { show(null) }, properties = PopupProperties(focusable = true)) {
                     Surface(
-                        modifier = Modifier.width(282.dp).heightIn(max = (layout.heightDp - 150).coerceIn(124, 420).dp),
+                        modifier = Modifier.width(306.dp * scale).heightIn(max = (layout.heightDp - 138).coerceIn(180, 460).dp),
                         shape = ProteusShape.card,
                         color = colors.surfaceContainer, contentColor = colors.onSurface,
                         border = BorderStroke(0.75.dp, colors.outlineVariant),
@@ -99,6 +121,23 @@ internal fun ModelBadge(
                             ModelPages(visible, ui, client) { show(null) }
                         }
                     }
+                }
+            }
+        }
+        if (rate != null) {
+            var expanded by remember { mutableStateOf(false) }
+            Box {
+                Box(
+                    Modifier.heightIn(min = 48.dp).clickable(role = Role.Button) { expanded = true }
+                        .padding(horizontal = 12.dp), contentAlignment = Alignment.Center,
+                ) {
+                    Text(String.format(java.util.Locale.ROOT, "%.0f TPS", rate), style = style, maxLines = 1)
+                }
+                DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                    Text(
+                        "Скорость последнего ответа\n" + String.format(java.util.Locale.forLanguageTag("ru"), "%.1f токенов/с", rate),
+                        Modifier.padding(horizontal = 16.dp, vertical = 6.dp), style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
             }
         }
@@ -112,10 +151,19 @@ private fun ColumnScope.ModelPages(
     val active = panel.setting(ui.options)
     val effort = ComposerPanel.EFFORT.setting(ui.options)?.takeIf { it.effortSteps().size >= 2 }
     var modelsOpen by remember(ui.selected, panel, effort != null) { mutableStateOf(false) }
-    val enabled = ui.idle && ui.optionsStatus == OptionsStatus.READY
+    val enabled = ui.canChoose
+    val status = when {
+        !ui.online || !ui.fresh -> "Ожидаем подключения…"
+        ui.sending == Action.SET_OPTION -> "Применяем выбор…"
+        ui.sending != null -> "Ожидаем подтверждения…"
+        ui.thread?.runId != null -> "Выбор применится после ответа"
+        else -> null
+    }
+    if (status != null) Text(status, Modifier.padding(6.dp), style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
     fun select(field: SessionSetting, choice: SessionOption) {
         if (!enabled) return
-        if (choice.value != field.value) client.setOption(field.id, choice.value)
+        client.chooseOption(ui.draftVisit, field.id, choice.value)
         dismiss()
     }
     when {
@@ -123,12 +171,14 @@ private fun ColumnScope.ModelPages(
             Text("Список недоступен", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
             TextButton(client::refreshOptions, enabled = ui.actionable) { Text("Повторить") }
         }
+        ui.optionsStatus == OptionsStatus.LOADING && active == null ->
+            Text("Загружаем модели…", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
         active == null -> Text("Нет вариантов", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
         effort != null && !modelsOpen -> {
             if (panel == ComposerPanel.MODEL) Row(
                 Modifier.fillMaxWidth().clip(ProteusShape.control).clickable(
                     role = Role.Button, onClickLabel = "Выбрать модель",
-                ) { modelsOpen = true }.heightIn(min = 36.dp).padding(horizontal = 4.dp),
+                ) { modelsOpen = true }.heightIn(min = 48.dp).padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(16.dp))
@@ -206,7 +256,7 @@ private fun ColumnScope.ModelList(
                             onLongClickLabel = "Показать подробности",
                             onLongClick = { detail = if (expanded) null else option.value },
                         ).semantics { selected = selectedNow }
-                        .heightIn(min = 34.dp).padding(horizontal = 6.dp, vertical = 4.dp),
+                        .heightIn(min = 48.dp).padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Text(ComposerChoices.label(field.id, option), style = MaterialTheme.typography.bodyMedium,

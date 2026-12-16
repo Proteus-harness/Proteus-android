@@ -71,11 +71,17 @@ class DesktopInteropTest {
                     val input = active.input() ?: checkNotNull(events.until { it.input() != null }.input())
                     val answers = mapOf("color" to listOf("Синий"))
                     Reply.expect(remote.call(Request.answer(chat, input, answers)), "ok")
-                    Reply.expect(remote.call(Request.cancel(chat, "turn")), "ok")
+                    Reply.expect(remote.call(Request.send(chat, "Далее")), "ok")
                     events.until { state ->
+                        state.runId == "turn" && state.messages.last().text == "В очереди · Далее"
+                    }
+                    Reply.expect(remote.call(Request.cancel(chat, "turn")), "ok")
+                    val done = events.until { state ->
                         state.runId == null && state.requests.isEmpty() &&
                             state.messages.any { it.role == "assistant" && it.text == "Остановлено" && !it.streaming }
                     }
+                    check(done.messages.last().text == "Черновик · Далее")
+                    check(done.messages.single { it.role == "assistant" }.turn == TurnInfo(24.8, "Orion"))
                 } finally {
                     watch.cancelAndJoin()
                 }

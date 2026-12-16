@@ -20,8 +20,8 @@ android {
         applicationId = "dev.proteus.remote"
         minSdk = 29
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.2.3"
+        versionCode = 10
+        versionName = "0.2.4"
         ndk { abiFilters += androidAbis.get() }
     }
     // Early phone installations were signed on the developer machine. Build an
