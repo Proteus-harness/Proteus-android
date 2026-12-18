@@ -1,8 +1,0 @@
-<resources>
-    <string name="app_name" translatable="false">Proteus</string>
-    <color name="proteus_title_bar">#131313</color>
-    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@color/proteus_title_bar</item>
-        <item name="android:fontFamily">sans</item>
-    </style>
-</resources>

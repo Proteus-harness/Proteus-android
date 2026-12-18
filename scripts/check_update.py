@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Check the update identity of the Proteus phone beta before publication."""
+"""Check the update identity of the GPUI Android client before publication."""
 from pathlib import Path
 import re
 import subprocess
 import sys
 
 # Public certificate fingerprint from the first locally distributed APK.
-BETA_CERT = "442a9ed77bc8dc8351bff5ffe60f91265c447ef8a5d27de83fa340de5ed1d740"
-APP = "dev.proteus.remote"
+LAB_CERT = "b282e27bc8fbec7d8a8c6296d940d1c7244d0ae100d483e904d11c059296e14a"
+APP = "dev.proteus.gpuilab"
 
 
 def inspect(apk):
     output = subprocess.check_output(["apksigner", "verify", "--print-certs", apk], text=True)
     certs = re.findall(r"^Signer #\d+ certificate SHA-256 digest: (\w+)$", output, re.M)
-    if certs != [BETA_CERT]:
-        raise SystemExit("Unexpected signer for the installed phone beta")
+    if certs != [LAB_CERT]:
+        raise SystemExit("Unexpected signer for Proteus Lab")
     metadata = subprocess.check_output(["aapt2", "dump", "badging", apk], text=True)
     match = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", metadata, re.M)
     if not match or match[1] != APP:
-        raise SystemExit("Expected the main Android application, not a CI variant")
+        raise SystemExit("Expected dev.proteus.gpuilab")
     return int(match[2]), match[3], "application-debuggable" in metadata
 
 

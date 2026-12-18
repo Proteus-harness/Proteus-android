@@ -1,9 +1,5 @@
-//! Shared authenticated transport. JNI is only needed by the Compose client.
+//! Authenticated transport for the Rust phone client.
 mod dns;
-#[cfg(all(feature = "jvm-fixture", not(target_os = "android")))]
-mod fixture;
-#[cfg(feature = "jni-bridge")]
-mod jni_bridge;
 mod transport;
 
 pub use iroh::{EndpointId, SecretKey};

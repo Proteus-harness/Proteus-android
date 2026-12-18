@@ -1,9 +1,9 @@
-name: Android APK
+name: Android GPUI APK
 
 on:
   push:
     branches: [main]
-    tags: ['**']
+    tags: ['gpui-lab-v*']
   workflow_dispatch:
 
 permissions:
@@ -12,141 +12,100 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    outputs:
-      artifact: ${{ steps.apk.outputs.name }}
-      variant: ${{ steps.apk.outputs.variant }}
+    timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: '3'
-      SIGN_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && vars.ANDROID_SIGN_RELEASE == 'true' }}
+      FORGE_JOBS: '2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify pinned Desktop artwork and themes
-        run: python3 scripts/sync_desktop.py
+      - run: python3 scripts/sync_desktop.py
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            native/target
-          key: android-rust-${{ runner.os }}-${{ hashFiles('native/Cargo.*', 'native/rust-toolchain.toml', 'native/android-targets.tsv', 'native/build.sh', '.github/workflows/android.yml') }}
-
-      - name: Install Android SDK and NDK
-        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
-        with:
-          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;23.2.8568313'
+          packages: 'platform-tools platforms;android-36 build-tools;36.1.0 ndk;23.2.8568313'
           log-accepted-android-sdk-licenses: false
-
-      - name: Configure build tools and install Rust targets
+      - name: Install Forge 0.1.4 and Rust targets
         run: |
-          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
-          cd native
-          rustup toolchain install --no-self-update --profile minimal
-          bash build.sh install-targets
-          rustup target list --installed
-
-      - name: Build, run JVM and iroh loopback tests, and lint
+          rustup toolchain install 1.100.1 --profile minimal --component llvm-tools --target aarch64-linux-android,x86_64-linux-android
+          curl -fsSL https://github.com/0xtlt/forge/releases/download/v0.1.4/forge-v0.1.4-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/forge.tar.gz"
+          echo "7f2e6675d31d365ef98b9c90c3cc90476510441053cfb5aeeec54550d9a67aa0  $RUNNER_TEMP/forge.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.forge"
+          tar -xzf "$RUNNER_TEMP/forge.tar.gz" -C "$HOME/.forge"
+          scripts/forge setup
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/23.2.8568313" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/build-tools/36.1.0" >> "$GITHUB_PATH"
+      - name: Test the Rust client and build both APKs
+        working-directory: gpui-lab
         run: |
-          tasks=(:app:assembleDebug :app:testDebugUnitTest :app:lintDebug)
-          if [[ "$SIGN_RELEASE" == true ]]; then tasks+=(:app:assembleRelease); fi
-          ./gradlew --no-daemon --console=plain -PciRunNumber="$GITHUB_RUN_NUMBER" "${tasks[@]}"
-
-      - name: Collect APK
-        id: apk
-        run: |
-          variant=debug
-          if [[ "$SIGN_RELEASE" == true ]]; then variant=release; fi
-          dir="app/build/outputs/apk/$variant"
-          version=$(jq -er '.elements[0].versionName' "$dir/output-metadata.json")
-          base=${version%-ci.$GITHUB_RUN_NUMBER}
-          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$base" ]]; then
-            echo "::error::The release tag must match v$base"
-            exit 1
-          fi
-          name="Proteus-Android-$version-$variant-${GITHUB_SHA:0:8}"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "variant=$variant" >> "$GITHUB_OUTPUT"
-          mkdir dist
-          if [[ "$variant" == debug ]]; then cp "$dir/app-debug.apk" "dist/$name.apk"; fi
-
-      - name: Sign opted-in version tags
-        if: env.SIGN_RELEASE == 'true'
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          NAME: ${{ steps.apk.outputs.name }}
-        run: |
-          keystore=$(mktemp)
-          trap 'rm -f "$keystore"' EXIT
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          apksigner sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
-            --out "dist/$NAME.apk" app/build/outputs/apk/release/app-release-unsigned.apk
-
-      - name: Verify signature and both native libraries
-        working-directory: dist
-        run: |
-          apksigner verify *.apk
-          if [[ "$SIGN_RELEASE" == true ]]; then
-            python3 ../scripts/check_update.py *.apk
-          fi
-          abis=$(bash ../native/build.sh android-abis)
-          while IFS= read -r abi; do
-            unzip -t *.apk "lib/$abi/libproteus_phone.so"
-          done <<< "$abis"
-          sha256sum *.apk > SHA256SUMS
-
+          ../scripts/forge test --locked --lib
+          for abi in arm64-v8a x86_64; do
+            ./apk.sh "$abi"
+            apk="build/Proteus-GPUI-Lab-$abi.apk"
+            unzip -t "$apk" "lib/$abi/libproteus_lab.so" assets/licenses/NOTICES.txt
+            aapt2 dump badging "$apk" | grep -F "package: name='dev.proteus.gpuilab'"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.apk.outputs.name }}
-          path: |
-            dist/*.apk
-            dist/SHA256SUMS
+          name: gpui-apks
+          path: gpui-lab/build/Proteus-GPUI-Lab-*.apk
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
 
   publish:
     needs: apk
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.apk.outputs.variant == 'release'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/gpui-lab-v') && vars.LAB_SIGN_RELEASE == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.apk.outputs.artifact }}
-          path: release
-      - name: Publish verified Android APK and checksum
+          name: gpui-apks
+          path: artifacts
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          packages: 'build-tools;36.1.0'
+          log-accepted-android-sdk-licenses: false
+      - name: Fetch the previous GPUI release for update checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '[.[].tagName | select(startswith("gpui-lab-v"))][0]')
+          test -n "$previous"
+          gh release download "$previous" --pattern 'Proteus-GPUI-Lab-*.apk' --dir previous
+      - name: Sign and verify both updates
+        env:
+          KEYSTORE_BASE64: ${{ secrets.LAB_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.LAB_KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.LAB_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.LAB_KEY_PASSWORD }}
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/36.1.0:$PATH"
+          keystore=$(mktemp)
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          mkdir release
+          for abi in arm64-v8a x86_64; do
+            apk="Proteus-GPUI-Lab-$abi.apk"
+            apksigner sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "release/$apk" "artifacts/$apk"
+            zipalign -c -P 16 4 "release/$apk"
+            python3 scripts/check_update.py "release/$apk" "previous/$apk"
+            version=$(aapt2 dump badging "release/$apk" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")
+            test "$GITHUB_REF_NAME" = "gpui-lab-v$version"
+          done
+      - name: Publish GPUI prerelease
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-          NAME: ${{ needs.apk.outputs.artifact }}
         run: |
-          set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]
-          [[ "$NAME" =~ ^Proteus-Android-[0-9A-Za-z._-]+$ ]]
-          sha256sum -- "$NAME.apk" | diff -u SHA256SUMS -
-          echo 'Android 10+ · arm64-v8a и x86_64. Скачайте APK из раздела Assets.' > notes.md
-          echo >> notes.md
-          echo 'Обновляет основное приложение Proteus. Тестовый Proteus CI устанавливался отдельно.' >> notes.md
-          if status=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
-            [[ "$status" == true ]] || { echo 'Release already published'; exit 1; }
-          else
-            gh release create "$TAG" --verify-tag --draft --prerelease \
-              --title "Proteus Android $TAG" --notes-file notes.md
-          fi
-          gh release upload "$TAG" "$NAME.apk" SHA256SUMS --clobber
-          gh release edit "$TAG" --draft=false --prerelease --notes-file notes.md
+          sha256sum *.apk > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "Proteus GPUI Lab ${GITHUB_REF_NAME#gpui-lab-v}" --notes 'Android 10+ и Vulkan 1.1. Для телефона выберите arm64-v8a.' *.apk SHA256SUMS

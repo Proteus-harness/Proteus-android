@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Use the same backend as Desktop, also in a standalone Android checkout.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+pilot=$root/../Proteus-core/.local/forge-pilot/forge
+if [[ -z ${FORGE_HOME:-} && -x $pilot/bin/forge ]]; then
+    FORGE_HOME=$pilot
+fi
+export FORGE_HOME=${FORGE_HOME:-$HOME/.forge}
+forge=${PROTEUS_FORGE_BINARY:-$FORGE_HOME/bin/forge}
+if [[ ! -x $forge || $("$forge" --forge-version) != 'forge v0.1.4 '* ]]; then
+    echo 'Install Forge v0.1.4 or set FORGE_HOME (see README.md)' >&2
+    exit 1
+fi
+toolchain=1.100.1
+FORGE_CARGO=${FORGE_CARGO:-$(rustup which --toolchain "$toolchain" cargo)}
+FORGE_RUSTC=${FORGE_RUSTC:-$(rustup which --toolchain "$toolchain" rustc)}
+export FORGE_CARGO FORGE_RUSTC
+export FORGE_JOBS=${FORGE_JOBS:-${CARGO_BUILD_JOBS:-2}} FORGE_THREADS=${FORGE_THREADS:-1}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/gpui-lab/build/rust}
+exec "$forge" "$@"

@@ -8,7 +8,7 @@ import sys
 
 target = sys.argv[1]
 packages = json.loads(subprocess.check_output([
-    'cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target
+    '../scripts/forge', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target
 ]))['packages']
 # Keep a separate manifest so Cargo treats the adjusted packages as path
 # dependencies. A global paths= override would also affect wgpu-hal 29.

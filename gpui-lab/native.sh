@@ -17,6 +17,6 @@ python3 compat.py "$target"
 env "CC_$key=$clang" "AR_$key=$bin/llvm-ar" "CXX_$key=$clang++" \
     "CARGO_TARGET_${key^^}_LINKER=$clang" \
     "CARGO_TARGET_${key^^}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" \
-    cargo build --manifest-path "build/$target/Cargo.toml" --locked --release --jobs "${CARGO_BUILD_JOBS:-3}" --target "$target"
+    ../scripts/forge build --manifest-path "build/$target/Cargo.toml" --locked --release --target "$target"
 mkdir -p "build/native/$1"
 cp "$CARGO_TARGET_DIR/$target/release/libproteus_lab.so" "build/native/$1/"

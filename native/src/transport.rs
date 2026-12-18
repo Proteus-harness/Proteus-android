@@ -1,5 +1,5 @@
 //! Each client owns one authenticated iroh connection. Every call/watch owns
-//! a new bidirectional stream. A blocked JNI thread never holds a global lock.
+//! a new bidirectional stream. A blocked worker never holds a global lock.
 use crate::{Result, dns};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
@@ -27,8 +27,7 @@ pub fn runtime() -> Result<&'static Runtime> {
     RUNTIME.as_ref().map_err(|_| "runtime unavailable".into())
 }
 
-// Kotlin cancels from outside the blocking Dispatchers.IO call. Independent
-// deadlines here also bound the wait if a caller loses its coroutine timer.
+// Deadlines bound the wait even when the caller never explicitly cancels.
 fn wait<T>(
     stop: &CancellationToken,
     seconds: u64,
@@ -60,12 +59,14 @@ impl Client {
                 }
                 dns::internet()
             } else {
-                #[cfg(all(feature = "jvm-fixture", not(target_os = "android")))]
+                #[cfg(all(feature = "loopback-test", not(target_os = "android")))]
                 {
                     address = address.with_ip_addr(([127, 0, 0, 1], port).into());
-                    crate::fixture::loopback()?
+                    Endpoint::builder(iroh::endpoint::presets::Minimal)
+                        .relay_mode(iroh::RelayMode::Disabled)
+                        .bind_addr("127.0.0.1:0")?
                 }
-                #[cfg(not(all(feature = "jvm-fixture", not(target_os = "android"))))]
+                #[cfg(not(all(feature = "loopback-test", not(target_os = "android"))))]
                 return Err("loopback is test-only".into());
             };
             let endpoint = builder.secret_key(key).bind().await?;

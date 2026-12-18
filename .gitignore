@@ -1,5 +1,3 @@
-/.gradle/
-/.kotlin/
 /.work/
 /.idea/
 /local.properties
@@ -8,7 +6,7 @@
 *.jks
 *.keystore
 *.apk
-*.aab
+*.apk.idsig
 
 /native/target/
 *.so

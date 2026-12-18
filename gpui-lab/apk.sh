@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux + Android SDK. No Gradle/Compose; a platform-only IME inset bridge.
+# Linux + Android SDK. The UI and remote client are rendered by GPUI.
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${ANDROID_HOME:?Set ANDROID_HOME}"
@@ -13,17 +13,14 @@ trap 'rm -rf -- "$work"' EXIT
 # Use the IME and clipboard bridges from the exact Cargo.lock checkout.
 gp=$(python3 notices.py "$abi" "$work/NOTICES.txt")
 mkdir -p "$work/classes" "$work/dex"
-# Same pinned decoder used by the production Android app. No external build
-# step or installed scanner is needed. A Gradle cache hit works offline.
+# Pin the QR decoder independently of any local build tool caches.
 sha=71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13
-jar=${ZXING_JAR:-${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1/com.google.zxing/core/3.5.4/955fcd6bcd0723ddfb8ee6ed502d5fdf0e9676a9/core-3.5.4.jar}
+jar=${ZXING_JAR:-$out/core-3.5.4.jar}
 if [[ ! -f $jar ]]; then
-    jar="$out/core-3.5.4.jar"
-    if [[ ! -f $jar ]]; then
-        curl --fail --silent --show-error https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar -o "$work/zxing.jar"
-        echo "$sha  $work/zxing.jar" | sha256sum --check --status
-        mv "$work/zxing.jar" "$jar"
-    fi
+    [[ -z ${ZXING_JAR:-} ]] || { echo "Missing ZXING_JAR: $jar" >&2; exit 1; }
+    curl --fail --silent --show-error https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar -o "$work/zxing.jar"
+    echo "$sha  $work/zxing.jar" | sha256sum --check --status
+    mv "$work/zxing.jar" "$jar"
 fi
 echo "$sha  $jar" | sha256sum --check --status
 javac -encoding UTF-8 --release 11 -classpath "$android:$jar" -d "$work/classes" \
@@ -44,13 +41,19 @@ with zipfile.ZipFile(p/'base.apk','a',zipfile.ZIP_DEFLATED) as z:
     z.write(p/'NOTICES.txt','assets/licenses/NOTICES.txt')
 PY
 "$tools/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
-# Standalone experiment, not signed with the Proteus Remote release key.
-key=$out/lab-debug.keystore
-if [[ ! -e $key ]]; then
-    keytool -genkeypair -alias lab -keystore "$key" -storepass android -keypass android \
-        -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=Proteus Lab Debug'
-fi
+# CI may supply the Lab signing key. Never silently replace a missing release key.
 apk=$out/Proteus-GPUI-Lab-$abi.apk
-"$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$apk" "$work/aligned.apk"
+if [[ -n ${PROTEUS_LAB_KEYSTORE:-} ]]; then
+    "$tools/apksigner" sign --ks "$PROTEUS_LAB_KEYSTORE" --ks-key-alias "${KEY_ALIAS:?}" \
+        --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$apk" "$work/aligned.apk"
+else
+    key=$out/lab-debug.keystore
+    if [[ ! -e $key ]]; then
+        keytool -genkeypair -alias lab -keystore "$key" -storepass android -keypass android \
+            -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=Proteus Lab Debug'
+    fi
+    "$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$apk" "$work/aligned.apk"
+fi
 "$tools/apksigner" verify "$apk"
+"$tools/zipalign" -c -P 16 4 "$apk"
 sha256sum "$apk"

@@ -20,12 +20,12 @@ MIT = {
 def main():
     target = {'arm64-v8a': 'aarch64-linux-android', 'x86_64': 'x86_64-linux-android'}[sys.argv[1]]
     packages = json.loads(subprocess.check_output([
-        'cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target
+        '../scripts/forge', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target
     ]))['packages']
     mobile, = [pkg for pkg in packages if pkg['name'] == 'gpui-mobile']
     print(Path(mobile['manifest_path']).parent)
     terms = defaultdict(list)
-    mit = Path('../app/src/main/assets/licenses/OpenCode-Mobile-MIT.txt').read_text()
+    mit = Path('assets/OpenCode-Mobile-MIT.txt').read_text()
     terms[Path("assets/LICENSE-LUCIDE").read_text()].append("Lucide icons via gpui-kit-assets 0.13.0")
     terms[Path('../LICENSE-APACHE').read_text()].append('ZXing core 3.5.4, ZXing authors')
     terms[mit].append('OpenCode Mobile (visual reference)')

@@ -1,8 +1,8 @@
 # Proteus Lab — чат на Rust и GPUI для Android
 
-**Lab 0.2.0** — экспериментальный клиент Proteus Desktop на Rust и GPUI.
-Пакет `dev.proteus.gpuilab` устанавливается рядом с [основным клиентом](../README.md).
-Можно обновить Lab 0.1.0 поверх прежней версии. Привязка к ПК у приложений раздельная.
+**Proteus Lab** — клиент Proteus Desktop на Rust и GPUI.
+Пакет `dev.proteus.gpuilab` сохраняет привязку при обновлении с той же подписью.
+Про переход со старого приложения читайте в [инструкции](../README.md).
 
 ## Подключение
 
@@ -16,16 +16,17 @@
    без подключения нажмите **Посмотреть пример чата**.
 
 
-## Сборка
+## Сборка с Forge
 
 Требуются Linux x86_64, Bash, Python 3, JDK 17+, Android SDK Platform 36,
-Build Tools 36.1.0, NDK 23.2.8568313, rustup и доступ к зависимостям Cargo
-при первой сборке. Команды выполняются из `gpui-lab/`.
+Build Tools 36.1.0, NDK 23.2.8568313, rustup и [Forge 0.1.4](https://github.com/0xtlt/forge/releases/tag/v0.1.4).
+Скрипт находит Forge в `FORGE_HOME`, соседнем `Proteus-core/.local/forge-pilot/forge`
+или `~/.forge`. Команды выполняются из `gpui-lab/`.
 
 ```sh
 export ANDROID_HOME="$HOME/Android/Sdk"
-rustup target add aarch64-linux-android x86_64-linux-android
-cargo test --locked --lib
+rustup toolchain install 1.100.1 --profile minimal --component llvm-tools --target aarch64-linux-android,x86_64-linux-android
+../scripts/forge test --locked --lib
 ./apk.sh arm64-v8a    # телефон
 ./apk.sh x86_64       # эмулятор
 ```
@@ -33,27 +34,28 @@ cargo test --locked --lib
 Для другой установки NDK укажите `ANDROID_NDK_HOME`. Каждый APK самодостаточен:
 установите только один `build/Proteus-GPUI-Lab-<ABI>.apk` на Android 10+
 с Vulkan 1.1. Проверьте архитектуру командой `adb shell getprop ro.product.cpu.abi`.
-Тестовая подпись создаётся отдельно в `build/lab-debug.keystore`. Не используйте
-этот ключ для релизов. Повторная сборка после удаления ключа не установится
-поверх предыдущей Lab. Для удаления **только эксперимента**:
-`adb uninstall dev.proteus.gpuilab`.
+Скрипт скачивает ZXing 3.5.4 и проверяет SHA-256. Для автономной сборки задайте
+`ZXING_JAR`. Локальный ключ создаётся в `build/lab-debug.keystore`. Удалив его,
+вы потеряете возможность обновлять уже установленные локальные сборки.
+Для подписи своим ключом передайте `PROTEUS_LAB_KEYSTORE` (абсолютный путь),
+`KEY_ALIAS`, `STORE_PASSWORD` и `KEY_PASSWORD` через окружение.
 
 ## Устройство
 
 - `src/remote.rs` и `../native` — протокол и транспорт iroh. `src/session.rs` —
   состояние переписки и постраничная история. `src/draft.rs` —
   перевод диапазонов UTF-16 Android в байты UTF-8 и редактирование текста.
-- `src/ui/` — экран GPUI, ввод, выделение, анимации и панели. Kotlin, Compose
-  и Gradle не нужны. `LabActivity.java` передаёт высоту клавиатуры в Rust.
+- `src/ui/` — экран GPUI, ввод, выделение, анимации и панели.
+  `LabActivity.java` передаёт высоту клавиатуры в Rust.
   Java-мосты для ввода, системного представления и буфера обмена берутся из
   закреплённой версии [gpui-mobile](https://github.com/itsbalamurali/gpui-mobile/tree/391d8b5bf9803020cf6eba09c5d0758d21fd17f5).
 - `compat.py` готовит локальные копии зависимостей в `build/<target>/`, не
   правит кэш Cargo. Для Android системные шрифты регистрируются по файлам
   с устранением дублирующихся путей вместо копирования в память. На x86_64
   добавлено выравнивание списков значений семафоров `wgpu-hal` для драйвера
-  эмулятора Goldfish. Изменения не распространяются на основное приложение.
+  эмулятора Goldfish.
 - `notices.py` собирает сведения о зависимостях в `assets/licenses/NOTICES.txt`.
-  Оформление ориентировано на [основной клиент](../THIRD_PARTY.md).
+  См. [происхождение компонентов](../THIRD_PARTY.md).
 
 ## Замеры прежнего локального прототипа 0.1.0
 
@@ -78,6 +80,5 @@ cargo test --locked --lib
 
 [Данные всех 24 запусков](measurements.csv). `activity_ms` — время запуска
 Activity по данным Android, не время до готовности чата. Это сравнение двух
-конкретных экранов, не оценка всей платформы: в Lab нет Iroh, камеры, привязки,
-хранилища и работы с большими реальными чатами. Перед переносом основного
-клиента нужны замеры на ARM64 с тем же транспортом и длинной историей.
+конкретных экранов, не оценка текущего клиента: в том прототипе ещё не было
+iroh, камеры, привязки и работы с большими реальными чатами.

@@ -1,6 +1,6 @@
 [package]
 name = "proteus-gpui-lab"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 unicode-segmentation = "1"
-proteus-phone = { path = "../native", default-features = false }
+proteus-phone = { path = "../native" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
@@ -23,7 +23,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 markdown = "1"
 
 [target.'cfg(not(target_os = "android"))'.dev-dependencies]
-proteus-phone = { path = "../native", default-features = false, features = ["jvm-fixture"] }
+proteus-phone = { path = "../native", features = ["loopback-test"] }
 
 [build-dependencies]
 serde_json = "1"
