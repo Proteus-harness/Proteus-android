@@ -10,6 +10,7 @@ import sys
 # HarfRust come from LICENSE at their .cargo_vcs_info.json revisions; SeaHash
 # lists its authors in Cargo.toml. The permission notice is shared below.
 MIT = {
+    'dlopen2-0.8.2': 'Copyright (c) Szymon Wieloch and dlopen2 contributors',
     'harfrust-0.5.2': 'Copyright (c) HarfBuzz developers\nCopyright (c) 2020 Yevhenii Reizner',
     'taffy-0.15.1': 'Copyright (c) 2018 Visly Inc.\nCopyright (c) 2026 Taffy Authors',
     'seahash-4.1.0': 'Copyright (c) ticki, Tom Almeida and SeaHash contributors',
@@ -25,6 +26,8 @@ def main():
     print(Path(mobile['manifest_path']).parent)
     terms = defaultdict(list)
     mit = Path('../app/src/main/assets/licenses/OpenCode-Mobile-MIT.txt').read_text()
+    terms[Path("assets/LICENSE-LUCIDE").read_text()].append("Lucide icons via gpui-kit-assets 0.13.0")
+    terms[Path('../LICENSE-APACHE').read_text()].append('ZXing core 3.5.4, ZXing authors')
     terms[mit].append('OpenCode Mobile (visual reference)')
     for pkg in packages:
         ident = pkg['name'] + '-' + pkg['version']

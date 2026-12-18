@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refresh or verify the two Desktop resources needed by a standalone Android checkout."""
+"""Refresh or verify the pinned Desktop resources and shared chat sources needed by a standalone Android checkout."""
 import argparse
 import hashlib
 import json
@@ -9,7 +9,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "branding"
 LOCK = OUTPUT / "desktop.json"
-SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json")
+SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
+           "src/ui/chat/shared.rs", "crates/remote/src/wire.rs")
 
 
 def main():

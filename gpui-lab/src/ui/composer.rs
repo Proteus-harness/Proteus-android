@@ -1,58 +1,62 @@
 use super::*;
 impl Chat {
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.text.trim().is_empty() {
-            return;
-        }
-        let busy = self.session.busy();
-        self.session.submit(&self.editor.text);
-        self.editor = Draft::default();
-        window.notify_text_input_changed(&self.focus);
-        self.dismiss(window, cx);
-        self.list.scroll_to_bottom();
-        if !busy {
-            self.generating = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(210))
-                        .await;
-                    if !this
-                        .update(cx, |chat, cx| {
-                            let following =
-                                chat.list.offset().y + chat.list.max_offset().y < px(24.);
-                            chat.session.tick();
-                            if following {
-                                chat.list.scroll_to_bottom();
-                            }
-                            cx.notify();
-                            chat.session.busy()
-                        })
-                        .unwrap_or(false)
-                    {
-                        break;
-                    }
-                }
-            }));
+    pub(super) fn input(&self) -> &Draft {
+        if self.panel == Some(Panel::Request) {
+            &self.request_draft
+        } else {
+            &self.editor
         }
     }
-    fn changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn input_mut(&mut self) -> &mut Draft {
+        if self.panel == Some(Panel::Request) {
+            &mut self.request_draft
+        } else {
+            &mut self.editor
+        }
+    }
+    fn can_send(&self) -> bool {
+        self.ready
+            && self.thread.tail.requests.is_empty()
+            && !self.pending
+            && !self.unconfirmed
+            && !self.picking
+            && (self.attachment.is_some() || !self.editor.text.trim().is_empty())
+    }
+    fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.panel == Some(Panel::Request) {
+            self.root.focus(w, cx);
+            return;
+        }
+        if !self.can_send() {
+            return;
+        }
+        let action = Action::Send(self.editor.text.clone(), self.attachment.clone());
+        self.dismiss(w, cx);
+        self.query(Query::Do(action), w, cx);
+    }
+    pub(super) fn changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         w.notify_text_input_changed(&self.focus);
         self.field_scroll.scroll_to_bottom();
         cx.notify();
     }
-    fn field(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn field(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
         let focused = self.focus.is_focused(w);
-        let empty = self.editor.text.is_empty();
+        let empty = self.input().text.is_empty();
         let styled = StyledText::new(if empty {
-            "Сообщение для Proteus".to_string()
+            if self.panel == Some(Panel::Request) {
+                "Свой ответ"
+            } else {
+                "Сообщение для Proteus"
+            }
+            .to_string()
         } else {
-            self.editor.text.clone()
+            self.input().text.clone()
         });
         let layout = styled.layout().clone();
         let hit = layout.clone();
         let focus = self.focus.clone();
         let entity = cx.entity();
-        let cursor = self.editor.selection.end;
+        let cursor = self.input().selection.end;
         let editor = div()
             .relative()
             .w_full()
@@ -84,7 +88,7 @@ impl Chat {
             .pt(px(10.))
             .pb(px(4.))
             .min_h(px(42.))
-            .when(empty, |d| d.text_color(rgb(DIM)))
+            .when(empty, |d| d.text_color(rgb(QUIET)))
             .child(
                 div()
                     .id("draft-scroll")
@@ -98,11 +102,11 @@ impl Chat {
                     .index_for_position(event.position())
                     .unwrap_or_else(|i| i);
                 let caret = this
-                    .editor
+                    .input()
                     .text
-                    .floor_char_boundary(index.min(this.editor.text.len()));
-                this.editor.selection = caret..caret;
-                this.editor.marked = None;
+                    .floor_char_boundary(index.min(this.input().text.len()));
+                this.input_mut().selection = caret..caret;
+                this.input_mut().marked = None;
                 this.selected = None;
                 if this.focus.is_focused(w) {
                     if gpui_mobile::keyboard_height() == 0. {
@@ -117,17 +121,17 @@ impl Chat {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                 let key = &event.keystroke;
                 match key.key.as_str() {
-                    "backspace" => this.editor.backspace(),
+                    "backspace" => this.input_mut().backspace(),
                     "enter" if !key.modifiers.shift => {
                         this.send(w, cx);
                         cx.stop_propagation();
                         return;
                     }
-                    "enter" => this.editor.edit(None, "\n", false, None),
+                    "enter" => this.input_mut().edit(None, "\n", false, None),
                     _ if let Some(s) = &key.key_char
                         && !key.modifiers.control =>
                     {
-                        this.editor.edit(None, s, false, None)
+                        this.input_mut().edit(None, s, false, None)
                     }
                     _ => return,
                 }
@@ -137,172 +141,205 @@ impl Chat {
             .into_any_element()
     }
     pub(super) fn composer(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let busy = self.session.busy();
-        let ready = !self.editor.text.trim().is_empty();
-        let choice = self.session.choice;
-        let pending = busy
-            && self
-                .session
-                .turns
-                .last()
-                .is_some_and(|t| t.choice != choice);
-        let label = if pending {
-            format!("→ {}", choice.label())
+        let busy = self.thread.busy();
+        let ready = self.can_send();
+        let label = if self.demo {
+            "gpt-6.3-astra · persistent".to_owned()
         } else {
-            choice.label()
+            self.thread.caption()
         };
-        let scale = self.scale;
-        let mut composer = col().flex_none().px(px(12.));
-        if !self.session.queue.is_empty() || !self.session.drafts.is_empty() {
-            composer = composer.child(
-                col()
-                    .id("queue")
-                    .max_h(px(84.))
-                    .overflow_y_scroll()
-                    .children(
-                        self.session
-                            .drafts
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| (false, i, s))
-                            .chain(
-                                self.session
-                                    .queue
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, s)| (true, i, s)),
-                            )
-                            .map(|(queued, i, text)| {
-                                row()
-                                    .id((if queued { "queued" } else { "drafted" }, i))
-                                    .gap(px(7.))
-                                    .h(px(42.))
-                                    .flex_none()
-                                    .px(px(8.))
-                                    .child(small().text_color(rgb(BLUE)).child(if queued {
-                                        "В очереди"
-                                    } else {
-                                        "Черновик"
-                                    }))
-                                    .child(small().flex_1().truncate().child(text.clone()))
-                                    .child(icon("M20 17v-4a3 3 0 0 0-3-3H4m5 5-5-5 5-5", 15., DIM))
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        if !this.editor.text.is_empty() {
-                                            return;
-                                        }
-                                        let session = &mut this.session;
-                                        let text = if queued {
-                                            session.queue.remove(i)
-                                        } else {
-                                            (i < session.drafts.len())
-                                                .then(|| session.drafts.remove(i))
-                                        };
-                                        if let Some(text) = text {
-                                            this.editor.edit(None, &text, false, None);
-                                            this.changed(w, cx);
-                                        }
-                                    }))
-                            }),
-                    ),
+        let scale = self.look.scale;
+        let latest = self.thread.last_turn();
+        let mut dock = row()
+            .h(px(39. * scale))
+            .gap(px(7.))
+            .px(px(10.))
+            .text_size(px(14. * scale));
+        let question = self.thread.tail.requests.first();
+        if let Some(question) = question {
+            let caption = match question {
+                wire::Prompt::Approval { .. } => "Подтвердите действие",
+                wire::Prompt::Input { .. } => "Ответьте на вопрос",
+                wire::Prompt::Desktop { .. } => "Продолжите на ПК",
+            };
+            dock = dock.child(
+                action("request", caption)
+                    .text_color(rgb(BLUE))
+                    .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Request, w, cx))),
             );
+        } else if self.pending {
+            dock = dock.child(small().child(if self.pending_send {
+                "Отправляю…"
+            } else {
+                "Ожидаю подтверждения…"
+            }));
+        } else if busy && ready {
+            // Android keyboards often have only a newline action. Keep one
+            // Stop in the editor and an explicit, tappable queue action above.
+            dock = dock.child(
+                action("enqueue", "В очередь")
+                    .text_color(rgb(BLUE))
+                    .on_click(cx.listener(|chat, _, w, cx| chat.send(w, cx))),
+            );
+        } else if busy {
+            dock = dock.child(small().child("В работе"));
         }
-        let model = row()
-            .id("model")
-            .aria_label("Модель и рассуждение")
-            .mx(px(11.))
-            .px(px(12.))
-            .rounded_t(px(self.corners))
-            .gap(px(6.))
-            .bg(rgb(SURFACE))
-            .text_size(px(14. * scale))
-            .h(px((46. * scale).max(44.)))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .when(pending, |d| d.text_color(rgb(BLUE)))
-                    .child(label),
-            )
-            .child(icon(DOWN, 15. * scale, DIM))
-            .child(div().flex_1())
-            .when(self.show_tps, |el| {
-                el.child(div().flex_none().child("25 TPS"))
-            })
-            .on_click(cx.listener(|this, _, w, cx| this.open(Panel::Models, w, cx)));
+        if let Some(info) = latest.filter(|_| question.is_none() && !self.pending) {
+            if let Some(cache) = info
+                .cached_input_tokens
+                .zip(info.input_tokens)
+                .and_then(|(hit, input)| shared::cache_hit(hit, input))
+            {
+                dock = dock.child(
+                    button("usage", "Объём последнего ответа")
+                        .gap(px(6.))
+                        .child(icon("chart-column", 15., QUIET))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(cache.replace("Cache hit ", "")),
+                        )
+                        .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Metrics, w, cx))),
+                );
+            } else if info.output_tokens.is_some() || !info.model.is_empty() {
+                dock = dock.child(
+                    button("usage", "Объём")
+                        .gap(px(6.))
+                        .child(icon("chart-column", 15., QUIET))
+                        .child("Объём")
+                        .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Metrics, w, cx))),
+                );
+            }
+            dock = dock.child(div().flex_1());
+            if self.look.show_tps
+                && let Some(rate) = info.tps
+            {
+                dock = dock.child(div().flex_none().child(format!("{rate:.0} TPS")));
+            }
+        }
         let controls = row()
-            .px(px(5.))
-            .pb(px(3.))
-            .gap(px(4.))
+            .px(px(1.))
+            .h(px(43. * scale))
+            .gap(px(2.))
             .child(
-                button("paste", "Вставить")
-                    .child(icon(
-                        "M8 5H5v16h14V5h-3M8 3h8v4H8zM9 10v7m-3.5-3.5h7",
-                        19. * scale,
-                        INK,
-                    ))
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        if let Some(s) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                            this.editor.edit(None, &s, false, None);
-                            this.changed(w, cx);
-                        }
-                    })),
+                button("attach", "Вложения и буфер обмена")
+                    .child(icon("plus", 17. * scale, INK))
+                    .when(!self.demo, |d| {
+                        d.on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Attach, w, cx)))
+                    }),
             )
-            .when(busy, |el| {
-                el.child(small().child(if ready {
-                    "В очередь"
-                } else {
-                    "Демо-ответ…"
-                }))
-            })
+            .child(
+                row()
+                    .id("model")
+                    .aria_label("Модель и рассуждения")
+                    .min_w_0()
+                    .h_full()
+                    .gap(px(4.))
+                    .text_size(px(14. * scale))
+                    .rounded(px(7.))
+                    .px(px(4.))
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(self.thread.deferred.is_some(), |d| d.text_color(rgb(BLUE)))
+                    .when(!self.demo, |d| {
+                        d.active(|d| d.bg(rgb(EDGE)))
+                            .on_click(cx.listener(|chat, _, w, cx| {
+                                chat.open(Panel::Models, w, cx);
+                                if chat.thread.settings.is_empty() {
+                                    chat.query(Query::Options, w, cx);
+                                }
+                            }))
+                    }),
+            )
             .child(div().flex_1())
             .when(busy, |el| {
                 el.child(
                     button("stop", "Остановить")
-                        .child(div().size(px(16. * scale)).bg(rgb(INK)).rounded(px(3.)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.generating = None;
-                            this.session.stop();
-                            cx.notify();
+                        .child(
+                            row()
+                                .size(px(26. * scale))
+                                .rounded(px(7.))
+                                .justify_center()
+                                .bg(rgb(0x673a3a))
+                                .child(icon("square", 15. * scale, RED)),
+                        )
+                        .on_click(cx.listener(|chat, _, w, cx| {
+                            if let Some(run) = chat.thread.tail.run_id.clone() {
+                                chat.query(Query::Do(Action::Cancel(run)), w, cx);
+                            }
                         })),
                 )
             })
-            .child(
-                button(
-                    "send",
-                    if busy {
-                        "В очередь"
-                    } else {
-                        "Отправить"
-                    },
+            .when(!busy, |el| {
+                el.child(
+                    button("send", "Отправить")
+                        .child(
+                            row()
+                                .size(px(26. * scale))
+                                .rounded(px(7.))
+                                .justify_center()
+                                .bg(rgb(if ready { PRIMARY } else { EDGE }))
+                                .child(icon(
+                                    "arrow-up",
+                                    15. * scale,
+                                    if ready { ON_PRIMARY } else { DIM },
+                                )),
+                        )
+                        .on_click(cx.listener(|chat, _, w, cx| chat.send(w, cx))),
                 )
-                .child(
+            });
+        let input = col()
+            .w_full()
+            .when_some(self.attachment.as_ref(), |d, file| {
+                d.child(
                     row()
-                        .justify_center()
-                        .size(px(30. * scale))
-                        .bg(rgb(if ready { BLUE } else { 0x47474a }))
-                        .rounded(px(self.corners.min(9.)))
-                        .child(icon(
-                            if busy {
-                                "M3 4l18 8-18 8 3-8-3-8M6 12h15"
-                            } else {
-                                "M12 20V4m-7 7 7-7 7 7"
-                            },
-                            19. * scale,
-                            if ready { BG } else { DIM },
-                        )),
+                        .pl(px(12.))
+                        .child(small().flex_1().truncate().child(file.name.clone()))
+                        .child(
+                            button("discard-file", "Убрать файл")
+                                .child(icon("x", 17., DIM))
+                                .on_click(cx.listener(|chat, _, _, cx| {
+                                    if !chat.pending {
+                                        chat.attachment = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                 )
-                .on_click(cx.listener(|this, _, w, cx| this.send(w, cx))),
-            );
-        composer.child(model).child(
-            col()
-                .rounded(px(self.corners))
-                .bg(rgb(FIELD))
-                .child(self.field(w, cx))
-                .child(controls),
-        )
+            })
+            .map(|body| {
+                if self.demo {
+                    body.child(
+                        div()
+                            .text_color(rgb(QUIET))
+                            .px(px(14.))
+                            .pt(px(12.))
+                            .min_h(px(42.))
+                            .child("Сообщение для Proteus"),
+                    )
+                } else if self.panel == Some(Panel::Request) {
+                    body.child(div().h(px(42.)))
+                } else {
+                    body.child(self.field(w, cx))
+                }
+            })
+            .child(controls);
+        let bg: Hsla = rgb(BG).into();
+        let field: Hsla = rgb(FIELD).into();
+        col()
+            .flex_none()
+            .px(px(12.))
+            .when(
+                latest.is_some() || busy || self.pending || !self.thread.tail.requests.is_empty(),
+                |el| {
+                    el.child(
+                        shared::dock(bg.blend(field.opacity(1. / 3.)), self.corners()).child(dock),
+                    )
+                },
+            )
+            .child(shared::writing_surface(field, self.corners()).child(input))
     }
 }
-
 impl EntityInputHandler for Chat {
     fn text_for_range(
         &mut self,
@@ -311,9 +348,9 @@ impl EntityInputHandler for Chat {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let bytes = self.editor.bytes(r);
-        *actual = Some(self.editor.utf16(bytes.clone()));
-        Some(self.editor.text[bytes].to_owned())
+        let bytes = self.input().bytes(r);
+        *actual = Some(self.input().utf16(bytes.clone()));
+        Some(self.input().text[bytes].to_owned())
     }
     fn selected_text_range(
         &mut self,
@@ -322,20 +359,20 @@ impl EntityInputHandler for Chat {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
-            range: self.editor.utf16(self.editor.selection.clone()),
+            range: self.input().utf16(self.input().selection.clone()),
             reversed: false,
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        self.editor.selection = self.editor.bytes(r);
+        self.input_mut().selection = self.input().bytes(r);
         w.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.editor.marked.clone().map(|r| self.editor.utf16(r))
+        self.input().marked.clone().map(|r| self.input().utf16(r))
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.marked.take().is_some() {
+        if self.input_mut().marked.take().is_some() {
             self.changed(w, cx);
         }
     }
@@ -346,7 +383,7 @@ impl EntityInputHandler for Chat {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.editor.edit(r, s, false, None);
+        self.input_mut().edit(r, s, false, None);
         self.changed(w, cx);
     }
     fn replace_and_mark_text_in_range(
@@ -357,7 +394,7 @@ impl EntityInputHandler for Chat {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.editor.edit(r, s, true, sel);
+        self.input_mut().edit(r, s, true, sel);
         self.changed(w, cx);
     }
     fn bounds_for_range(

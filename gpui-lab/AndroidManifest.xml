@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.proteus.gpuilab" android:versionCode="1" android:versionName="0.1.0">
+    package="dev.proteus.gpuilab" android:versionCode="2" android:versionName="0.2.0">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00401000" android:required="true" />
     <application android:label="Proteus Lab" android:allowBackup="false" android:extractNativeLibs="true"
         android:icon="@drawable/lab" android:theme="@android:style/Theme.Material.NoActionBar">

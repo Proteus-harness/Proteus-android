@@ -1,6 +1,6 @@
 [package]
 name = "proteus-gpui-lab"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
@@ -11,6 +11,22 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 unicode-segmentation = "1"
+proteus-phone = { path = "../native", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde", "v4"] }
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+async-channel = "2"
+getrandom = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+markdown = "1"
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+proteus-phone = { path = "../native", default-features = false, features = ["jvm-fixture"] }
+
+[build-dependencies]
+serde_json = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile.git", rev = "391d8b5bf9803020cf6eba09c5d0758d21fd17f5", default-features = false, features = ["clipboard"] }
@@ -18,6 +34,7 @@ gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 android_logger = "0.15"
 log = "0.4"
+jni = { version = "0.21.1", default-features = false }
 
 [profile.release]
 opt-level = "s"

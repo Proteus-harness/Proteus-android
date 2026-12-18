@@ -15,6 +15,8 @@ packages = json.loads(subprocess.check_output([
 out = Path('build') / target
 out.mkdir(parents=True, exist_ok=True)
 manifest = Path('Cargo.toml').read_text().replace('[lib]', '[lib]\npath = "../../src/lib.rs"')
+manifest = manifest.replace('path = "../native"', 'path = "../../../native"')
+manifest = manifest.replace('[package]', '[package]\nbuild = "../../build.rs"')
 lock = Path('Cargo.lock').read_text()
 patches = {}
 

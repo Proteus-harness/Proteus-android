@@ -1,0 +1,6 @@
+{
+  "chat":"local-example", "title":"Проверь, как работает история на телефоне", "messages":[
+    {"id":"question","role":"user","text":"Проверь, как работает история на телефоне","streaming":false},
+    {"id":"answer","role":"assistant","text":"Готово. Проверил загрузку истории и переключение между чатами.\n\n- Старые сообщения подгружаются страницами.\n- Черновики сохраняются отдельно для каждого чата.\n\nНа телефоне можно продолжать работу с того же места.","streaming":false,"turn":{"tps":264.0,"model":"gpt-6.3-astra","input_tokens":126274,"output_tokens":456,"cached_input_tokens":120000}}
+  ],"requests":[],"truncated":false
+}

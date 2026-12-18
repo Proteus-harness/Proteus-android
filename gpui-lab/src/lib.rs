@@ -1,9 +1,21 @@
+#[cfg(target_os = "android")]
+extern crate gpui as gpui_kit;
 #[cfg(any(test, target_os = "android"))]
 mod draft;
 #[cfg(any(test, target_os = "android"))]
+mod markup;
+#[cfg(target_os = "android")]
+mod platform;
+mod remote;
+#[cfg(any(test, target_os = "android"))]
 mod session;
 #[cfg(target_os = "android")]
+#[path = "../../branding/shared.rs"]
+mod shared;
+#[cfg(target_os = "android")]
 mod ui;
+#[path = "../../branding/wire.rs"]
+mod wire;
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
@@ -17,10 +29,11 @@ fn android_main(app: android_activity::AndroidApp) {
     );
     jni::install_panic_hook();
     jni::init_platform(&app);
+    let os = platform::Platform::init(&app).expect("Android OS bridge");
     let platform = jni::shared_platform().expect("Android platform initialized");
-    Application::with_platform(platform.into_rc()).run(|cx| {
-        cx.open_window(gpui::WindowOptions::default(), |window, cx| {
-            cx.new(|cx| ui::Chat::new(window, cx))
+    Application::with_platform(platform.into_rc()).run(move |cx| {
+        cx.open_window(gpui::WindowOptions::default(), move |window, cx| {
+            cx.new(|cx| ui::Chat::new(os, window, cx))
         })
         .expect("chat window");
     });
