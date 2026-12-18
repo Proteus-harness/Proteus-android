@@ -14,6 +14,8 @@ data class ClientState(
     val selected: String? = null,
     val thread: ChatState? = null,
     val fresh: Boolean = false,
+    val history: ReadingHistory? = null,
+    val loadingHistory: Boolean = false,
     val draft: String = "",
     val attachments: List<Attachment> = emptyList(),
     val importing: Boolean = false,
@@ -31,6 +33,7 @@ data class ClientState(
     val supportsCreateProject: Boolean = false,
     internal val draftVisit: Long = 0,
 ) {
+    val older get() = if (history == null) thread?.older else history.older
     val online get() = phase == Phase.READY
     val actionable get() = online && fresh && sending == null
     val idle get() = actionable && thread != null && thread.runId == null && thread.requests.isEmpty()
@@ -44,7 +47,7 @@ data class ClientState(
     val canCancel get() = actionable && thread?.runId != null && thread.runId != cancelledRun
 
     internal fun awaitingSnapshot() = copy(
-        fresh = false, thread = thread?.preview(), prompt = null, answers = emptyMap(),
+        fresh = false, history = null, loadingHistory = false, thread = thread?.preview(), prompt = null, answers = emptyMap(),
         optionsStatus = OptionsStatus.IDLE, deferred = null,
     )
 

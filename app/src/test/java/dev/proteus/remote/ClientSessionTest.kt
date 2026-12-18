@@ -27,6 +27,99 @@ class ClientSessionTest {
     private fun ClientSession.picked(kind: PickKind, files: List<PickedFile>) = picked(state.value.draftVisit, kind, files)
     private fun ClientSession.cancelImport() = cancelImport(state.value.draftVisit)
 
+    @Test fun foregroundServiceKeepsTheSameWatchAndStopsWithItsLastOwner() = runTest {
+        val f = fixture()
+        f.app.select("a")
+        runCurrent()
+        val opened = f.host.opened
+        val updates = f.host.updates
+        f.app.keepConnected(true)
+        f.app.stop()
+        updates.send(snapshot("a").copy(runId = "background"))
+        runCurrent()
+        assertEquals("background", f.app.state.value.thread?.runId)
+        f.app.start()
+        runCurrent()
+        assertEquals(opened, f.host.opened)
+        assertSame(updates, f.host.updates)
+        f.app.stop()
+        f.app.keepConnected(false)
+        runCurrent()
+        assertNull(f.host.watching)
+        assertFalse(f.app.state.value.fresh)
+        f.app.start()
+        runCurrent()
+        assertEquals(opened + 1, f.host.opened)
+        assertEquals(1, f.host.activeWatches)
+    }
+
+    @Test fun backgroundLeaseNeverOverridesExplicitDisconnect() = runTest {
+        val f = fixture()
+        f.app.keepConnected(true)
+        f.app.stop()
+        f.app.disconnect()
+        runCurrent()
+        f.app.start()
+        runCurrent()
+        assertEquals(Phase.OFFLINE, f.app.state.value.phase)
+        assertEquals(0, f.host.activeWatches)
+    }
+
+    @Test fun loadingFirstPageDoesNotLoseAMessageThatSlidesOutOfTheTail() = runTest {
+        val f = fixture()
+        val cursor = HistoryCursor(UUID.randomUUID(), UUID.randomUUID(), 1)
+        val tail = snapshot("a").copy(older = cursor, truncated = true,
+            messages = listOf("a1", "a2").map { Message(it, "assistant", it, false) })
+        f.host.latest = tail
+        f.app.select("a")
+        runCurrent()
+        val gate = CompletableDeferred<Unit>()
+        f.host.detailGate = gate
+        f.app.loadOlder()
+        runCurrent()
+        f.host.updates.send(tail.copy(older = cursor.copy(before = 2), messages = tail.messages.drop(1)))
+        runCurrent()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("prev", "a1"), f.app.state.value.history!!.messages.map { it.id })
+        assertFalse(f.app.state.value.loadingHistory)
+    }
+
+    @Test fun pagesSurviveTailChangesButNeverLeakIntoANewVisit() = runTest {
+        val f = fixture()
+        val cursor = HistoryCursor(UUID.randomUUID(), UUID.randomUUID(), 1)
+        val tail = snapshot("a").copy(older = cursor, truncated = true,
+            messages = listOf("a1", "a2").map { Message(it, "assistant", it, false) })
+        f.host.latest = tail
+        f.app.select("a")
+        runCurrent()
+        f.app.loadOlder()
+        f.app.loadOlder()
+        runCurrent()
+        val state = f.app.state
+        assertEquals(1, f.host.calls.count { it == "history" })
+        assertNull(state.value.older)
+        assertEquals("Ранее", state.value.history!!.messages.single().text)
+        f.host.updates.send(tail.copy(older = cursor.copy(before = 2), messages = tail.messages.drop(1)))
+        runCurrent()
+        assertEquals(listOf("prev", "a1"), state.value.history!!.messages.map { it.id })
+        f.host.updates.send(tail)
+        runCurrent()
+        assertEquals(1, state.value.history!!.messages.size)
+        f.app.refresh()
+        runCurrent()
+        assertNull(state.value.history)
+        val gate = CompletableDeferred<Unit>()
+        f.host.detailGate = gate
+        f.app.loadOlder()
+        runCurrent()
+        f.app.select("b")
+        gate.complete(Unit)
+        runCurrent()
+        assertNull(state.value.history)
+        assertFalse(state.value.loadingHistory)
+    }
+
     @Test fun lateDraftInputCannotChangeOrSendANewerVisit() = runTest {
         val f = fixture()
         val app = f.app
@@ -188,6 +281,11 @@ class ClientSessionTest {
                 "create_project" -> {
                     projectRequest = request
                     Reply.read("""{"type":"created","chat":"new-folder"}""")
+                }
+                "history" -> {
+                    detailGate?.await()
+                    Reply.read("""{"type":"history","chat":"a","cursor":${request["cursor"]},"page":{"clipped":false,
+                        "messages":[{"id":"prev","role":"user","text":"Ранее","streaming":false}]}}""")
                 }
                 "tool_detail" -> {
                     detailGate?.await()

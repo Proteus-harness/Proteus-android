@@ -61,6 +61,8 @@ class ClientSession(
     private var connectedScope: CoroutineScope? = null
     private var remote: Remote? = null
     private var visible = false
+    private var serviceActive = false
+    private val connectedOwner get() = visible || serviceActive
     private var enabled = true
     private var invitation: PairTicket? = null
     private val drafts = mutableMapOf<String, MessageDraft>()
@@ -71,6 +73,7 @@ class ClientSession(
     private var picker: PickKind? = null
     private var nextDraftVisit = 0L
     private var optionsJob: Job? = null
+    private var historyJob: Job? = null
     private val recent = RecentChats()
     private var optionsCheckedAt: TimeMark? = null
     private val target = MutableStateFlow(Target(null))
@@ -85,11 +88,23 @@ class ClientSession(
     fun start() {
         if (visible) return
         visible = true
+        if (session?.isActive == true) return
         if (enabled && ui.phase != Phase.FORGETTING) begin()
     }
 
     fun stop() {
         visible = false
+        stopIfUnowned()
+    }
+
+    // A service may retain a foreground-initiated session, never start one.
+    internal fun keepConnected(active: Boolean) {
+        serviceActive = active
+        stopIfUnowned()
+    }
+
+    private fun stopIfUnowned() {
+        if (connectedOwner) return
         if (ui.phase == Phase.FORGETTING) return
         session?.cancel()
         invitation = null
@@ -181,7 +196,7 @@ class ClientSession(
             // Wait for native shutdown before binding the same iroh identity again.
             lifetime.withLock {
                 var backoff = 1_000L
-                while (visible && enabled && isActive) {
+                while (connectedOwner && enabled && isActive) {
                     try {
                         val previousPeer = peer
                         val client = establish() ?: return@withLock
@@ -415,6 +430,7 @@ class ClientSession(
         val prompt = ui.prompt?.takeIf { it in snapshot.requests }
         ui = ui.copy(
             thread = snapshot, fresh = true, prompt = prompt,
+            history = ui.history?.advance(ui.thread, snapshot),
             answers = if (prompt == null) emptyMap() else ui.answers,
             cancelledRun = ui.cancelledRun?.takeIf { it == snapshot.runId },
         )
@@ -430,13 +446,14 @@ class ClientSession(
     fun select(chat: String?) {
         if (ui.phase == Phase.FORGETTING || ui.selected == chat) return
         optionsJob?.cancel()
+        historyJob?.cancel()
         picker = null
         editing.value = null
         val preview = chat?.let(recent::take)
         ui.thread?.let { recent.put(RecentChats.Preview(it.preview(), ui.options, optionsCheckedAt)) }
         optionsCheckedAt = preview?.checkedAt
         ui = (drafts[chat] ?: MessageDraft()).apply(ui.copy(
-            selected = chat, fresh = false, thread = preview?.thread, prompt = null, answers = emptyMap(),
+            selected = chat, fresh = false, history = null, loadingHistory = false, thread = preview?.thread, prompt = null, answers = emptyMap(),
             draftVisit = if (chat == null) 0 else ++nextDraftVisit,
             cancelledRun = null, deferred = null, options = preview?.options.orEmpty(), optionsStatus = OptionsStatus.IDLE,
         ), chat in imports)
@@ -444,7 +461,50 @@ class ClientSession(
         if (chat != null) peer?.let { navigation?.rememberChat(it, chat) }
     }
 
+    fun loadOlder() {
+        val chat = ui.selected ?: return
+        val cursor = ui.older ?: return
+        val client = remote ?: return
+        val live = connectedScope ?: return
+        val destination = target.value
+        if (!ui.online || !ui.fresh || ui.loadingHistory) return
+        // Preserve the sliding tail even before the very first page arrives.
+        val start = ui.thread ?: return
+        ui = ui.copy(loadingHistory = true)
+        historyJob = live.launch {
+            try {
+                val page = withContext(io) { Reply.history(client.call(Request.history(chat, cursor)), chat, cursor) }
+                ensureActive()
+                if (destination != target.value || !ui.fresh) return@launch
+                val prefix = ui.history
+                val loaded = ReadingHistory(
+                    page.messages + prefix?.messages.orEmpty(), page.older,
+                    clipped = page.clipped || prefix?.clipped == true,
+                )
+                if (ui.older == cursor) {
+                    ui = ui.copy(history = loaded)
+                } else if (prefix == null && start.older == cursor) {
+                    // A first request may finish after a new tool displaced
+                    // the previous head. Bridge only a verified overlap.
+                    val latest = ui.thread ?: return@launch
+                    loaded.advance(start, latest)?.let { ui = ui.copy(history = it) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ensureActive()
+                if (error is ServerError && error.code == "unauthorized") throw error
+                if (destination == target.value && ui.older == cursor) {
+                    notice((error as? ServerError)?.description ?: "Не удалось загрузить историю. Попробуйте ещё раз.")
+                }
+            } finally {
+                if (destination == target.value && remote === client && isActive) ui = ui.copy(loadingHistory = false)
+            }
+        }
+    }
+
     fun refresh() {
+        historyJob?.cancel()
         if (!ui.online) return
         optionsJob?.cancel()
         optionsCheckedAt = null

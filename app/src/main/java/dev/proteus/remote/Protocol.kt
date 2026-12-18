@@ -33,7 +33,14 @@ internal data class DirectoryReply(
 data class ChatState(
     val chat: String, val title: String, val runId: String?, val messages: List<Message>,
     val requests: List<Pending>, val truncated: Boolean,
+    val older: HistoryCursor? = null,
 )
+
+data class HistoryCursor(val watch: UUID, val epoch: UUID, val before: Long) {
+    fun sameView(other: HistoryCursor?) = other != null && watch == other.watch && epoch == other.epoch
+}
+
+internal data class HistoryPage(val messages: List<Message>, val older: HistoryCursor?, val clipped: Boolean)
 
 data class Message(
     val id: String, val role: String, val text: String, val streaming: Boolean,
@@ -149,6 +156,15 @@ object Request {
     fun create(project: String? = null) = build("new", true) {
         if (project != null) put("project", UUID.fromString(project).toString())
     }
+    fun history(chat: String, cursor: HistoryCursor) = build("history") {
+        put("chat", chat)
+        put("cursor", buildJsonObject {
+            put("watch", cursor.watch.toString())
+            put("epoch", cursor.epoch.toString())
+            put("before", cursor.before)
+        })
+    }
+
     fun watch(chat: String) = build("watch") { put("chat", chat) }
     fun options(chat: String) = build("options") { put("chat", chat) }
     fun setOption(chat: String, setting: String, value: String) = build("set_option", true) {
@@ -349,30 +365,54 @@ object Reply {
     fun state(obj: JsonObject, chat: String): ChatState = parse {
         expect(obj, "state")
         require(obj.id("chat") == chat)
-        val messages = obj.rows("messages")
-        require(messages.size <= 100)
         ChatState(
             chat, obj.string("title"),
             if (obj.getValue("run_id") == JsonNull) null else obj.id("run_id"),
-            messages.map { row ->
-                Message(
-                    row.id(), row.string("role"), row.string("text"), row.flag("streaming"),
-                    timestampMs = row["timestamp_ms"]?.let { row.numberOrFlag("timestamp_ms").long },
-                    toolName = row["tool_name"]?.let { row.string("tool_name") },
-                    toolStatus = row["tool_status"]?.let { row.string("tool_status") },
-                    toolLayout = (row["tool_layout"] as? JsonObject)?.let(::toolLayout),
-                    turn = (row["turn"] as? JsonObject)?.let { info ->
-                        TurnInfo(
-                            info["tps"]?.let { info.numberOrFlag("tps").double.takeIf { it.isFinite() && it >= 0 } },
-                            info["model"]?.let { info.string("model").takeIf { it.length <= 256 && it.isNotBlank() } },
-                        )
-                    },
-                )
-            },
+            obj.messages(),
             obj.rows("requests").map { request(it) }
                 .also { rows -> require(rows.distinctBy { it.id }.size == rows.size) },
-            obj.flag("truncated"),
+            obj.flag("truncated"), obj.cursor("older"),
         )
+    }
+
+    private fun JsonObject.cursor(key: String) = get(key)?.let {
+        val cursor = it as JsonObject
+        fun uuid(name: String) = UUID.fromString(cursor.id(name)).also { id ->
+            require(id != UUID(0, 0) && id.toString() == cursor.id(name))
+        }
+        HistoryCursor(uuid("watch"), uuid("epoch"), cursor.numberOrFlag("before").long.also { n -> require(n > 0) })
+    }
+
+    internal fun history(obj: JsonObject, chat: String, cursor: HistoryCursor): HistoryPage = parse {
+        expect(obj, "history")
+        require(obj.id("chat") == chat && obj.cursor("cursor") == cursor)
+        val page = obj.getValue("page") as JsonObject
+        val next = page.cursor("older")
+        require(next == null || cursor.sameView(next) && next.before < cursor.before)
+        val messages = page.messages()
+        require(messages.size <= cursor.before - (next?.before ?: 0L))
+        require(messages.distinctBy { it.id }.size == messages.size)
+        HistoryPage(messages, next, page.flag("clipped"))
+    }
+
+    private fun JsonObject.messages(): List<Message> {
+        val messages = rows("messages")
+        require(messages.size <= 100)
+        return messages.map { row ->
+            Message(
+                row.id(), row.string("role"), row.string("text"), row.flag("streaming"),
+                timestampMs = row["timestamp_ms"]?.let { row.numberOrFlag("timestamp_ms").long },
+                toolName = row["tool_name"]?.let { row.string("tool_name") },
+                toolStatus = row["tool_status"]?.let { row.string("tool_status") },
+                toolLayout = (row["tool_layout"] as? JsonObject)?.let(::toolLayout),
+                turn = (row["turn"] as? JsonObject)?.let { info ->
+                    TurnInfo(
+                        info["tps"]?.let { info.numberOrFlag("tps").double.takeIf { it.isFinite() && it >= 0 } },
+                        info["model"]?.let { info.string("model").takeIf { it.length <= 256 && it.isNotBlank() } },
+                    )
+                },
+            )
+        }
     }
 
     private fun JsonObject.secret() = listOf("secret", "is_secret").any { containsKey(it) && flag(it) }

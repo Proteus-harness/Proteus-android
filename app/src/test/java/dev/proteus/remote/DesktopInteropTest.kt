@@ -46,6 +46,12 @@ class DesktopInteropTest {
                 try {
                     val idle = events.receive()
                     check(idle.runId == null && idle.requests.isEmpty())
+                    val cursor = checkNotNull(idle.older)
+                    val older = Reply.history(remote.call(Request.history(chat, cursor)), chat, cursor)
+                    check(older.messages.size == 100 && !older.clipped)
+                    val first = checkNotNull(older.older)
+                    val start = Reply.history(remote.call(Request.history(chat, first)), chat, first)
+                    check(start.older == null && start.messages.single().text == "Начало чата")
                     val watchId = UUID(0L, 15L).toString()
                     val result = remote.call(Request.toolDetail(chat, watchId, "row-5"))
                     check(Reply.toolDetail(result, chat, watchId, "row-5") == ToolDetail("echo demo", "demo", false))

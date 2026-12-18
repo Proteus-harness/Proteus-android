@@ -57,7 +57,7 @@ internal class RecentChats(
 }
 
 internal fun ChatState.preview() = copy(
-    requests = emptyList(), runId = null,
+    requests = emptyList(), runId = null, older = null,
     messages = if (messages.none { it.streaming }) messages
     else messages.map { if (it.streaming) it.copy(streaming = false) else it },
 )

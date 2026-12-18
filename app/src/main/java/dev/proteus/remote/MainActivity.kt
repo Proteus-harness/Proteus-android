@@ -1,12 +1,10 @@
 package dev.proteus.remote
 
-import android.app.Application
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -24,34 +22,25 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewModelScope
-
-class RemoteModel(application: Application) : AndroidViewModel(application) {
-    val client = ClientSession(
-        viewModelScope, IdentityVault(application), IrohConnector,
-        Build.MODEL.trim().take(48).ifEmpty { "Android" },
-    )
-}
 
 class MainActivity : ComponentActivity() {
-    private val model: RemoteModel by viewModels()
+    private val link get() = (application as ProteusApplication).link
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
-        setContent { Proteus(model.client) }
+        setContent { Proteus(link.client) }
     }
 
     override fun onStart() {
         super.onStart()
-        model.client.start()
+        link.open(this)
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations) model.client.stop()
+        link.close(this, isChangingConfigurations)
         super.onStop()
     }
 }

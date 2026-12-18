@@ -55,7 +55,7 @@ fun ThreadScreen(ui: ClientState, client: ClientSession) {
                         EmptyState("Новая задача", "Напишите, что нужно сделать в этом проекте.")
                     }
                 } else {
-                    Transcript(thread, ui.online && ui.fresh, client)
+                    Transcript(thread, ui, client)
                 }
             }
             if (thread.requests.isNotEmpty() && ui.online && ui.fresh) {
@@ -74,26 +74,48 @@ fun ThreadScreen(ui: ClientState, client: ClientSession) {
 }
 
 @Composable
-private fun BoxScope.Transcript(thread: ChatState, live: Boolean, client: ClientSession) {
+private fun BoxScope.Transcript(thread: ChatState, ui: ClientState, client: ClientSession) {
+    val live = ui.online && ui.fresh
+    val prefix = ui.history
+    val messages = remember(thread.messages, prefix) { prefix?.let { it.messages + thread.messages } ?: thread.messages }
+    val earlier = ui.older != null
+    val clipped = prefix?.clipped ?: (thread.truncated && thread.older == null)
     val prefs = LocalAppSettings.current
     val follow = prefs.autoScroll
     val zone = ZoneId.systemDefault()
-    val stamps = remember(thread.messages, prefs.showTimestamps, zone) {
-        if (prefs.showTimestamps) threadTimestamps(thread.messages, zone) else emptyMap()
+    val stamps = remember(messages, prefs.showTimestamps, zone) {
+        if (prefs.showTimestamps) threadTimestamps(messages, zone) else emptyMap()
     }
     val completeTail = live && thread.runId == null && thread.requests.isEmpty()
-    val rows = remember(thread.messages, prefs.tools, completeTail) {
-        threadRows(thread.messages, prefs.tools, completeTail)
+    val rows = remember(messages, prefs.tools, completeTail) {
+        threadRows(messages, prefs.tools, completeTail)
     }
-    val end = rows.lastIndex + if (thread.truncated) 1 else 0
+    val end = (rows.lastIndex + if (earlier || clipped) 1 else 0).coerceAtLeast(0)
     val state = rememberLazyListState(end)
     val scope = rememberCoroutineScope()
     val details = remember(thread.chat) { CallDetails() }
+    // Anchor the first message, not the paging button. LazyColumn keeps
+    // stable keys when the reader moves elsewhere while the RPC is pending.
+    var priorStart by remember(thread.chat) { mutableStateOf(prefix?.older) }
+    var priorSize by remember(thread.chat) { mutableIntStateOf(prefix?.messages?.size ?: 0) }
+    LaunchedEffect(prefix) {
+        val was = priorSize
+        val prepended = was == 0 || priorStart != prefix?.older
+        priorStart = prefix?.older
+        priorSize = prefix?.messages?.size ?: 0
+        if (prepended && prefix != null && prefix.messages.size > was &&
+            state.firstVisibleItemIndex == 0 && !state.isScrollInProgress) {
+            val added = prefix.messages.size - was
+            val first = messages.getOrNull(added)?.id
+            val anchor = rows.indexOfFirst { row -> row.message?.id == first || row.steps.any { it.id == first } }
+            if (anchor > 0) state.scrollToItem((anchor - 1 + if (earlier || clipped) 1 else 0).coerceAtLeast(0))
+        }
+    }
     val showJump by remember(state) { derivedStateOf { state.canScrollForward } }
     // Lay out from the top. Disclosure and async preview sizes then move only
     // the rows below the tapped header. Follow actual message changes when
     // the reader was already at the end, never a local remeasurement.
-    DisposableEffect(thread.messages, end, follow) {
+    DisposableEffect(thread.messages, follow) {
         if (follow && !state.canScrollForward && !state.isScrollInProgress) {
             state.requestScrollToItem(end)
         }
@@ -104,7 +126,13 @@ private fun BoxScope.Transcript(thread: ChatState, live: Boolean, client: Client
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.Top,
     ) {
-        if (thread.truncated) item("truncated") { Truncated() }
+        if (earlier || clipped) item("truncated") {
+            if (earlier) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                TextButton(onClick = client::loadOlder, enabled = live && !ui.loadingHistory, shape = ProteusShape.control) {
+                    Text(if (ui.loadingHistory) "Загружаем…" else "Показать предыдущие сообщения")
+                }
+            } else Truncated()
+        }
         items(rows, key = { it.key }, contentType = { it.message?.role }) { row ->
             val message = row.message
             if (message == null) {
