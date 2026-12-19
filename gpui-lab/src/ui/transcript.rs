@@ -6,30 +6,109 @@ use crate::{
     markup::{self, Block},
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
 use wire::{Message, Role};
 fn key(id: &str, block: usize) -> usize {
     let mut h = DefaultHasher::new();
     (id, block).hash(&mut h);
     h.finish() as usize
 }
+// A retained child owns both the pulse and the seconds. Its timer does not
+// rebuild the transcript (or parse markdown) on static, silent turns.
+pub(super) struct Activity {
+    since: Instant,
+    pub(super) animate: bool,
+    tick: Option<Task<()>>,
+}
+impl Render for Activity {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let elapsed = self.since.elapsed();
+        if self.tick.is_none() {
+            let wait = Duration::from_secs(elapsed.as_secs() + 1) - elapsed;
+            self.tick = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.tick = None;
+                    cx.notify();
+                });
+            }));
+        }
+        let caption = small().text_size(px(14.)).child("Думаю");
+        let caption = if self.animate && !cx.reduce_motion() {
+            caption
+                .with_animation(
+                    "thinking",
+                    Animation::new(Duration::from_millis(1200))
+                        .repeat()
+                        .with_max_fps(24.),
+                    |d, t| d.opacity(0.65 + (t * std::f32::consts::PI).sin() * 0.35),
+                )
+                .into_any_element()
+        } else {
+            caption.into_any_element()
+        };
+        row()
+            .gap(px(8.))
+            .child(caption)
+            .child(small().child(format!("{} с", elapsed.as_secs())))
+    }
+}
+
 type Anchor = Option<(String, Pixels)>;
 impl Chat {
+    pub(super) fn preload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.ready || self.panel.is_some() || self.selected.is_some() {
+            return;
+        }
+        let Some(cursor) = self.thread.previous().filter(|c| self.pager.automatic(*c)) else {
+            return;
+        };
+        let at = self.list.logical_scroll_top();
+        // A single row can be a 96 KiB response. Don't traverse earlier
+        // fragments just because its row index is small.
+        if at.item_ix <= 3 && at.offset_in_item < px(220.) {
+            self.load_earlier(cursor, w, cx);
+        }
+    }
+    pub(super) fn jump_latest(&self) {
+        if self.look.autoscroll {
+            self.list.set_follow_mode(FollowMode::Tail);
+        } else {
+            self.list.set_follow_mode(FollowMode::Normal);
+            self.list.scroll_to_end();
+        }
+    }
     pub(super) fn anchor(&self) -> Anchor {
         let at = self.list.logical_scroll_top();
         let item = self.items.get(at.item_ix)?;
-        if matches!(item, Row::Earlier) {
-            return None;
-        }
-        Some((item.key(&self.thread).to_owned(), at.offset_in_item))
+        // Anchor content, not the movable load-more control. A page may be
+        // several screens high, or it may contain no displayable rows.
+        let (item, offset) = if matches!(item, Row::Earlier) {
+            (self.items.get(at.item_ix + 1)?, px(0.))
+        } else {
+            (item, at.offset_in_item)
+        };
+        Some((item.key(&self.thread).to_owned(), offset))
     }
-    pub(super) fn replace(&mut self, state: wire::State, reset: bool) {
+    pub(super) fn replace(&mut self, state: wire::State, reset: bool, cx: &mut Context<Self>) {
         let anchor = (!reset && !self.list.is_following_tail())
             .then(|| self.anchor())
             .flatten();
+        let new_run = reset || self.thread.tail.run_id != state.run_id;
         self.thread.replace(state);
+        if !self.thread.thinking() {
+            self.thinking = None;
+        } else if new_run || self.thinking.is_none() {
+            let animate = self.look.animations;
+            self.thinking = Some(cx.new(|_| Activity {
+                since: Instant::now(),
+                animate,
+                tick: None,
+            }));
+        }
         self.refresh_rows(anchor, false);
         if reset {
-            self.list.set_follow_mode(FollowMode::Tail);
+            self.jump_latest();
         }
     }
     pub(super) fn refresh_rows(&mut self, anchor: Anchor, prepend: bool) {
@@ -40,12 +119,12 @@ impl Chat {
             let at = size.min(old);
             self.list.splice(at..old, size - at);
         }
-        self.list.remeasure();
+        self.list.remeasure_items(0..size);
         if prepend {
             self.list.pause_following_tail();
         }
         if let Some((id, offset)) = anchor
-            && let Some(n) = self.items.iter().position(|i| i.key(&self.thread) == id)
+            && let Some(n) = self.thread.find_row(&self.items, &id)
         {
             self.list.scroll_to(ListOffset {
                 item_ix: n,
@@ -61,7 +140,28 @@ impl Chat {
     pub(super) fn transcript(&self, cx: &Context<Self>) -> AnyElement {
         list(
             self.list.clone(),
-            cx.processor(|chat, i, _, cx| chat.render_row(i, cx)),
+            cx.processor(|chat, i, w, cx| {
+                // The leading overdraw also mounts Earlier on a short initial
+                // viewport and after a page of hidden/collapsed rows. No
+                // gesture is required when the list cannot yet scroll.
+                if i == 0
+                    && chat.ready
+                    && chat.panel.is_none()
+                    && chat.selected.is_none()
+                    && let Some(cursor) =
+                        chat.thread.previous().filter(|c| chat.pager.automatic(*c))
+                {
+                    let view = cx.weak_entity();
+                    w.defer(cx, move |w, cx| {
+                        let _ = view.update(cx, |chat, cx| {
+                            if chat.thread.previous() == Some(cursor) {
+                                chat.preload(w, cx);
+                            }
+                        });
+                    });
+                }
+                chat.render_row(i, cx)
+            }),
         )
         .flex_1()
         .min_h_0()
@@ -71,111 +171,80 @@ impl Chat {
     fn render_row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
         let item = &self.items[i];
         let mut body = col()
+            .text_size(px(self.look.text_size as f32))
+            .line_height(px(self.look.text_size as f32 * 1.5))
             .w_full()
             .px(px(15.))
             .pt(px(if i == 0 { 25. } else { 12. }))
             .pb(px(10.));
-        let end = match item {
-            Row::Earlier => {
-                let mut top = col().items_center();
-                if let Some(cursor) = self.thread.older {
-                    top = top.child(
-                        action(
-                            "older",
-                            if self.loading {
-                                "Загрузка…"
+        let end =
+            match item {
+                Row::Earlier => {
+                    let mut top = col().items_center();
+                    if let Some(cursor) = self.thread.previous() {
+                        let label = if self.pager.loading.is_some() {
+                            "Загрузка…"
+                        } else if self.pager.failed == Some(cursor) {
+                            if self.pager.stale {
+                                "История изменилась · Обновить"
                             } else {
-                                "Загрузить предыдущие сообщения"
-                            },
-                        )
-                        .bg(rgb(SURFACE))
-                        .text_size(px(14.))
-                        .on_click(cx.listener(move |chat, _, w, cx| {
-                            if chat.thread.older == Some(cursor) {
-                                chat.query(Query::History(cursor), w, cx);
+                                "Повторить загрузку"
                             }
-                        })),
-                    );
+                        } else if cursor.text_end.is_some() {
+                            "Загрузить начало сообщения"
+                        } else {
+                            "Загрузить предыдущие сообщения"
+                        };
+                        top = top.child(
+                            action("older", label)
+                                .bg(rgb(SURFACE))
+                                .rounded(self.corners() * 0.5)
+                                .text_size(px(14.))
+                                .on_click(cx.listener(move |chat, _, w, cx| {
+                                    chat.pager.scrolled();
+                                    chat.load_earlier(cursor, w, cx);
+                                })),
+                        );
+                    }
+                    if self.thread.clipped {
+                        top = top.child(small().child("Часть истории доступна только на ПК"));
+                    }
+                    return body.child(top).into_any_element();
                 }
-                if self.thread.clipped {
-                    top = top.child(small().child("Часть истории доступна только на ПК"));
+                Row::Activity => {
+                    return body.children(self.thinking.clone()).into_any_element();
                 }
-                return body.child(top).into_any_element();
-            }
-            Row::Activity => {
-                return body
-                    .child(
-                        small().child("Думаю").with_animation(
-                            "thinking",
-                            Animation::new(Duration::from_millis(1200))
-                                .repeat()
-                                .with_max_fps(24.),
-                            |d, t| d.opacity(0.55 + (t * std::f32::consts::PI).sin() * 0.45),
-                        ),
-                    )
-                    .into_any_element();
-            }
-            Row::Tools(r) => {
-                body = body.child(self.tools(r.clone(), cx));
-                r.end - 1
-            }
-            Row::Message(n) => {
-                let m = &self.thread.rows[*n];
-                let k = key(&m.id, 0);
-                body = match m.role {
-                    Role::User => body.pb(px(20.)).child(
-                        row().justify_end().child(
-                            shared::user_surface(
-                                ("bubble", k).into(),
-                                rgb(FIELD).into(),
-                                rgb(INK).into(),
-                                self.corners(),
-                            )
-                            .child(self.selectable(
-                                k,
-                                &m.text,
-                                vec![],
-                                cx,
-                            )),
-                        ),
-                    ),
-                    Role::Assistant => body.child(self.answer(m, cx)),
-                    _ => body.child(small().child(self.selectable(k, &m.text, vec![], cx))),
-                };
-                *n
-            }
-        };
+                Row::Tools(r) => {
+                    body = body.child(self.tools(r.clone(), cx));
+                    r.end - 1
+                }
+                Row::Message(n) => {
+                    let m = &self.thread.rows[*n];
+                    let k = key(&m.id, 0);
+                    body =
+                        match m.role {
+                            Role::User => {
+                                body.pb(px(20.)).child(
+                                    row().justify_end().child(
+                                        shared::user_surface(
+                                            ("bubble", k).into(),
+                                            rgb(FIELD).into(),
+                                            rgb(INK).into(),
+                                            self.corners(),
+                                        )
+                                        .child(self.selectable(k, &m.text, vec![], cx)),
+                                    ),
+                                )
+                            }
+                            Role::Assistant => body.child(self.answer(m, cx)),
+                            _ => body.child(small().child(self.selectable(k, &m.text, vec![], cx))),
+                        };
+                    *n
+                }
+            };
         let message = &self.thread.rows[end];
         if let Some(t) = &message.turn {
-            let stamp = message
-                .timestamp_ms
-                .and_then(chrono::DateTime::from_timestamp_millis)
-                .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string());
-            let mut labels = stamp.into_iter().collect::<Vec<_>>();
-            if self.look.show_tps
-                && let Some(rate) = t.tps
-            {
-                labels.push(shared::speed(rate));
-            }
-            if self.look.show_model && !t.model.is_empty() {
-                labels.push(t.model.clone());
-            }
-            if self.look.show_tokens {
-                if let Some(n) = t.input_tokens {
-                    labels.push(format!("Вход {n}"));
-                }
-                if let Some(n) = t.output_tokens {
-                    labels.push(format!("Выход {n}"));
-                }
-            }
-            if self.look.show_cache
-                && let Some(v) = t
-                    .cached_input_tokens
-                    .zip(t.input_tokens)
-                    .and_then(|(h, n)| shared::cache_hit(h, n))
-            {
-                labels.push(v);
-            }
+            let caption = self.look.caption(message.timestamp_ms, t);
             let id = message.id.clone();
             let k = key(&id, usize::MAX);
             body = body.child(
@@ -198,7 +267,7 @@ impl Chat {
                                 }
                             })),
                     )
-                    .child(small().flex_1().min_w_0().child(labels.join("  ·  "))),
+                    .child(small().flex_1().min_w_0().child(caption)),
             );
         }
         body.into_any_element()
@@ -238,8 +307,8 @@ impl Chat {
                 chat.list.remeasure();
                 cx.notify();
             }));
-        let mut chain = col().child(header);
-        if !open {
+        let mut chain = col().when(self.look.compact_tools, |d| d.child(header));
+        if self.look.compact_tools && !open {
             return chain;
         }
         for m in rows {

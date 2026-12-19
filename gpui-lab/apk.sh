@@ -23,8 +23,19 @@ if [[ ! -f $jar ]]; then
     mv "$work/zxing.jar" "$jar"
 fi
 echo "$sha  $jar" | sha256sum --check --status
+# Keep the locked IME bridge, but use gpui-mobile's process-lived host. A
+# NativeActivity would spawn a second GPUI app on a different native thread.
+python3 - "$gp/src/android/java/dev/gpui/mobile/GpuiInputActivity.java" "$work/GpuiInputActivity.java" <<'PYTHON'
+from pathlib import Path
+import sys
+src = Path(sys.argv[1]).read_text()
+if src.count('extends NativeActivity') != 1:
+    raise SystemExit('Check gpui-mobile Activity superclass before updating')
+Path(sys.argv[2]).write_text('// Proteus: attach the IME to a host-owned surface.\n' +
+    src.replace('extends NativeActivity', 'extends android.app.Activity'))
+PYTHON
 javac -encoding UTF-8 --release 11 -classpath "$android:$jar" -d "$work/classes" \
-    "$gp/src/android/java/dev/gpui/mobile/GpuiInputActivity.java" \
+    "$work/GpuiInputActivity.java" \
     "$gp/src/android/java/dev/gpui/mobile/GpuiPlatformView.java" \
     "$gp/src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java" LabActivity.java Platform.java
 "$tools/d8" --lib "$android" --min-api 29 --release --output "$work/dex" "$jar" "$work"/classes/dev/gpui/mobile/*.class "$work"/classes/dev/proteus/gpuilab/*.class

@@ -3,6 +3,8 @@ impl Chat {
     pub(super) fn input(&self) -> &Draft {
         if self.panel == Some(Panel::Request) {
             &self.request_draft
+        } else if self.show_search {
+            &self.search
         } else {
             &self.editor
         }
@@ -10,6 +12,8 @@ impl Chat {
     fn input_mut(&mut self) -> &mut Draft {
         if self.panel == Some(Panel::Request) {
             &mut self.request_draft
+        } else if self.show_search {
+            &mut self.search
         } else {
             &mut self.editor
         }
@@ -23,7 +27,7 @@ impl Chat {
             && (self.attachment.is_some() || !self.editor.text.trim().is_empty())
     }
     fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.panel == Some(Panel::Request) {
+        if self.panel.is_some() {
             self.root.focus(w, cx);
             return;
         }
@@ -42,13 +46,15 @@ impl Chat {
     pub(super) fn field(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
         let focused = self.focus.is_focused(w);
         let empty = self.input().text.is_empty();
+        let label = if self.show_search {
+            "Поиск Model"
+        } else if self.panel == Some(Panel::Request) {
+            "Свой ответ"
+        } else {
+            "Сообщение для Proteus"
+        };
         let styled = StyledText::new(if empty {
-            if self.panel == Some(Panel::Request) {
-                "Свой ответ"
-            } else {
-                "Сообщение для Proteus"
-            }
-            .to_string()
+            label.to_owned()
         } else {
             self.input().text.clone()
         });
@@ -83,8 +89,8 @@ impl Chat {
         div()
             .id("draft")
             .track_focus(&self.focus)
-            .aria_label("Сообщение для Proteus")
-            .px(px(14.))
+            .aria_label(label)
+            .px(px(9.))
             .pt(px(10.))
             .pb(px(4.))
             .min_h(px(42.))
@@ -94,7 +100,7 @@ impl Chat {
                     .id("draft-scroll")
                     .track_scroll(&self.field_scroll)
                     .overflow_y_scroll()
-                    .max_h(px(90.))
+                    .max_h(px(if self.show_search { 24. } else { 90. }))
                     .child(editor),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
@@ -143,122 +149,74 @@ impl Chat {
     pub(super) fn composer(&self, w: &Window, cx: &Context<Self>) -> Div {
         let busy = self.thread.busy();
         let ready = self.can_send();
-        let label = if self.demo {
-            "gpt-6.3-astra · persistent".to_owned()
-        } else {
-            self.thread.caption()
-        };
         let scale = self.look.scale;
-        let latest = self.thread.last_turn();
-        let mut dock = row()
-            .h(px(39. * scale))
-            .gap(px(7.))
-            .px(px(10.))
-            .text_size(px(14. * scale));
         let question = self.thread.tail.requests.first();
-        if let Some(question) = question {
+        let action = if let Some(question) = question {
             let caption = match question {
                 wire::Prompt::Approval { .. } => "Подтвердите действие",
                 wire::Prompt::Input { .. } => "Ответьте на вопрос",
                 wire::Prompt::Desktop { .. } => "Продолжите на ПК",
             };
-            dock = dock.child(
+            Some(
                 action("request", caption)
                     .text_color(rgb(BLUE))
-                    .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Request, w, cx))),
-            );
-        } else if self.pending {
-            dock = dock.child(small().child(if self.pending_send {
-                "Отправляю…"
-            } else {
-                "Ожидаю подтверждения…"
-            }));
+                    .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Request, w, cx)))
+                    .into_any_element(),
+            )
+        } else if self.pending_send {
+            Some(small().child("Отправляю…").into_any_element())
         } else if busy && ready {
-            // Android keyboards often have only a newline action. Keep one
-            // Stop in the editor and an explicit, tappable queue action above.
-            dock = dock.child(
+            // A soft IME may have only a newline action. Keep Stop in the
+            // controls, not a second send icon or a duplicate activity label.
+            Some(
                 action("enqueue", "В очередь")
                     .text_color(rgb(BLUE))
-                    .on_click(cx.listener(|chat, _, w, cx| chat.send(w, cx))),
-            );
-        } else if busy {
-            dock = dock.child(small().child("В работе"));
-        }
-        if let Some(info) = latest.filter(|_| question.is_none() && !self.pending) {
-            if let Some(cache) = info
-                .cached_input_tokens
-                .zip(info.input_tokens)
-                .and_then(|(hit, input)| shared::cache_hit(hit, input))
-            {
-                dock = dock.child(
-                    button("usage", "Объём последнего ответа")
-                        .gap(px(6.))
-                        .child(icon("chart-column", 15., QUIET))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(cache.replace("Cache hit ", "")),
-                        )
-                        .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Metrics, w, cx))),
-                );
-            } else if info.output_tokens.is_some() || !info.model.is_empty() {
-                dock = dock.child(
-                    button("usage", "Объём")
-                        .gap(px(6.))
-                        .child(icon("chart-column", 15., QUIET))
-                        .child("Объём")
-                        .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Metrics, w, cx))),
-                );
-            }
-            dock = dock.child(div().flex_1());
-            if self.look.show_tps
-                && let Some(rate) = info.tps
-            {
-                dock = dock.child(div().flex_none().child(format!("{rate:.0} TPS")));
-            }
-        }
+                    .on_click(cx.listener(|chat, _, w, cx| chat.send(w, cx)))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let has_dock = self.dragging.is_some() || action.is_some() || self.has_widgets(Lane::Dock);
+        let dock = shared::activity_strip()
+            .relative()
+            .min_h(px(40.))
+            .child(self.lane_bounds(Lane::Dock))
+            .children(self.badges(Lane::Dock, false, cx))
+            .child(div().flex_1())
+            .children(self.badges(Lane::Dock, true, cx))
+            .when_some(action, |d, a| {
+                d.child(row().w_full().justify_end().child(a))
+            });
         let controls = row()
-            .px(px(1.))
-            .h(px(43. * scale))
+            .relative()
+            .w_full()
+            .min_w_0()
+            .min_h(px(36.))
+            .mx_0()
             .gap(px(2.))
+            .child(self.lane_bounds(Lane::Controls))
             .child(
                 button("attach", "Вложения и буфер обмена")
-                    .child(icon("plus", 17. * scale, INK))
+                    .min_w(px(30.))
+                    .min_h(px(36.))
+                    .child(icon("plus", 16. * scale, INK))
                     .when(!self.demo, |d| {
                         d.on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Attach, w, cx)))
                     }),
             )
-            .child(
-                row()
-                    .id("model")
-                    .aria_label("Модель и рассуждения")
-                    .min_w_0()
-                    .h_full()
-                    .gap(px(4.))
-                    .text_size(px(14. * scale))
-                    .rounded(px(7.))
-                    .px(px(4.))
-                    .child(div().min_w_0().truncate().child(label))
-                    .when(self.thread.deferred.is_some(), |d| d.text_color(rgb(BLUE)))
-                    .when(!self.demo, |d| {
-                        d.active(|d| d.bg(rgb(EDGE)))
-                            .on_click(cx.listener(|chat, _, w, cx| {
-                                chat.open(Panel::Models, w, cx);
-                                if chat.thread.settings.is_empty() {
-                                    chat.query(Query::Options, w, cx);
-                                }
-                            }))
-                    }),
-            )
+            .children(self.badges(Lane::Controls, false, cx))
             .child(div().flex_1())
+            .children(self.badges(Lane::Controls, true, cx))
             .when(busy, |el| {
                 el.child(
                     button("stop", "Остановить")
+                        .min_w(px(30.))
+                        .min_h(px(36.))
                         .child(
                             row()
-                                .size(px(26. * scale))
-                                .rounded(px(7.))
+                                .size(px(24. * scale))
+                                .rounded(self.corners() * 0.5)
                                 .justify_center()
                                 .bg(rgb(0x673a3a))
                                 .child(icon("square", 15. * scale, RED)),
@@ -273,10 +231,12 @@ impl Chat {
             .when(!busy, |el| {
                 el.child(
                     button("send", "Отправить")
+                        .min_w(px(30.))
+                        .min_h(px(36.))
                         .child(
                             row()
-                                .size(px(26. * scale))
-                                .rounded(px(7.))
+                                .size(px(24. * scale))
+                                .rounded(self.corners() * 0.5)
                                 .justify_center()
                                 .bg(rgb(if ready { PRIMARY } else { EDGE }))
                                 .child(icon(
@@ -288,8 +248,9 @@ impl Chat {
                         .on_click(cx.listener(|chat, _, w, cx| chat.send(w, cx))),
                 )
             });
-        let input = col()
-            .w_full()
+        let input = shared::input_body()
+            .gap_0()
+            .py_1()
             .when_some(self.attachment.as_ref(), |d, file| {
                 d.child(
                     row()
@@ -312,13 +273,20 @@ impl Chat {
                     body.child(
                         div()
                             .text_color(rgb(QUIET))
-                            .px(px(14.))
-                            .pt(px(12.))
+                            .px(px(9.))
+                            .pt(px(10.))
                             .min_h(px(42.))
                             .child("Сообщение для Proteus"),
                     )
-                } else if self.panel == Some(Panel::Request) {
-                    body.child(div().h(px(42.)))
+                } else if self.panel == Some(Panel::Request) || self.show_search {
+                    body.child(
+                        div()
+                            .h(px(42.))
+                            .px(px(9.))
+                            .pt(px(10.))
+                            .truncate()
+                            .child(self.editor.text.clone()),
+                    )
                 } else {
                     body.child(self.field(w, cx))
                 }
@@ -329,14 +297,11 @@ impl Chat {
         col()
             .flex_none()
             .px(px(12.))
-            .when(
-                latest.is_some() || busy || self.pending || !self.thread.tail.requests.is_empty(),
-                |el| {
-                    el.child(
-                        shared::dock(bg.blend(field.opacity(1. / 3.)), self.corners()).child(dock),
-                    )
-                },
-            )
+            .text_size(px(self.look.text_size as f32))
+            .line_height(px(self.look.text_size as f32 * 1.5))
+            .when(has_dock, |el| {
+                el.child(shared::dock(shared::dock_color(bg, field), self.corners()).child(dock))
+            })
             .child(shared::writing_surface(field, self.corners()).child(input))
     }
 }

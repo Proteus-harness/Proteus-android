@@ -194,6 +194,7 @@ impl Chat {
         self.sessions.clear();
         self.active = None;
         self.thread = Thread::default();
+        self.thinking = None;
         self.request_draft = Draft::default();
         self.question = 0;
         self.items.clear();
@@ -237,7 +238,9 @@ impl Chat {
         self.pending = false;
         self.pending_send = false;
         self.ready = false;
+        self.thinking = None;
         self.loading = false;
+        self.pager = Pager::default();
         self.thread.deferred = None;
         self.watching = None;
         self.picking = false;
@@ -282,6 +285,7 @@ impl Chat {
         self.ready = false;
         self.visit += 1;
         self.thread = Thread::default();
+        self.thinking = None;
         self.request_draft = Draft::default();
         self.question = 0;
         self.items.clear();
@@ -289,6 +293,7 @@ impl Chat {
         self.list.set_follow_mode(FollowMode::Tail);
         self.watch = None;
         self.loading = false;
+        self.pager = Pager::default();
         self.copied = None;
         let visit = self.visit;
         let (tx, rx) = async_channel::bounded(2);
@@ -339,7 +344,7 @@ impl Chat {
                                     summary.running = state.run_id.is_some();
                                     summary.pending = state.requests.len();
                                 }
-                                chat.replace(state, reset);
+                                chat.replace(state, reset, cx);
                                 chat.ready = true;
                                 chat.retry = 0;
                                 chat.apply_deferred(w, cx);
@@ -370,12 +375,48 @@ impl Chat {
             self.query(Query::Do(Action::Set(id, value)), w, cx);
         }
     }
+    pub(super) fn load_earlier(
+        &mut self,
+        cursor: wire::HistoryCursor,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ready || self.thread.previous() != Some(cursor) || self.pager.loading.is_some() {
+            return;
+        }
+        if self.pager.failed == Some(cursor) && self.pager.stale {
+            // Replaying the same stale cursor can never work. Renew just this
+            // watch on an explicit tap, preserving the editor and its upload.
+            if !self.pending
+                && !self.picking
+                && let Some(id) = self.active.clone()
+            {
+                self.ready = false;
+                self.select(id, w, cx);
+            }
+        } else {
+            self.query(Query::History(cursor), w, cx);
+        }
+    }
     pub(super) fn query(&mut self, q: Query, w: &mut Window, cx: &mut Context<Self>) {
         let Some(link) = self.link.clone() else {
             return;
         };
         let write = matches!(q, Query::Do(_));
-        if write {
+        // A speculative page owns a single independent read slot. It must
+        // never swallow a tap on the model picker or clear a send error.
+        let history = if let Query::History(cursor) = &q {
+            Some(*cursor)
+        } else {
+            None
+        };
+        if let Some(cursor) = history {
+            if self.pager.loading.is_some() || !self.ready || self.thread.previous() != Some(cursor)
+            {
+                return;
+            }
+            self.pager.begin(cursor);
+        } else if write {
             if self.pending
                 || (!self.ready && !matches!(q, Query::Do(Action::New(_) | Action::Forget)))
             {
@@ -391,7 +432,9 @@ impl Chat {
         }
         let id = self.active.clone().unwrap_or_default();
         let visit = self.visit;
-        self.notice = None;
+        if history.is_none() {
+            self.notice = None;
+        }
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let (q, result) = cx
@@ -405,7 +448,12 @@ impl Chat {
                 if visit != chat.visit {
                     return;
                 }
-                if write {
+                if let Some(cursor) = history {
+                    if !chat.pager.finish(cursor, chat.thread.previous()) {
+                        cx.notify();
+                        return;
+                    }
+                } else if write {
                     chat.pending = false;
                     chat.pending_send = false;
                 } else {
@@ -423,7 +471,8 @@ impl Chat {
                         if chat.thread.prepend(cursor, page) {
                             chat.refresh_rows(anchor, true);
                         } else {
-                            chat.notice = Some("История изменилась. Загрузите снова.");
+                            chat.pager.failed = Some(cursor);
+                            chat.pager.stale = true;
                         }
                     }
                     Ok(Reply::ToolDetail {
@@ -449,7 +498,7 @@ impl Chat {
                             }
                             chat.attachment = None;
                             chat.unconfirmed = false;
-                            chat.list.set_follow_mode(FollowMode::Tail);
+                            chat.jump_latest();
                         }
                         _ => {}
                     },
@@ -462,7 +511,12 @@ impl Chat {
                             chat.lost(e, w, cx);
                             return;
                         }
-                        chat.notice = Some(e.label());
+                        if let Some(cursor) = history {
+                            chat.pager.failed = Some(cursor);
+                            chat.pager.stale = e == Failure::Stale;
+                        } else {
+                            chat.notice = Some(e.label());
+                        }
                     }
                     _ => unreachable!(),
                 }

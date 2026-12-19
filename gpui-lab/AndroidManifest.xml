@@ -1,12 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.proteus.gpuilab" android:versionCode="3" android:versionName="0.2.1">
+    package="dev.proteus.gpuilab" android:versionCode="4" android:versionName="0.2.2">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00401000" android:required="true" />
     <application android:label="Proteus Lab" android:allowBackup="false" android:extractNativeLibs="true"
         android:icon="@drawable/lab" android:theme="@android:style/Theme.Material.NoActionBar">
-        <activity android:name=".LabActivity" android:exported="true"
+        <activity android:name=".LabActivity" android:exported="true" android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
             android:windowSoftInputMode="adjustResize">
             <meta-data android:name="android.app.lib_name" android:value="proteus_lab" />

@@ -3,7 +3,12 @@ mod components;
 mod composer;
 mod link;
 mod panels;
+mod settings;
 mod transcript;
+mod widgets;
+use crate::appearance::Appearance;
+use crate::history::Pager;
+use crate::layout::{Lane, Widget};
 use crate::{
     draft::Draft,
     platform::Platform,
@@ -13,12 +18,13 @@ use crate::{
 };
 use components::*;
 use gpui::{prelude::*, *};
-use serde::{Deserialize, Serialize};
+use settings::Page;
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
 
 #[derive(PartialEq, Clone, Copy)]
 enum Panel {
     Models,
+    ModelList,
     Appearance,
     Sessions,
     New,
@@ -32,29 +38,6 @@ struct Selection {
     range: Range<usize>,
     text: SharedString,
 }
-#[derive(Deserialize, Serialize)]
-#[serde(default)]
-struct Appearance {
-    corners: f32,
-    scale: f32,
-    show_tps: bool,
-    show_model: bool,
-    show_tokens: bool,
-    show_cache: bool,
-}
-impl Default for Appearance {
-    fn default() -> Self {
-        Self {
-            corners: 16.,
-            scale: 1.,
-            show_tps: true,
-            show_model: true,
-            show_tokens: false,
-            show_cache: false,
-        }
-    }
-}
-
 type Saved = (Draft, Option<Arc<Upload>>, bool);
 pub struct Chat {
     os: Arc<Platform>,
@@ -93,6 +76,17 @@ pub struct Chat {
     panel: Option<Panel>,
     mono: Option<SharedString>,
     look: Appearance,
+    page: Page,
+    popup_widget: Widget,
+    popup_anchor: Option<Bounds<Pixels>>,
+    geometry: widgets::Geometry,
+    dragging: Option<widgets::Drag>,
+    reorder: Option<(usize, usize)>,
+    slider: Option<(settings::Control, usize)>,
+    search: Draft,
+    show_search: bool,
+    pager: Pager,
+    thinking: Option<Entity<transcript::Activity>>,
     copied: Option<usize>,
     feedback: Option<Task<()>>,
 }
@@ -102,7 +96,21 @@ impl Chat {
         root.focus(window, cx);
         let list = ListState::new(0, ListAlignment::Top, px(220.));
         list.set_follow_mode(FollowMode::Tail);
-        let look = serde_json::from_str::<Appearance>(&os.preferences()).unwrap_or_default();
+        // GPUI calls this with the ListState mutably borrowed. Read the
+        // *new* offset after the gesture, not the event's previous range.
+        let chat = cx.weak_entity();
+        list.set_scroll_handler(move |event, w, cx| {
+            if event.visible_range.start <= 3 {
+                let chat = chat.clone();
+                w.defer(cx, move |w, cx| {
+                    let _ = chat.update(cx, |chat, cx| {
+                        chat.pager.scrolled();
+                        chat.preload(w, cx);
+                    });
+                });
+            }
+        });
+        let look = Appearance::load(&os.preferences());
         let mut chat = Self {
             os,
             active: None,
@@ -145,6 +153,17 @@ impl Chat {
                 .find(|name| matches!(name.as_str(), "Droid Sans Mono" | "Roboto Mono"))
                 .map(Into::into),
             look,
+            page: Page::Chat,
+            popup_widget: Widget::Model,
+            popup_anchor: None,
+            geometry: widgets::Geometry::default(),
+            dragging: None,
+            reorder: None,
+            slider: None,
+            search: Draft::default(),
+            show_search: false,
+            pager: Pager::default(),
+            thinking: None,
             copied: None,
             feedback: None,
         };
@@ -165,6 +184,11 @@ impl Chat {
     }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = None;
+        self.show_search = false;
+        self.search = Draft::default();
+        self.dragging = None;
+        self.reorder = None;
+        self.slider = None;
         self.selected = None;
         self.root.focus(window, cx);
         cx.notify();
@@ -189,7 +213,8 @@ impl Chat {
     }
     fn header(&self, cx: &Context<Self>) -> AnyElement {
         let header = row()
-            .h(px(46.))
+            .text_size(px(14.))
+            .h(px(44.))
             .flex_none()
             .px(px(4.))
             .gap(px(3.))
@@ -270,31 +295,37 @@ impl Chat {
         let tab = row()
             .id("tail")
             .min_w_0()
-            .h(px(32.))
-            .gap(px(7.))
-            .px(px(10.))
-            .rounded(px(8.))
-            .bg(rgb(TAB))
-            .child(icon("message-square", 15., QUIET))
+            .relative()
+            .h(px(shared::BAR_HEIGHT))
+            .gap_2()
+            .px_3()
+            .max_w(px(240.))
+            .child(shared::tab_surface(self.corners() * 0.5).bg(rgb(TAB)))
+            .child(icon("message-square", 15., TAB_TEXT))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_size(px(14.))
-                    .text_color(rgb(QUIET))
+                    .text_color(rgb(TAB_TEXT))
+                    .font_weight(FontWeight::MEDIUM)
                     .child(title.to_owned()),
             )
             .when(self.thread.busy(), |d| {
                 d.child(div().size(px(6.)).bg(rgb(GREEN)).rounded_full())
             })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.list.set_follow_mode(FollowMode::Tail);
+                this.jump_latest();
                 cx.notify()
             }));
         header
+            .relative()
+            .child(self.lane_bounds(Lane::Header))
             .child(top)
+            .children(self.badges(Lane::Header, false, cx))
             .child(tab)
             .child(div().flex_1())
+            .children(self.badges(Lane::Header, true, cx))
             .when(connected, |r| {
                 r.child(
                     button("new", "Новый чат")
@@ -357,12 +388,17 @@ impl Chat {
         self.notice = None;
         self.dismiss(w, cx);
         let state = serde_json::from_str(include_str!("../preview.json")).expect("built-in sample");
-        self.replace(state, true);
+        self.replace(state, true, cx);
+        // The built-in, explicitly offline preview uses the same picker, not
+        // a label that looks tappable but never opens.
+        self.thread.options(
+            serde_json::from_str(include_str!("../preview-options.json")).expect("sample settings"),
+        );
     }
 }
 impl Render for Chat {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let safe = w.insets().safe_area;
+        let safe = safe_area(w);
         let focused = self.focus.is_focused(w);
         let ime = px(gpui_mobile::keyboard_height() / w.scale_factor());
         let bottom = if focused {
@@ -370,7 +406,18 @@ impl Render for Chat {
         } else {
             safe.bottom
         };
-        let can_dismiss = focused || self.panel.is_some() || self.selected.is_some() || self.demo;
+        let overlay = self
+            .dragging
+            .as_ref()
+            .map(|drag| self.widget_overlay(drag, w));
+        self.geometry.clear();
+        let settings = self.panel == Some(Panel::Appearance);
+        let can_dismiss = self.dragging.is_some()
+            || focused
+            || self.panel.is_some()
+            || self.selected.is_some()
+            || self.demo;
+        crate::host::set_back_enabled(can_dismiss);
         col()
             .relative()
             .track_focus(&self.root)
@@ -395,47 +442,62 @@ impl Render for Chat {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.header(cx))
-            .child(
-                col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .bg(rgb(BG))
-                    .rounded_t(self.corners())
-                    .pb(bottom + px(9.))
-                    .when_some(self.notice, |d, n| d.child(self.banner(n, cx)))
-                    .when(self.unconfirmed, |d| {
-                        d.child(
-                            self.banner("Нет подтверждения. Сверьте переписку перед повтором.", cx),
-                        )
-                    })
-                    .when(!self.ready && self.active.is_some(), |d| {
-                        d.child(
-                            row()
-                                .px(px(14.))
-                                .gap(px(12.))
-                                .child(small().child(if self.link.is_some() {
-                                    "Загрузка…"
-                                } else {
-                                    "Не в сети"
-                                }))
-                                .when(!self.connecting && self.link.is_none(), |r| {
-                                    r.child(action("retry-link", "Подключиться").on_click(
-                                        cx.listener(|chat, _, w, cx| chat.connect(None, w, cx)),
+            .map(|root| {
+                if settings {
+                    root.pb(safe.bottom).child(self.settings(cx))
+                } else {
+                    root.child(self.header(cx))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .bg(rgb(BG))
+                                .rounded_t(self.corners())
+                                .pb(bottom + px(9.))
+                                .when_some(self.notice, |d, n| d.child(self.banner(n, cx)))
+                                .when(self.unconfirmed, |d| {
+                                    d.child(self.banner(
+                                        "Нет подтверждения. Сверьте переписку перед повтором.",
+                                        cx,
                                     ))
+                                })
+                                .when(!self.ready && self.active.is_some(), |d| {
+                                    d.child(
+                                        row()
+                                            .px(px(14.))
+                                            .gap(px(12.))
+                                            .child(small().child(if self.link.is_some() {
+                                                "Загрузка…"
+                                            } else {
+                                                "Не в сети"
+                                            }))
+                                            .when(!self.connecting && self.link.is_none(), |r| {
+                                                r.child(
+                                                    action("retry-link", "Подключиться").on_click(
+                                                        cx.listener(|chat, _, w, cx| {
+                                                            chat.connect(None, w, cx)
+                                                        }),
+                                                    ),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .map(|body| {
+                                    if self.active.is_some() || self.demo {
+                                        body.child(self.transcript(cx)).child(self.composer(w, cx))
+                                    } else {
+                                        body.child(self.welcome(cx))
+                                    }
                                 }),
                         )
-                    })
-                    .map(|body| {
-                        if self.active.is_some() || self.demo {
-                            body.child(self.transcript(cx)).child(self.composer(w, cx))
-                        } else {
-                            body.child(self.welcome(cx))
-                        }
-                    }),
-            )
-            .when_some(self.panel, |d, p| d.child(self.options(w, p, cx)))
+                        .when(self.panel.is_none() && self.selected.is_none(), |d| {
+                            d.child(self.widget_gestures(cx))
+                        })
+                        .children(overlay)
+                        .when_some(self.panel, |d, p| d.child(self.options(w, p, cx)))
+                }
+            })
     }
 }
 impl Chat {
@@ -461,12 +523,48 @@ impl Chat {
             )
     }
     fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.panel == Some(Panel::ModelList) {
+            if self.show_search {
+                self.open(Panel::ModelList, w, cx);
+            } else {
+                self.open(Panel::Models, w, cx);
+            }
+            return;
+        }
+        if self.panel == Some(Panel::Forget) {
+            self.open(Panel::Appearance, w, cx);
+            return;
+        }
         if self.panel.is_none() && self.selected.is_none() && self.demo {
             self.demo = false;
             self.thread = Thread::default();
+            self.thinking = None;
             self.items.clear();
             self.list.reset(0);
         }
         self.dismiss(w, cx);
     }
+}
+
+fn safe_area(w: &Window) -> Edges<Pixels> {
+    let mut safe = w.insets().safe_area;
+    // Some window content-rect events briefly omit a visible bar
+    // after SystemUI restarts. Never add the same inset twice.
+    let native = crate::platform::bar_insets();
+    for (value, raw) in [
+        &mut safe.top,
+        &mut safe.right,
+        &mut safe.bottom,
+        &mut safe.left,
+    ]
+    .into_iter()
+    .zip(native)
+    {
+        *value = (*value).max(px(raw as f32 / w.scale_factor()));
+    }
+    safe
 }

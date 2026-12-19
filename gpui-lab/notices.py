@@ -49,6 +49,7 @@ def main():
     with Path(sys.argv[2]).open('w', encoding='utf-8') as out:
         print('Proteus GPUI Lab — dependencies, including build tools and alternative licenses.', file=out)
         print('Modified gpui-mobile and gpui-pre-wgpu: file-backed Android fonts (compat.py).', file=out)
+        print('Modified gpui-mobile: attach GpuiInputActivity to a host-owned surface (apk.sh).', file=out)
         if target.startswith('x86_64'):
             print('Modified wgpu-hal 30.0.2: semaphore padding for Goldfish (compat.py).', file=out)
         for text, names in terms.items():

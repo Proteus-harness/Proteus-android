@@ -185,11 +185,9 @@ pub enum Reply {
 fn valid(s: &str) -> bool {
     !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
 }
-fn cursor_ok(cursor: &HistoryCursor) -> bool {
-    cursor.before > 0 && !cursor.watch.is_nil() && !cursor.epoch.is_nil()
-}
 fn valid_rows(rows: &[Message]) -> bool {
     rows.len() <= 100
+        && rows.iter().map(|m| &m.id).collect::<HashSet<_>>().len() == rows.len()
         && rows.iter().all(|r| {
             valid(&r.id)
                 && r.turn
@@ -221,23 +219,13 @@ fn parse(bytes: &[u8]) -> Result<Reply> {
         Reply::State(s)
             if !valid(&s.chat)
                 || !valid_rows(&s.messages)
-                || s.older.as_ref().is_some_and(|c| !cursor_ok(c)) =>
+                || s.older.is_some_and(|c| !crate::history::row_cursor(c))
+                || !crate::history::valid_prefixes(&s.messages, s.older) =>
         {
             return Err(Protocol);
         }
         Reply::History { cursor, page, .. } => {
-            let mut ids = HashSet::new();
-            if !cursor_ok(cursor)
-                || !valid_rows(&page.messages)
-                || !page.messages.iter().all(|r| ids.insert(&r.id))
-                || page.older.is_some_and(|c| {
-                    !cursor_ok(&c)
-                        || c.watch != cursor.watch
-                        || c.epoch != cursor.epoch
-                        || c.before >= cursor.before
-                })
-                || page.messages.len() > cursor.before - page.older.map_or(0, |c| c.before)
-            {
+            if !valid_rows(&page.messages) || !crate::history::valid_page(*cursor, page) {
                 return Err(Protocol);
             }
         }

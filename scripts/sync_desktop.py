@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "branding"
 LOCK = OUTPUT / "desktop.json"
 SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
-           "src/ui/chat/shared.rs", "crates/remote/src/wire.rs")
+           "src/ui/shared.rs", "src/turn_caption.rs", "crates/remote/src/wire.rs")
 
 
 def main():

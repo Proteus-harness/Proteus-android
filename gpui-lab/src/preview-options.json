@@ -1,0 +1,10 @@
+[
+  {"id":"model","name":"Модель","value":"a","options":[
+    {"group":"ChatGPT","value":"a","name":"gpt-6.3-astra"},
+    {"group":"ChatGPT","value":"b","name":"gpt-6.2-sol"},
+    {"group":"ChatGPT","value":"c","name":"gpt-6-luna"},
+    {"group":"Своё подключение","value":"d","name":"gpt-6.3-astra"}]},
+  {"id":"reasoning_effort","name":"Рассуждения","value":"persistent","options":[
+    {"value":"low","name":"low"},{"value":"medium","name":"medium"},
+    {"value":"high","name":"high"},{"value":"persistent","name":"persistent"}]}
+]

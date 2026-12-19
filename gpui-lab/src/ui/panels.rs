@@ -133,83 +133,6 @@ impl Chat {
         }
         content
     }
-    fn models(&self, cx: &Context<Self>) -> Div {
-        let mut body = col().gap(px(4.));
-        if self.thread.settings.is_empty() {
-            return body.child(
-                action(
-                    "reload-options",
-                    if self.loading {
-                        "Загрузка…"
-                    } else {
-                        "Обновить список моделей"
-                    },
-                )
-                .on_click(cx.listener(|chat, _, w, cx| chat.query(Query::Options, w, cx))),
-            );
-        }
-        if self.thread.busy() {
-            body = body.child(small().child("Выбор будет применён, когда чат освободится."));
-        }
-        for field in &self.thread.settings {
-            if field.id == "reasoning_effort"
-                && self
-                    .thread
-                    .deferred
-                    .as_ref()
-                    .is_some_and(|(k, _)| k == "model")
-            {
-                continue;
-            }
-            let selected = self.thread.selected(field);
-            let mut group = None;
-            body = body.child(
-                div()
-                    .px(px(10.))
-                    .pt(px(6.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(field.name.clone()),
-            );
-            for (i, option) in field.options.iter().enumerate() {
-                if group != option.group.as_deref() {
-                    group = option.group.as_deref();
-                    if let Some(provider) = group {
-                        body =
-                            body.child(small().px(px(10.)).mt(px(5.)).child(provider.to_string()));
-                    }
-                }
-                let key = field.id.clone();
-                let value = option.value.clone();
-                let on = selected == value;
-                body = body.child(
-                    line(
-                        (if key == "model" { "choice" } else { "effort" }, i),
-                        &option.name,
-                    )
-                    .child(
-                        col()
-                            .min_w_0()
-                            .flex_1()
-                            .child(option.name.clone())
-                            .when_some(
-                                option.description.clone().filter(|s| !s.is_empty()),
-                                |d, s| d.child(small().child(s)),
-                            ),
-                    )
-                    .when(on, |d| d.bg(rgb(FIELD)).child(icon("check", 17., INK)))
-                    .on_click(cx.listener(move |chat, _, w, cx| {
-                        if chat.pending || chat.loading || !chat.ready {
-                            return;
-                        }
-                        chat.thread.choose(&key, &value);
-                        chat.apply_deferred(w, cx);
-                        cx.notify();
-                    })),
-                );
-            }
-        }
-        body
-    }
     fn request(&self, w: &Window, cx: &Context<Self>) -> Div {
         let mut content = col().gap(px(9.));
         match self.thread.tail.requests.first() {
@@ -376,132 +299,12 @@ impl Chat {
         }
         cx.notify();
     }
-    fn appearance(&self, cx: &Context<Self>) -> Div {
-        const RADII: [f32; 3] = [0., 16., 24.];
-        const SCALE: [f32; 3] = [0.9, 1., 1.15];
-        let mut body = col()
-            .gap(px(6.))
-            .child(
-                self.segments(
-                    "Скругление",
-                    ["0 dp", "16 dp", "24 dp"],
-                    RADII
-                        .iter()
-                        .position(|v| *v == self.look.corners)
-                        .unwrap_or(1),
-                    |chat, i| chat.look.corners = RADII[i],
-                    cx,
-                ),
-            )
-            .child(
-                self.segments(
-                    "Размер виджетов",
-                    ["90%", "100%", "115%"],
-                    SCALE
-                        .iter()
-                        .position(|v| *v == self.look.scale)
-                        .unwrap_or(1),
-                    |chat, i| chat.look.scale = SCALE[i],
-                    cx,
-                ),
-            )
-            .child(small().mt(px(10.)).pl(px(6.)).child("Подписи ответов"));
-        for (i, (name, on)) in [
-            ("Скорость · TPS", self.look.show_tps),
-            ("Модель", self.look.show_model),
-            ("Cache hit", self.look.show_cache),
-            ("Токены", self.look.show_tokens),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            body = body.child(
-                line(("stat", i), name)
-                    .child(div().flex_1().child(name))
-                    .child(
-                        row()
-                            .w(px(37.))
-                            .h(px(20.))
-                            .px(px(3.))
-                            .rounded_full()
-                            .bg(rgb(if on { PRIMARY } else { EDGE }))
-                            .when(on, |d| d.justify_end())
-                            .child(div().size(px(14.)).rounded_full().bg(rgb(if on {
-                                ON_PRIMARY
-                            } else {
-                                DIM
-                            }))),
-                    )
-                    .on_click(cx.listener(move |chat, _, _, cx| {
-                        let v = match i {
-                            0 => &mut chat.look.show_tps,
-                            1 => &mut chat.look.show_model,
-                            2 => &mut chat.look.show_cache,
-                            _ => &mut chat.look.show_tokens,
-                        };
-                        *v = !*v;
-                        chat.persist();
-                        chat.list.remeasure();
-                        cx.notify();
-                    })),
-            );
-        }
-        if self.paired {
-            body = body.child(
-                line("unpair", "Отвязать устройство")
-                    .child(icon("unlink", 16., RED))
-                    .child(div().text_color(rgb(RED)).child("Отвязать устройство"))
-                    .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Forget, w, cx))),
-            );
-        }
-        if self.demo {
-            body = body.child(
-                action("close-example", "Выйти из примера")
-                    .bg(rgb(FIELD))
-                    .on_click(cx.listener(|chat, _, w, cx| {
-                        chat.dismiss(w, cx);
-                        chat.back(w, cx);
-                    })),
-            );
-        }
-        body
-    }
-    fn metrics(&self) -> Div {
-        let mut body = col().gap(px(10.)).px(px(9.));
-        if let Some(t) = self.thread.last_turn() {
-            if !t.model.is_empty() {
-                body = body.child(t.model.clone());
-            }
-            for (label, n) in [
-                ("Вход", t.input_tokens),
-                ("Из кэша", t.cached_input_tokens),
-                ("Выход", t.output_tokens),
-            ] {
-                if let Some(n) = n {
-                    body = body.child(
-                        row()
-                            .justify_between()
-                            .child(small().child(label))
-                            .child(n.to_string()),
-                    );
-                }
-            }
-            if let Some(label) = t
-                .cached_input_tokens
-                .zip(t.input_tokens)
-                .and_then(|(h, n)| shared::cache_hit(h, n))
-            {
-                body = body.child(label);
-            }
-            if let Some(rate) = t.tps {
-                body = body.child(shared::speed(rate));
-            }
-        }
-        body
-    }
     pub(super) fn options(&self, window: &Window, panel: Panel, cx: &Context<Self>) -> AnyElement {
+        if matches!(panel, Panel::Metrics | Panel::Models | Panel::ModelList) {
+            return self.widget_popup(panel, window, cx);
+        }
         let (title,body)=match panel {
-            Panel::Appearance=>("Настройки",self.appearance(cx)),Panel::Models=>("Модель",self.models(cx)),Panel::Sessions=>("Сессии",self.sessions(cx)),Panel::Request=>("Запрос",self.request(window,cx)),Panel::Metrics=>("Последний ответ",self.metrics()),Panel::New=>("Новый чат",self.folders(cx)),
+            Panel::Appearance|Panel::Models|Panel::ModelList|Panel::Metrics=>unreachable!("separate surfaces"),Panel::Sessions=>("Сессии",self.sessions(cx)),Panel::Request=>("Запрос",self.request(window,cx)),Panel::New=>("Новый чат",self.folders(cx)),
             Panel::Attach=>("Добавить",col().gap(px(8.)).child(line("file","Прикрепить файл").child(icon("file",17.,INK)).child("Файл до 5 МБ").on_click(cx.listener(|chat,_,w,cx|chat.pick(51,w,cx))))
                 .child(line("paste","Вставить").child(icon("clipboard-paste",17.,INK)).child("Вставить из буфера").on_click(cx.listener(|chat,_,w,cx|{
                     if let Some(text)=cx.read_from_clipboard().and_then(|i|i.text()){chat.editor.edit(None,&text,false,None);chat.changed(w,cx);}
@@ -520,7 +323,7 @@ impl Chat {
                 d.child(small().text_color(rgb(RED)).child(n))
             })
             .child(body.flex_none());
-        let safe = window.insets().safe_area;
+        let safe = safe_area(window);
         let inset = if self.focus.is_focused(window) {
             px(gpui_mobile::keyboard_height() / window.scale_factor()).max(safe.bottom)
         } else {
@@ -535,7 +338,13 @@ impl Chat {
             .pb(px(12.))
             .gap(px(8.))
             .rounded_t(self.corners())
-            .bg(rgb(SURFACE))
+            .bg(rgb(if panel == Panel::Sessions {
+                RAIL
+            } else {
+                SURFACE
+            }))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .occlude()
             .child(
                 row()
@@ -575,44 +384,17 @@ impl Chat {
                     .bg(rgba(0x00000077))
                     .on_click(cx.listener(|chat, _, w, cx| chat.dismiss(w, cx))),
             )
-            .child(sheet.with_animation(
-                ("sheet", panel as usize),
-                Animation::new(Duration::from_millis(185)).with_easing(ease_out_quint()),
-                |d, t| d.relative().top(px((1. - t) * 82.)).opacity(t),
-            ))
+            .child(if self.look.animations {
+                sheet
+                    .with_animation(
+                        ("sheet", panel as usize),
+                        Animation::new(Duration::from_millis(185)).with_easing(ease_out_quint()),
+                        |d, t| d.relative().top(px((1. - t) * 82.)).opacity(t),
+                    )
+                    .into_any_element()
+            } else {
+                sheet.into_any_element()
+            })
             .into_any_element()
-    }
-    fn segments<const N: usize>(
-        &self,
-        title: &'static str,
-        labels: [&'static str; N],
-        selected: usize,
-        set: fn(&mut Chat, usize),
-        cx: &Context<Self>,
-    ) -> Div {
-        col()
-            .flex_none()
-            .gap(px(6.))
-            .py(px(5.))
-            .child(small().pl(px(5.)).child(title))
-            .child(
-                row()
-                    .bg(rgb(BG))
-                    .p(px(3.))
-                    .rounded(self.corners())
-                    .children(labels.into_iter().enumerate().map(|(i, name)| {
-                        button((title, i), name)
-                            .rounded(self.corners())
-                            .flex_1()
-                            .when(i == selected, |d| d.bg(rgb(FIELD)).text_color(rgb(INK)))
-                            .child(name)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                set(this, i);
-                                this.persist();
-                                this.list.remeasure();
-                                cx.notify();
-                            }))
-                    })),
-            )
     }
 }

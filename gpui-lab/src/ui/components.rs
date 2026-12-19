@@ -3,7 +3,7 @@ include!(concat!(env!("OUT_DIR"), "/palette.rs"));
 // Desktop Graphite tokens. The dock uses the same one-third blend as kit/frame.rs.
 pub(super) const GREEN: u32 = 0x40dc85;
 pub(super) const RED: u32 = 0xf68682;
-pub(super) const BLUE: u32 = 0xa7b9ff;
+pub(super) const BLUE: u32 = LINK;
 pub(super) fn icon(name: &str, size: f32, color: u32) -> Svg {
     let source = match name {
         "arrow-down" => include_bytes!("../../assets/arrow-down.svg").as_slice(),
@@ -36,6 +36,10 @@ pub(super) fn icon(name: &str, size: f32, color: u32) -> Svg {
         "unlink" => include_bytes!("../../assets/unlink.svg").as_slice(),
         "wifi" => include_bytes!("../../assets/wifi.svg").as_slice(),
         "x" => include_bytes!("../../assets/x.svg").as_slice(),
+        "pin" => include_bytes!("../../assets/pin.svg").as_slice(),
+        "search" => include_bytes!("../../assets/search.svg").as_slice(),
+        "palette" => include_bytes!("../../assets/palette.svg").as_slice(),
+        "blocks" => include_bytes!("../../assets/blocks.svg").as_slice(),
         _ => unreachable!("unknown glyph"),
     };
     svg()
