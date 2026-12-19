@@ -1,0 +1,108 @@
+//! Desktop layout and timing with GPUI Mobile's single-window lifecycle.
+use super::*;
+use crate::animation::{BASE, FAST, SLOW, Tween, ease_enter};
+use crate::appearance::Motion;
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+#[path = "../../../branding/reveal.rs"]
+mod reveal;
+#[path = "../../../branding/transition.rs"]
+mod transition;
+pub(super) use transition::PageTransition;
+
+// gpui-pre requires an explicit conversion for custom elements, whereas
+// Desktop's gpui-fast provides this via a blanket implementation.
+impl IntoElement for reveal::Reveal {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Global for Motion {}
+
+pub(super) fn plays(cx: &App) -> bool {
+    !cx.reduce_motion() && crate::host::system_motion() && *cx.global::<Motion>() != Motion::Off
+}
+
+pub(super) fn moves(cx: &App) -> bool {
+    plays(cx) && *cx.global::<Motion>() == Motion::Full
+}
+
+pub(super) fn reveal(id: impl Into<ElementId>, progress: Option<f32>, body: Div) -> AnyElement {
+    reveal::Reveal::new(id, progress, body.into_any_element()).into_any_element()
+}
+
+pub(super) fn chevron(id: impl Into<ElementId>, open: bool, size: f32, cx: &App) -> AnyElement {
+    rotate_caret(id, icon("chevron-right", size, DIM), open, FRAC_PI_2, cx)
+}
+
+pub(super) fn selector_caret(open: bool, cx: &App) -> AnyElement {
+    rotate_caret(
+        "selector-caret",
+        icon("chevron-down", 14., QUIET),
+        open,
+        std::f32::consts::PI,
+        cx,
+    )
+}
+
+fn rotate_caret(
+    id: impl Into<ElementId>,
+    glyph: Svg,
+    open: bool,
+    angle: f32,
+    cx: &App,
+) -> AnyElement {
+    let rotate =
+        |svg: Svg, angle: f32| svg.with_transformation(Transformation::rotate(radians(angle)));
+    if !moves(cx) {
+        return rotate(glyph, if open { angle } else { 0. }).into_any_element();
+    }
+    glyph
+        .with_spring(
+            id,
+            SpringAnimation::new(SpringConfig::new(420., 34., 1.)).to(open),
+            move |svg, phase| rotate(svg, phase.interpolate(0., angle)),
+        )
+        .into_any_element()
+}
+
+/// Same 280ms response and damping ratio as Desktop's switch spring. The
+/// keyed spring retains velocity when a second tap reverses the switch.
+pub(super) fn thumb(thumb: Div, on: bool, cx: &App) -> AnyElement {
+    let x = if on { px(16.) } else { px(0.) };
+    if !moves(cx) {
+        return thumb.relative().left(x).into_any_element();
+    }
+    let w = TAU / 0.28;
+    let spring = SpringConfig::new(w * w, 2. * 0.85 * w, 1.);
+    thumb
+        .with_spring(
+            "thumb",
+            SpringAnimation::new(spring).to(x).with_epsilon(0.1),
+            |d, x| d.relative().left(x),
+        )
+        .into_any_element()
+}
+
+/// Keep the final layout throughout the animation; only displace the
+/// surface from its resolved side. In reduced mode use just the fade.
+pub(super) fn enter<E: IntoElement + Styled + 'static>(
+    id: &'static str,
+    surface: E,
+    travel: f32,
+    cx: &App,
+) -> AnyElement {
+    if !plays(cx) {
+        return surface.into_any_element();
+    }
+    let travel = if moves(cx) { travel } else { 0. };
+    surface
+        .with_animation(
+            id,
+            Animation::new(if travel == 0. { FAST } else { BASE }).with_easing(ease_enter),
+            move |d, t| d.relative().top(px(travel * (1. - t))).opacity(t),
+        )
+        .into_any_element()
+}

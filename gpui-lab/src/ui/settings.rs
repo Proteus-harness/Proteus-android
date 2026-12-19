@@ -1,6 +1,34 @@
 //! Desktop's settings surfaces, with a horizontal page bar on narrow phones.
 use super::*;
-use crate::appearance::tick;
+use crate::appearance::{Motion, tick};
+use std::{cell::Cell, rc::Rc};
+#[path = "../../../branding/contrast.rs"]
+mod contrast;
+use contrast::readable_on;
+include!("../../../branding/stepper.rs");
+
+// Desktop steps.rs: composite the same Graphite tokens over the actual
+// popover rather than hardcoding a different thumb on the phone.
+fn effort_colors() -> Colors {
+    let surface: Hsla = rgb(POPOVER).into();
+    let ink: Hsla = rgb(INK).into();
+    let thumb: Hsla = rgb(THUMB).into();
+    let rest = surface.blend(ink.opacity(0.1));
+    let fill = rest.blend(readable_on(rgb(SLIDER).into(), &[rest], ink, 3.));
+    Colors {
+        rest,
+        fill,
+        tick_on: readable_on(thumb.opacity(0.6), &[fill], surface, 3.),
+        tick_off: readable_on(Hsla::from(rgb(QUIET)).opacity(0.65), &[rest], ink, 3.),
+        thumb: readable_on(thumb, &[fill], surface, 3.),
+    }
+}
+
+const MOTIONS: [(Motion, &str); 3] = [
+    (Motion::Full, "Полные"),
+    (Motion::Reduced, "Уменьшенные"),
+    (Motion::Off, "Выключены"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -28,7 +56,7 @@ fn setting(name: &str) -> Div {
         .gap_2()
         .child(div().flex_1().min_w_0().child(name.to_owned()))
 }
-fn toggle(on: bool, radius: Pixels) -> Div {
+fn toggle(on: bool, radius: Pixels, cx: &App) -> Div {
     // Desktop Switch: 36×20 track, 16px thumb, 2px total inset on both sides.
     let radius = (radius * 0.5).min(px(10.));
     row()
@@ -40,13 +68,14 @@ fn toggle(on: bool, radius: Pixels) -> Div {
         .border_color(rgb(if on { PRIMARY } else { QUIET }))
         .bg(rgb(if on { PRIMARY } else { TRACK }))
         .rounded(radius)
-        .when(on, |d| d.justify_end())
-        .child(
+        .child(motion::thumb(
             div()
                 .size(px(16.))
                 .rounded((radius - px(2.)).max(px(0.)))
                 .bg(rgb(if on { BG } else { QUIET })),
-        )
+            on,
+            cx,
+        ))
 }
 impl Chat {
     fn card(&self) -> Div {
@@ -63,17 +92,11 @@ impl Chat {
             .id(name)
             .aria_label(name)
             .active(|d| d.bg(rgb(HOVER)))
-            .child(toggle(on, self.corners()))
+            .child(toggle(on, self.corners(), cx))
             .on_click(cx.listener(move |chat, _, _, cx| {
+                let follow = chat.look.autoscroll;
                 update(&mut chat.look);
-                if let Some(view) = &chat.thinking {
-                    view.update(cx, |activity, cx| {
-                        activity.animate = chat.look.animations;
-                        cx.notify();
-                    });
-                }
-                if chat.look.autoscroll != chat.list.is_following_tail() && name == "Автопрокрутка"
-                {
+                if chat.look.autoscroll != follow {
                     chat.list.set_follow_mode(if chat.look.autoscroll {
                         FollowMode::Tail
                     } else {
@@ -102,7 +125,7 @@ impl Chat {
                         d.bg(rgb(EDGE))
                     })
                     .active(|d| d.bg(rgb(HOVER)))
-                    .child(toggle(self.look.enabled(field), self.corners()))
+                    .child(toggle(self.look.enabled(field), self.corners(), cx))
                     .on_click(cx.listener(move |chat, _, _, cx| {
                         let v = chat.look.toggle(field);
                         *v = !*v;
@@ -200,6 +223,110 @@ impl Chat {
                     .child(fields),
             )
     }
+    fn motion_selector(&self, cx: &Context<Self>) -> Div {
+        let label = MOTIONS
+            .into_iter()
+            .find(|&(m, _)| m == self.look.motion)
+            .unwrap()
+            .1;
+        let anchor = self.motion_anchor.clone();
+        setting("Анимации").child(
+            button("pref-motion", label)
+                .child(
+                    row()
+                        .relative()
+                        .min_w_0()
+                        .gap_1p5()
+                        .px_2()
+                        .min_h(px(29.))
+                        .bg(rgb(INPUT))
+                        .rounded(self.corners() * 0.5)
+                        .border_1()
+                        .border_color(rgb(INK).opacity(0.14))
+                        .child(
+                            canvas(move |b, _, _| anchor.set(b), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        )
+                        .child(div().truncate().child(label))
+                        .child(motion::selector_caret(self.motion_menu.is_some(), cx)),
+                )
+                .on_click(cx.listener(|chat, _, _, cx| {
+                    chat.motion_menu = Some(chat.motion_anchor.get());
+                    cx.notify();
+                })),
+        )
+    }
+    pub(super) fn motion_options(
+        &self,
+        anchor: Bounds<Pixels>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let safe = safe_area(w);
+        let size = w.viewport_size();
+        let width = px(172.).min(size.width - safe.left - safe.right - px(16.));
+        let left = (anchor.right() - width)
+            .min(size.width - safe.right - width - px(8.))
+            .max(safe.left + px(8.));
+        let below = size.height - safe.bottom - anchor.bottom() - px(8.);
+        let above = anchor.top() - safe.top - px(8.);
+        let up = below < px(138.) && above > below;
+        let height = (if up { above } else { below }).max(px(44.));
+        let menu = col()
+            .id("motion-options")
+            .w(width)
+            .max_h(height)
+            .overflow_y_scroll()
+            .rounded(self.corners())
+            .p_1()
+            .border_1()
+            .border_color(rgb(EDGE))
+            .bg(rgb(POPOVER))
+            .text_size(px(14.))
+            .occlude()
+            .children(MOTIONS.into_iter().map(|(value, label)| {
+                let selected = self.look.motion == value;
+                line(("motion", value as usize), label)
+                    .min_h(px(42.))
+                    .rounded(self.corners() * 0.5)
+                    .when(selected, |d| d.bg(rgb(FIELD)))
+                    .child(div().flex_1().child(label))
+                    .when(selected, |d| d.child(icon("check", 15., INK)))
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        chat.motion_menu = None;
+                        chat.look.motion = value;
+                        cx.set_global(value);
+                        if let Some(view) = &chat.thinking {
+                            view.update(cx, |_, cx| cx.notify());
+                        }
+                        chat.persist();
+                        cx.notify();
+                    }))
+            }));
+        col()
+            .absolute()
+            .inset_0()
+            .pl(left)
+            .when(up, |d| {
+                d.justify_end().pb(size.height - anchor.top() + px(4.))
+            })
+            .when(!up, |d| d.pt(anchor.bottom() + px(4.)))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .id("motion-dismiss")
+                    .occlude()
+                    .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
+            )
+            .child(motion::enter(
+                "motion-popup",
+                menu,
+                if up { -6. } else { 6. },
+                cx,
+            ))
+    }
     fn interface_options(&self, cx: &Context<Self>) -> Div {
         col()
             .gap(px(22.))
@@ -224,12 +351,7 @@ impl Chat {
                             "%",
                             cx,
                         ))
-                        .child(self.flag(
-                            "Анимации",
-                            self.look.animations,
-                            |v| v.animations = !v.animations,
-                            cx,
-                        )),
+                        .child(self.motion_selector(cx)),
                 ),
             )
             .child(
@@ -307,7 +429,7 @@ impl Chat {
                         )
                         .child(
                             button(("visible", i), title)
-                                .child(toggle(p.visible, self.corners()))
+                                .child(toggle(p.visible, self.corners(), cx))
                                 .on_click(cx.listener(move |chat, _, _, cx| {
                                     chat.look.widgets.0[i].visible = !p.visible;
                                     chat.persist();
@@ -362,14 +484,13 @@ impl Chat {
                         cx.notify();
                     }))
             }));
-        let body = match self.page {
-            Page::Chat => self.chat_options(cx),
-            Page::Interface => self.interface_options(cx),
-            Page::Widgets => self.widget_options(cx),
+        let (key, body) = match self.page {
+            Page::Chat => ("chat", self.chat_options(cx)),
+            Page::Interface => ("appearance", self.interface_options(cx)),
+            Page::Widgets => ("widgets", self.widget_options(cx)),
         };
         let content = col()
             .w_full()
-            .max_w(px(752.))
             .flex_none()
             .p_4()
             .gap(px(22.))
@@ -422,14 +543,23 @@ impl Chat {
             .child(nav)
             .child(
                 col()
-                    .id(("settings", self.page as usize))
+                    .id("settings-scroll")
                     .bg(rgb(BG))
                     .items_center()
                     .rounded_t(self.corners())
                     .min_h_0()
                     .flex_1()
                     .overflow_y_scroll()
-                    .child(content),
+                    .track_scroll(&self.settings_scroll[self.page as usize])
+                    // The centered scroller must constrain the transition host,
+                    // not shrink-wrap its sliders to their minimum widths.
+                    .child(col().flex_none().w_full().max_w(px(752.)).child(
+                        motion::PageTransition::new(
+                            "settings-page",
+                            key,
+                            content.into_any_element(),
+                        ),
+                    )),
             )
     }
     #[allow(clippy::too_many_arguments)]
@@ -504,6 +634,7 @@ impl Chat {
         let entity = cx.entity();
         let pill = key == Control::Effort;
         let radius = self.corners() * 0.5;
+        let thumb = self.effort_thumb.clone();
         div()
             .flex_1()
             .id(("track", key as usize))
@@ -513,7 +644,7 @@ impl Chat {
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |b, _, w, _| {
+                    move |b, _, w, cx| {
                         let edge = if pill { px(14.) } else { px(2.) };
                         let width = (b.size.width - edge * 2.).max(px(1.));
                         let at = |i: usize| {
@@ -536,44 +667,16 @@ impl Chat {
                                 .corner_radii(r),
                             );
                         };
+                        let track = Bounds::new(
+                            point(b.left(), middle - edge),
+                            size(b.size.width, edge * 2.),
+                        );
                         if pill {
-                            bar(b.left(), middle, b.size.width, px(28.), radius, EDGE);
-                            if let Some(n) = pos {
-                                bar(
-                                    b.left(),
-                                    middle,
-                                    at(n) - b.left() + edge,
-                                    px(28.),
-                                    radius,
-                                    PROGRESS,
-                                );
+                            let shown = pos.map(|n| glide(&thumb, n as f32, w, cx));
+                            if shown.is_none() {
+                                thumb.set(None);
                             }
-                            for n in 0..count {
-                                if Some(n) != pos {
-                                    bar(
-                                        at(n) - px(1.),
-                                        middle,
-                                        px(2.),
-                                        px(10.),
-                                        px(0.),
-                                        if pos.is_some_and(|i| i > n) {
-                                            TRACK
-                                        } else {
-                                            QUIET
-                                        },
-                                    );
-                                }
-                            }
-                            if let Some(n) = pos {
-                                bar(
-                                    at(n) - px(11.),
-                                    middle,
-                                    px(22.),
-                                    px(22.),
-                                    (radius - px(3.)).max(px(0.)),
-                                    0x494c5b,
-                                );
-                            }
+                            paint_pill(track, count, shown, effort_colors(), radius, w);
                         } else {
                             let x = at(pos.unwrap_or(0));
                             bar(b.left(), middle, b.size.width, px(4.), px(2.), TRACK);
@@ -588,7 +691,11 @@ impl Chat {
                             {
                                 return;
                             }
-                            let index = tick((e.position.x - b.left() - edge) / width, count);
+                            let index = if pill {
+                                nearest(track, count, e.position.x)
+                            } else {
+                                tick((e.position.x - b.left() - edge) / width, count)
+                            };
                             entity.update(cx, |chat, cx| chat.adjust(key, e.phase, index, w, cx));
                             w.prevent_default();
                             cx.stop_propagation();

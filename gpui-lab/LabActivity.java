@@ -19,7 +19,7 @@ import dev.gpui.mobile.GpuiInputActivity;
 public final class LabActivity extends GpuiInputActivity implements SurfaceHolder.Callback {
     private native void attach(Context application);
     private static native void surface(Surface surface, float density);
-    private static native void active(boolean resumed);
+    private static native void active(boolean resumed, boolean animations);
     private static native boolean touch(int action, int id, float x, float y);
     private static native void hardwareKey(int code, int action, int modifiers);
     private static native boolean back();
@@ -50,10 +50,10 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     }
     @Override protected void onResume() {
         super.onResume();
-        active(true);
+        active(true, android.animation.ValueAnimator.areAnimatorsEnabled());
     }
     @Override protected void onPause() {
-        active(false);
+        active(false, false);
         super.onPause();
     }
     @Override protected void onSaveInstanceState(Bundle state) {

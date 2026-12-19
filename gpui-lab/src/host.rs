@@ -10,6 +10,12 @@ use jni::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+static SYSTEM_MOTION: AtomicBool = AtomicBool::new(true);
+
+pub fn system_motion() -> bool {
+    SYSTEM_MOTION.load(Ordering::Acquire)
+}
+
 static CAN_GO_BACK: AtomicBool = AtomicBool::new(false);
 
 pub fn set_back_enabled(enabled: bool) {
@@ -69,7 +75,9 @@ pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_active(
     _: EnvUnowned,
     _: JClass,
     resumed: bool,
+    animations: bool,
 ) {
+    SYSTEM_MOTION.store(animations, Ordering::Release);
     if resumed {
         host::resumed()
     } else {

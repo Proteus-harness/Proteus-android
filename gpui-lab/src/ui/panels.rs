@@ -384,17 +384,7 @@ impl Chat {
                     .bg(rgba(0x00000077))
                     .on_click(cx.listener(|chat, _, w, cx| chat.dismiss(w, cx))),
             )
-            .child(if self.look.animations {
-                sheet
-                    .with_animation(
-                        ("sheet", panel as usize),
-                        Animation::new(Duration::from_millis(185)).with_easing(ease_out_quint()),
-                        |d, t| d.relative().top(px((1. - t) * 82.)).opacity(t),
-                    )
-                    .into_any_element()
-            } else {
-                sheet.into_any_element()
-            })
+            .child(motion::enter("sheet", sheet, 26., cx))
             .into_any_element()
     }
 }

@@ -2,6 +2,7 @@
 mod components;
 mod composer;
 mod link;
+mod motion;
 mod panels;
 mod settings;
 mod transcript;
@@ -71,12 +72,18 @@ pub struct Chat {
     focus: FocusHandle,
     root: FocusHandle,
     list: ListState,
+    show_jump: bool,
     field_scroll: ScrollHandle,
     selected: Option<Selection>,
     panel: Option<Panel>,
     mono: Option<SharedString>,
     look: Appearance,
     page: Page,
+    settings_scroll: [ScrollHandle; 3],
+    motion_menu: Option<Bounds<Pixels>>,
+    motion_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    effort_thumb: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    disclosures: crate::animation::Disclosures,
     popup_widget: Widget,
     popup_anchor: Option<Bounds<Pixels>>,
     geometry: widgets::Geometry,
@@ -111,6 +118,7 @@ impl Chat {
             }
         });
         let look = Appearance::load(&os.preferences());
+        cx.set_global(look.motion);
         let mut chat = Self {
             os,
             active: None,
@@ -143,6 +151,7 @@ impl Chat {
             root,
             focus: cx.focus_handle(),
             list,
+            show_jump: false,
             field_scroll: ScrollHandle::new(),
             selected: None,
             panel: None,
@@ -154,6 +163,11 @@ impl Chat {
                 .map(Into::into),
             look,
             page: Page::Chat,
+            settings_scroll: Default::default(),
+            motion_menu: None,
+            motion_anchor: Default::default(),
+            effort_thumb: Default::default(),
+            disclosures: Default::default(),
             popup_widget: Widget::Model,
             popup_anchor: None,
             geometry: widgets::Geometry::default(),
@@ -184,6 +198,8 @@ impl Chat {
     }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = None;
+        self.motion_menu = None;
+        self.effort_thumb.set(None);
         self.show_search = false;
         self.search = Draft::default();
         self.dragging = None;
@@ -398,6 +414,17 @@ impl Chat {
 }
 impl Render for Chat {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A short list can re-engage tail following on every layout while
+        // a disclosure grows. Pause through the final frame as well.
+        if self.disclosures.active() {
+            self.list.pause_following_tail();
+            if self
+                .disclosures
+                .advance(std::time::Instant::now(), motion::moves(cx))
+            {
+                w.request_animation_frame();
+            }
+        }
         let safe = safe_area(w);
         let focused = self.focus.is_focused(w);
         let ime = px(gpui_mobile::keyboard_height() / w.scale_factor());
@@ -444,7 +471,11 @@ impl Render for Chat {
             }))
             .map(|root| {
                 if settings {
-                    root.pb(safe.bottom).child(self.settings(cx))
+                    root.pb(safe.bottom)
+                        .child(motion::enter("settings-enter", self.settings(cx), 6., cx))
+                        .when_some(self.motion_menu, |d, anchor| {
+                            d.child(self.motion_options(anchor, w, cx))
+                        })
                 } else {
                     root.child(self.header(cx))
                         .child(
@@ -523,7 +554,7 @@ impl Chat {
             )
     }
     fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.dragging.take().is_some() {
+        if self.motion_menu.take().is_some() || self.dragging.take().is_some() {
             cx.notify();
             return;
         }

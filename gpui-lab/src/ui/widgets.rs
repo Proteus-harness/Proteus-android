@@ -419,7 +419,7 @@ impl Chat {
                             .flex_1()
                             .min_w_0()
                             .rounded(self.corners() * 0.5)
-                            .bg(rgb(FIELD))
+                            .bg(rgb(INPUT))
                             .child(self.field(w, cx)),
                     )
                 } else {
@@ -558,8 +558,13 @@ impl Chat {
             Panel::ModelList => self.model_list(w, cx),
             _ => self.metrics(),
         };
+        let page = match panel {
+            Panel::Models => "model",
+            Panel::ModelList => "list",
+            _ => "metrics",
+        };
         let popup = col()
-            .id(("popup", panel as usize))
+            .id("widget-popup")
             .min_h_0()
             .max_h(limit)
             .w(width)
@@ -575,7 +580,14 @@ impl Chat {
             .when_some(self.notice, |d, n| {
                 d.child(small().text_color(rgb(RED)).child(n))
             })
-            .child(body);
+            .child(
+                motion::PageTransition::new(
+                    "widget-page",
+                    page,
+                    body.max_h((limit - px(18.)).max(px(0.))).into_any_element(),
+                )
+                .resize(true),
+            );
         col()
             .absolute()
             .inset_0()
@@ -591,17 +603,12 @@ impl Chat {
                     .occlude()
                     .on_click(cx.listener(|chat, _, w, cx| chat.dismiss(w, cx))),
             )
-            .child(if self.look.animations {
-                popup
-                    .with_animation(
-                        ("show-popup", panel as usize),
-                        Animation::new(Duration::from_millis(145)).with_easing(ease_out_quint()),
-                        |d, t| d.relative().top(px(5. * (1. - t))).opacity(t),
-                    )
-                    .into_any_element()
-            } else {
-                popup.into_any_element()
-            })
+            .child(motion::enter(
+                "show-popup",
+                popup,
+                if header { 6. } else { -6. },
+                cx,
+            ))
             .into_any_element()
     }
 }

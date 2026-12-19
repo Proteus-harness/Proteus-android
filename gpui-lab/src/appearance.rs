@@ -6,6 +6,15 @@ use crate::wire::TurnInfo;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Motion {
+    #[default]
+    Full,
+    Reduced,
+    Off,
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(default)]
 pub struct Appearance {
@@ -22,7 +31,7 @@ pub struct Appearance {
     pub show_cache: bool,
     pub order: [TurnField; 6],
     pub widgets: Layout,
-    pub animations: bool,
+    pub motion: Motion,
 }
 
 impl Default for Appearance {
@@ -41,7 +50,7 @@ impl Default for Appearance {
             show_cache: false,
             order: TurnField::DEFAULT,
             widgets: Layout::default(),
-            animations: true,
+            motion: Motion::Full,
         }
     }
 }
@@ -52,6 +61,9 @@ impl Appearance {
             return Self::default();
         };
         if let Some(o) = value.as_object_mut() {
+            if o.remove("animations").and_then(|v| v.as_bool()) == Some(false) {
+                o.entry("motion").or_insert("off".into());
+            }
             if let Some(tokens) = o.remove("show_tokens") {
                 o.entry("show_input").or_insert(tokens.clone());
                 o.entry("show_output").or_insert(tokens);
@@ -144,6 +156,22 @@ pub fn tick(fraction: f32, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motion_preserves_opt_out_and_new_modes_survive_upgrades() {
+        assert_eq!(Appearance::load("{}").motion, Motion::Full);
+        assert_eq!(
+            Appearance::load(r#"{"animations":true}"#).motion,
+            Motion::Full
+        );
+        let old = Appearance::load(r#"{"animations":false,"corners":7}"#);
+        assert_eq!((old.motion, old.corners), (Motion::Off, 7.));
+        let v = Appearance::load(r#"{"animations":false,"motion":"reduced"}"#);
+        assert_eq!(v.motion, Motion::Reduced);
+        assert_eq!(
+            Appearance::load(&serde_json::to_string(&v).unwrap()).motion,
+            v.motion
+        );
+    }
     fn info() -> TurnInfo {
         TurnInfo {
             tps: Some(1.25),

@@ -48,6 +48,7 @@ def main():
             raise ValueError(f'Missing notice for {name}')
     with Path(sys.argv[2]).open('w', encoding='utf-8') as out:
         print('Proteus GPUI Lab — dependencies, including build tools and alternative licenses.', file=out)
+        print('Modified gpui-pre: Desktop fractional grid tracks (compat.py).', file=out)
         print('Modified gpui-mobile and gpui-pre-wgpu: file-backed Android fonts (compat.py).', file=out)
         print('Modified gpui-mobile: attach GpuiInputActivity to a host-owned surface (apk.sh).', file=out)
         if target.startswith('x86_64'):

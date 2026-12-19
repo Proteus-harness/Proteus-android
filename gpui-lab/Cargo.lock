@@ -3973,7 +3973,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-gpui-lab"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -3990,6 +3990,7 @@ dependencies = [
  "proteus-phone",
  "serde",
  "serde_json",
+ "smallvec",
  "unicode-segmentation",
  "url",
  "uuid",

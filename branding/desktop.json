@@ -6,6 +6,14 @@
     "src/ui/theme/proteus.json": "5affa94996d9f033f32215176e839d8ee1e26f868a800c83892c546f482524e8",
     "src/ui/shared.rs": "b7057188d3bb18daf39945051dacd8c253bd980e4b4aa75bf912f6d5c338d92d",
     "src/turn_caption.rs": "5a8f0205fc2484f2ca57be4179782d9d7bf8ea536f28743c08e0e918bff7e2ee",
-    "crates/remote/src/wire.rs": "beb36543dcf017d68e0c29198b16bf78259ad22337202a334b7930f72fdcb7ef"
+    "crates/remote/src/wire.rs": "beb36543dcf017d68e0c29198b16bf78259ad22337202a334b7930f72fdcb7ef",
+    "src/ui/motion/reveal.rs": "5d9eb1e55314ec8ae121c1ea371c2b2c8b08db399c5a95ab9706c144051f9ccf",
+    "src/ui/motion/transition.rs": "7ec96373124e44e5b2a1566e0c1caed78d8ec91426f73571be61ef54d8bb22c4",
+    "vendor/gpui-component/src/theme/contrast.rs": "ec15757f592c7b173622d1d562a5bf5224acedc370dd8c384e371f7843e42fb6",
+    "grid_template.rs": "ec12409ef81f8cdc22829a53ccba253da947a31cc8114dc1d082313994b24bf3",
+    "caption_runs.rs": "221a4bcb4978233de9e283670adf4def92f9b60724fdd8006a8bf6fce70f4d33",
+    "stepper.rs": "59d9dbbf08e65bdff909e36821037aca560f640bf4caeee1c25727d02b66ad9c",
+    "timing.rs": "147b996d162cee5f61e32cbeac2b146bd6d962f274225372099422b9f53bee6a",
+    "presence.rs": "a7e961723d1637464573990801944575cf5d6b7a0710df0f9125eeb8534cbc52"
   }
 }

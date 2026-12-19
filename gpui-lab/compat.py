@@ -26,15 +26,16 @@ def write_changed(path, text):
         path.write_text(text)
 
 
-def patch(name, version, path, transform):
+def patch(name, version, files):
     global lock
     pkg, = [p for p in packages if p['name'] == name and p['version'] == version]
     source = Path(pkg['manifest_path']).parent
     dest = out / name
-    edited = transform((source / path).read_text())
-    if not (dest / path).is_file() or (dest / path).read_text() != edited:
+    edited = {path: transform((source / path).read_text()) for path, transform in files.items()}
+    if any(not (dest / p).is_file() or (dest / p).read_text() != code for p, code in edited.items()):
         shutil.copytree(source, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git', 'target'))
-        (dest / path).write_text(edited)
+        for path, code in edited.items():
+            (dest / path).write_text(code)
     source_id = pkg['source']
     registry = 'crates-io' if source_id.startswith('registry+') else source_id.split('?')[0].removeprefix('git+')
     patches.setdefault(registry, []).append(name)
@@ -98,10 +99,34 @@ def goldfish(text):
 ''' + needle)
 
 
-patch('gpui-pre-wgpu', '0.3.12', 'src/cosmic_text_system.rs', file_fonts)
-patch('gpui-mobile', '0.1.0', 'src/android/platform.rs', android_fonts)
+def grid_template(text):
+    # Desktop's fractional track keeps animated height, paint and hit tests
+    # in the same layout pass. Keep the upstream 1fr default on other grids.
+    start = text.index('/// A simplified representation of the grid-template-* value')
+    end = text.index('/// The CSS styling', start)
+    return text[:start] + Path('../branding/grid_template.rs').read_text() + '\n' + text[end:]
+
+
+def grid_defaults(text):
+    marker = '            min_size: GridTemplateMinSize::'
+    if text.count(marker) != 6:
+        raise ValueError('Review gpui grid helpers')
+    return text.replace(marker, '            fraction: 1.,\n' + marker)
+
+
+def flexible_rows(text):
+    for minimum in ('length(0.0_f32)', 'min_content()'):
+        text = replace_once(text, f'minmax({minimum}, fr(1.0_f32))',
+                            f'minmax({minimum}, fr(template.fraction.max(0.)))')
+    return text
+
+
+patch('gpui-pre', '0.3.12', {'src/style.rs': grid_template,
+                             'src/styled.rs': grid_defaults, 'src/taffy.rs': flexible_rows})
+patch('gpui-pre-wgpu', '0.3.12', {'src/cosmic_text_system.rs': file_fonts})
+patch('gpui-mobile', '0.1.0', {'src/android/platform.rs': android_fonts})
 if target == 'x86_64-linux-android':
-    patch('wgpu-hal', '30.0.2', 'src/vulkan/semaphore_list.rs', goldfish)
+    patch('wgpu-hal', '30.0.2', {'src/vulkan/semaphore_list.rs': goldfish})
 for registry, names in patches.items():
     manifest += f'\n[patch."{registry}"]\n'
     for name in names:

@@ -482,6 +482,10 @@ impl Chat {
                             m.id == row
                                 && m.tool_layout.as_ref().and_then(|l| l.watch) == Some(watch)
                         }) {
+                            // A remote tool can grow again after its reveal has settled.
+                            if chat.thread.open.contains(&row) {
+                                chat.list.pause_following_tail();
+                            }
                             chat.thread.detail = Some((row, detail));
                             chat.refresh_rows(chat.anchor(), false);
                         }

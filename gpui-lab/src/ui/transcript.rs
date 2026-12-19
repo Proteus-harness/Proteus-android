@@ -13,18 +13,24 @@ fn key(id: &str, block: usize) -> usize {
     (id, block).hash(&mut h);
     h.finish() as usize
 }
-// A retained child owns both the pulse and the seconds. Its timer does not
-// rebuild the transcript (or parse markdown) on static, silent turns.
+include!("../../../branding/caption_runs.rs");
+
+// Only the caption is invalidated on a timer; never rebuild the chat or
+// reparse its Markdown on every frame of the highlight.
 pub(super) struct Activity {
     since: Instant,
-    pub(super) animate: bool,
     tick: Option<Task<()>>,
 }
 impl Render for Activity {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let elapsed = self.since.elapsed();
+        let moving = motion::moves(cx) && w.is_window_active();
         if self.tick.is_none() {
-            let wait = Duration::from_secs(elapsed.as_secs() + 1) - elapsed;
+            let wait = if moving {
+                Duration::from_secs_f32(1. / 24.)
+            } else {
+                Duration::from_secs(elapsed.as_secs() + 1) - elapsed
+            };
             self.tick = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |this, cx| {
@@ -33,23 +39,21 @@ impl Render for Activity {
                 });
             }));
         }
-        let caption = small().text_size(px(14.)).child("Думаю");
-        let caption = if self.animate && !cx.reduce_motion() {
-            caption
-                .with_animation(
-                    "thinking",
-                    Animation::new(Duration::from_millis(1200))
-                        .repeat()
-                        .with_max_fps(24.),
-                    |d, t| d.opacity(0.65 + (t * std::f32::consts::PI).sin() * 0.35),
-                )
-                .into_any_element()
-        } else {
-            caption.into_any_element()
-        };
+        let phase = moving.then(|| (elapsed.as_millis() % 1200) as f32 / 1200.);
+        let runs = caption_runs(
+            "Думаю",
+            &w.text_style(),
+            rgb(DIM).into(),
+            rgb(INK).into(),
+            phase,
+        );
         row()
             .gap(px(8.))
-            .child(caption)
+            .child(
+                small()
+                    .text_size(px(14.))
+                    .child(StyledText::new("Думаю").with_runs(runs)),
+            )
             .child(small().child(format!("{} с", elapsed.as_secs())))
     }
 }
@@ -95,14 +99,16 @@ impl Chat {
             .then(|| self.anchor())
             .flatten();
         let new_run = reset || self.thread.tail.run_id != state.run_id;
+        if reset {
+            self.show_jump = false;
+            self.disclosures = Default::default();
+        }
         self.thread.replace(state);
         if !self.thread.thinking() {
             self.thinking = None;
         } else if new_run || self.thinking.is_none() {
-            let animate = self.look.animations;
             self.thinking = Some(cx.new(|_| Activity {
                 since: Instant::now(),
-                animate,
                 tick: None,
             }));
         }
@@ -138,7 +144,7 @@ impl Chat {
         }
     }
     pub(super) fn transcript(&self, cx: &Context<Self>) -> AnyElement {
-        list(
+        let transcript = list(
             self.list.clone(),
             cx.processor(|chat, i, w, cx| {
                 // The leading overdraw also mounts Earlier on a short initial
@@ -165,8 +171,59 @@ impl Chat {
         )
         .flex_1()
         .min_h_0()
-        .w_full()
-        .into_any_element()
+        .w_full();
+        // Observe the actual last row after layout (also on IME resize and
+        // disclosure frames). The scrollbar only knows measured row heights.
+        let list = self.list.clone();
+        let view = cx.weak_entity();
+        let shown = self.show_jump;
+        col()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(transcript)
+            .on_children_prepainted(move |_, w, cx| {
+                let viewport = list.viewport_bounds();
+                let below = viewport.size.height > px(0.)
+                    && list.item_count().checked_sub(1).is_some_and(|last| {
+                        list.bounds_for_item(last)
+                            .is_none_or(|b| b.bottom() > viewport.bottom() + px(1.))
+                    });
+                if below != shown {
+                    let view = view.clone();
+                    w.defer(cx, move |_, cx| {
+                        let _ = view.update(cx, |chat, cx| {
+                            chat.show_jump = below;
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .when(shown && self.selected.is_none(), |body| {
+                let jump = button("jump-latest", "К последним сообщениям")
+                    .child(
+                        row()
+                            .size(px(32.))
+                            .rounded_full()
+                            .bg(rgb(FIELD))
+                            .justify_center()
+                            .child(icon("arrow-down", 16., INK)),
+                    )
+                    .on_click(cx.listener(|chat, _, _, cx| {
+                        chat.jump_latest();
+                        cx.notify();
+                    }));
+                body.child(
+                    row()
+                        .absolute()
+                        .bottom(px(4.))
+                        .w_full()
+                        .justify_center()
+                        .child(motion::enter("jump-enter", jump, 5., cx)),
+                )
+            })
+            .into_any_element()
     }
     fn render_row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
         let item = &self.items[i];
@@ -215,7 +272,7 @@ impl Chat {
                     return body.children(self.thinking.clone()).into_any_element();
                 }
                 Row::Tools(r) => {
-                    body = body.child(self.tools(r.clone(), cx));
+                    body = body.child(self.tools(i, r.clone(), cx));
                     r.end - 1
                 }
                 Row::Message(n) => {
@@ -272,7 +329,24 @@ impl Chat {
         }
         body.into_any_element()
     }
-    fn tools(&self, r: Range<usize>, cx: &Context<Self>) -> Div {
+    fn toggle_tool(&mut self, id: &str, index: usize, cx: &mut Context<Self>) -> bool {
+        let open = !self.thread.open.remove(id);
+        if open {
+            self.thread.open.insert(id.to_owned());
+        }
+        self.list.pause_following_tail();
+        if motion::moves(cx) {
+            self.disclosures.toggle(id, open, Instant::now());
+        }
+        // Reflow only this virtual row. Preserve the reader's absolute offset
+        // instead of shifting the whole list proportionally with its height.
+        if index < self.list.item_count() {
+            self.list.remeasure_items(index..index + 1);
+        }
+        cx.notify();
+        open
+    }
+    fn tools(&self, index: usize, r: Range<usize>, cx: &Context<Self>) -> Div {
         let first = &self.thread.rows[r.start];
         let chain = first
             .tool_layout
@@ -281,9 +355,12 @@ impl Chat {
             .unwrap_or(&first.id);
         let id = format!("chain:{chain}");
         let open = self.thread.open.contains(&id);
+        let now = Instant::now();
+        let group = key(&id, 0);
+        let progress = self.disclosures.progress(&id, open, now);
         let rows = &self.thread.rows[r.clone()];
         let (glyph, color) = status(rows);
-        let header = line(("chain", key(&id, 0)), "Вызовы инструментов")
+        let header = line(("chain", group), "Вызовы инструментов")
             .ml(px(-9.))
             .child(icon(glyph, 14., color))
             .child(
@@ -291,26 +368,15 @@ impl Chat {
                     .text_size(px(14.))
                     .child(shared::tool_count(r.len(), 0)),
             )
-            .child(icon(
-                if open {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                14.,
-                DIM,
-            ))
+            .child(motion::chevron("group-chevron", open, 14., cx))
             .on_click(cx.listener(move |chat, _, _, cx| {
-                if !chat.thread.open.remove(&id) {
-                    chat.thread.open.insert(id.clone());
-                }
-                chat.list.remeasure();
-                cx.notify();
+                chat.toggle_tool(&id, index, cx);
             }));
-        let mut chain = col().when(self.look.compact_tools, |d| d.child(header));
-        if self.look.compact_tools && !open {
+        let chain = col().when(self.look.compact_tools, |d| d.child(header));
+        if self.look.compact_tools && !open && progress.is_none() {
             return chain;
         }
+        let mut contents = col().w_full().min_w_0();
         for m in rows {
             let (glyph, color) = status(std::slice::from_ref(m));
             let layout = m.tool_layout.as_ref();
@@ -335,44 +401,39 @@ impl Chat {
                     d.child(small().text_color(rgb(GREEN)).child(format!("+{a}")))
                         .child(small().text_color(rgb(RED)).child(format!("−{b}")))
                 })
-                .child(icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    13.,
-                    DIM,
-                ))
+                .child(motion::chevron("tool-chevron", expanded, 13., cx))
                 .on_click(cx.listener(move |chat, _, w, cx| {
-                    if !chat.thread.open.remove(&id) {
-                        chat.thread.open.insert(id.clone());
-                        if let Some(watch) = watch {
-                            chat.query(Query::Detail(watch, id.clone()), w, cx);
-                        }
+                    if chat.toggle_tool(&id, index, cx)
+                        && let Some(watch) = watch
+                    {
+                        chat.query(Query::Detail(watch, id.clone()), w, cx);
                     }
-                    chat.list.remeasure();
-                    cx.notify();
                 }));
             tool = tool.child(heading);
-            if expanded {
+            let progress = self.disclosures.progress(&m.id, expanded, now);
+            if expanded || progress.is_some() {
+                let mut details = col().min_w_0().w_full();
                 if let Some((_, detail)) = self.thread.detail.as_ref().filter(|(id, _)| id == &m.id)
                 {
                     for (n, text) in [&detail.subject, &detail.output].into_iter().enumerate() {
                         if !text.is_empty() {
-                            tool = tool.child(self.code(key(&m.id, n), "", text, cx));
+                            details = details.child(self.code(key(&m.id, n), "", text, cx));
                         }
                     }
                     if detail.truncated {
-                        tool = tool.child(small().child("Вывод сокращён"));
+                        details = details.child(small().child("Вывод сокращён"));
                     }
                 } else {
-                    tool = tool.child(self.code(k, "", &m.text, cx));
+                    details = details.child(self.code(k, "", &m.text, cx));
                 }
+                tool = tool.child(motion::reveal(("details", k), progress, details));
             }
-            chain = chain.child(tool);
+            contents = contents.child(tool);
         }
-        chain
+        if self.look.compact_tools {
+            return chain.child(motion::reveal(("reveal-chain", group), progress, contents));
+        }
+        contents
     }
     fn answer(&self, m: &Message, cx: &Context<Self>) -> Div {
         let mut body = col().gap(px(14.)).min_w_0();

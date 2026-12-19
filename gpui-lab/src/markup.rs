@@ -142,7 +142,12 @@ mod tests {
     #[test]
     fn desktop_sample_and_rich_text() {
         let state: crate::wire::State = serde_json::from_str(include_str!("preview.json")).unwrap();
-        let layout = blocks(&state.messages[1].text);
+        let answer = state
+            .messages
+            .iter()
+            .find(|m| matches!(m.role, crate::wire::Role::Assistant))
+            .expect("the example ends with a rich-text answer");
+        let layout = blocks(&answer.text);
         assert_eq!(layout.len(), 4);
         assert!(matches!(&layout[1],Block::Paragraph{prefix,..} if prefix=="•"));
         let layout = blocks(
