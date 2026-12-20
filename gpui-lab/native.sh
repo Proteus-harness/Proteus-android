@@ -21,7 +21,9 @@ if [[ $target == aarch64-linux-android ]] && ! printf '.arch_extension lse128\n.
     "$clang" -x assembler -c -o /dev/null - 2>/dev/null; then
     flags+=' --cfg portable_atomic_no_outline_atomics'
 fi
-python3 compat.py "$target"
+metadata=()
+if [[ $# -ge 2 ]]; then metadata+=("$2"); fi
+python3 compat.py "$target" "${metadata[@]}"
 env "CC_$key=$clang" "AR_$key=$bin/llvm-ar" "CXX_$key=$clang++" \
     "CARGO_TARGET_${key^^}_LINKER=$clang" \
     "CARGO_TARGET_${key^^}_RUSTFLAGS=$flags" \

@@ -4,14 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 : "${ANDROID_HOME:?Set ANDROID_HOME}"
 abi=${1:-arm64-v8a}
-./native.sh "$abi"
 tools=$ANDROID_HOME/build-tools/36.1.0
 android=$ANDROID_HOME/platforms/android-36/android.jar
 out=$PWD/build
+mkdir -p -- "$out"
 work=$(mktemp -d "$out/apk.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+./native.sh "$abi" "$work/metadata.json"
 # Use the IME and clipboard bridges from the exact Cargo.lock checkout.
-gp=$(python3 notices.py "$abi" "$work/NOTICES.txt")
+gp=$(python3 notices.py "$abi" "$work/NOTICES.txt" "$work/metadata.json")
 mkdir -p "$work/classes" "$work/dex"
 # Pin the QR decoder independently of any local build tool caches.
 sha=71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13

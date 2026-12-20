@@ -19,9 +19,15 @@ MIT = {
 
 def main():
     target = {'arm64-v8a': 'aarch64-linux-android', 'x86_64': 'x86_64-linux-android'}[sys.argv[1]]
-    packages = json.loads(subprocess.check_output([
-        '../scripts/forge', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target
-    ]))['packages']
+    if len(sys.argv) > 3:
+        receipt = json.loads(Path(sys.argv[3]).read_text())
+        if receipt['target'] != target:
+            raise ValueError('Cargo metadata target does not match this APK')
+        packages = receipt['packages']
+    else:
+        packages = json.loads(subprocess.check_output([
+            '../scripts/forge', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target
+        ]))['packages']
     mobile, = [pkg for pkg in packages if pkg['name'] == 'gpui-mobile']
     print(Path(mobile['manifest_path']).parent)
     terms = defaultdict(list)
@@ -33,7 +39,7 @@ def main():
         ident = pkg['name'] + '-' + pkg['version']
         folder = Path(pkg['manifest_path']).parent
         name = f"{ident} ({pkg['license']})"
-        notices = sorted(f for f in folder.iterdir() if f.is_file() and
+        notices = sorted(f for f in folder.iterdir() if f.is_file() and f != Path(__file__).resolve() and
                          f.name.lower().startswith(('license', 'licence', 'copying', 'notice')))
         if notices:
             for path in notices:

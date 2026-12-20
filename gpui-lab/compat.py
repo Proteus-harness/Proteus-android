@@ -10,6 +10,9 @@ target = sys.argv[1]
 packages = json.loads(subprocess.check_output([
     '../scripts/forge', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target
 ]))['packages']
+# Hand the original locked graph to the packaging step, not the patched graph.
+if len(sys.argv) > 2:
+    Path(sys.argv[2]).write_text(json.dumps({'target': target, 'packages': packages}))
 # Keep a separate manifest so Cargo treats the adjusted packages as path
 # dependencies. A global paths= override would also affect wgpu-hal 29.
 out = Path('build') / target
