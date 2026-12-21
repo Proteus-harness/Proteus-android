@@ -1,2 +1,5 @@
 *.sh text eol=lf
 *.png binary
+/scripts/forge text eol=lf
+# Android checks these Desktop snapshots against hashes of their original bytes.
+/branding/** -text

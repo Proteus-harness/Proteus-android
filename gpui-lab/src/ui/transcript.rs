@@ -1,9 +1,10 @@
 //! Virtualize at message/chain granularity, preserve the visible row by its
 //! opaque ID across historical inserts and streaming tail replacements.
-use super::*;
+use super::{link::HistoryLoad, *};
 use crate::{
     draft::words,
     markup::{self, Block},
+    session::tool_chain,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
@@ -58,8 +59,108 @@ impl Render for Activity {
     }
 }
 
-type Anchor = Option<(String, Pixels)>;
+fn replace_virtual_rows(
+    thread: &Thread, items: &mut Vec<Row>, stable: usize, had_activity: bool,
+) -> usize {
+    if stable == 0 {
+        // A reset may retire a long history. Keep the new, smaller buffer.
+        *items = thread.display_rows();
+        return 0;
+    }
+
+    let activity = thread.thinking();
+    let earlier = thread.has_earlier_row();
+    let (mut count, raw) = if !had_activity
+        && !activity
+        && matches!(items.first(), Some(Row::Earlier)) == earlier
+    {
+        // No synthetic Activity row interrupts the ordering by raw index.
+        // Reproject the boundary row, even if it was wholly stable: a
+        // replacement may extend its tool group into the new live suffix.
+        let first = items.partition_point(|row| match row {
+            Row::Earlier => true,
+            Row::Message(index) => *index + 1 < stable,
+            Row::Tools(range) => range.end < stable,
+            Row::Activity => false,
+        });
+        match items.get(first) {
+            Some(Row::Message(raw)) if *raw > 0 => (first, *raw),
+            Some(Row::Tools(range)) if range.start > 0 => (first, range.start),
+            _ => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+    let mut prefix = count;
+    thread.for_each_display_row_from(raw, activity, |row| {
+        if let Some(old) = items.get_mut(count) {
+            if prefix == count
+                && *old == row
+                && match &row {
+                    Row::Earlier => true,
+                    Row::Message(index) => *index < stable,
+                    Row::Tools(range) => range.end <= stable,
+                    Row::Activity => false,
+                }
+            {
+                prefix += 1;
+            } else {
+                *old = row;
+            }
+        } else {
+            items.push(row);
+        }
+        count += 1;
+    });
+    items.truncate(count);
+    // A same-view update can move its anchor backwards into retained history.
+    // Do not hold a large projection after that suffix has been discarded.
+    if items.capacity() > count.saturating_mul(2).max(256) {
+        *items = std::mem::take(items).into_boxed_slice().into_vec();
+    }
+    prefix
+}
+
+type Anchor = Option<(usize, String, Pixels)>;
+
+#[derive(Clone, Copy)]
+enum ToolDisclosure<'a> {
+    Group { key: &'a str, member: &'a str },
+    Row(&'a str),
+}
+
+impl<'a> ToolDisclosure<'a> {
+    fn key(self) -> &'a str {
+        match self {
+            Self::Group { key, .. } | Self::Row(key) => key,
+        }
+    }
+
+    fn matches(self, row: &Row, thread: &Thread) -> bool {
+        let Row::Tools(range) = row else { return false };
+        let member = match self {
+            Self::Group { key, member } => {
+                if key.strip_prefix("chain:") != Some(tool_chain(&thread.rows[range.start])) {
+                    return false;
+                }
+                member
+            }
+            Self::Row(id) => id,
+        };
+        range.clone().any(|i| thread.rows[i].id == member)
+    }
+}
+
 impl Chat {
+    pub(super) fn reset_transcript(&mut self) {
+        self.thread = Thread::default();
+        self.thinking = None;
+        // This visit is gone. Do not keep the long list's backing allocation
+        // while another chat is opening or the phone has been forgotten.
+        self.items = Vec::new();
+        self.list.reset(0);
+    }
+
     pub(super) fn preload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.ready || self.panel.is_some() || self.selected.is_some() {
             return;
@@ -71,9 +172,17 @@ impl Chat {
         // A single row can be a 96 KiB response. Don't traverse earlier
         // fragments just because its row index is small.
         if at.item_ix <= 3 && at.offset_in_item < px(220.) {
-            self.load_earlier(cursor, w, cx);
+            self.load_earlier(cursor, HistoryLoad::Auto, w, cx);
         }
     }
+    pub(super) fn return_to_live(&mut self) {
+        self.pager.stay_live();
+        if self.thread.release_reading() {
+            self.refresh_rows(None, false);
+        }
+        self.jump_latest();
+    }
+
     pub(super) fn jump_latest(&self) {
         if self.look.autoscroll {
             self.list.set_follow_mode(FollowMode::Tail);
@@ -82,17 +191,23 @@ impl Chat {
             self.list.scroll_to_end();
         }
     }
-    pub(super) fn anchor(&self) -> Anchor {
+    fn visible_anchor(&self) -> Option<(ListOffset, &Row)> {
         let at = self.list.logical_scroll_top();
         let item = self.items.get(at.item_ix)?;
         // Anchor content, not the movable load-more control. A page may be
         // several screens high, or it may contain no displayable rows.
-        let (item, offset) = if matches!(item, Row::Earlier) {
-            (self.items.get(at.item_ix + 1)?, px(0.))
+        if matches!(item, Row::Earlier) {
+            let item_ix = at.item_ix + 1;
+            let at = ListOffset { item_ix, offset_in_item: px(0.) };
+            Some((at, self.items.get(item_ix)?))
         } else {
-            (item, at.offset_in_item)
-        };
-        Some((item.key(&self.thread).to_owned(), offset))
+            Some((at, item))
+        }
+    }
+
+    pub(super) fn anchor(&self) -> Anchor {
+        let (at, item) = self.visible_anchor()?;
+        Some((at.item_ix, item.key(&self.thread).to_owned(), at.offset_in_item))
     }
     pub(super) fn replace(&mut self, state: wire::State, reset: bool, cx: &mut Context<Self>) {
         let anchor = (!reset && !self.list.is_following_tail())
@@ -103,7 +218,12 @@ impl Chat {
             self.show_jump = false;
             self.disclosures = Default::default();
         }
+        let before = self.thread.retained_history_rows();
+        let had_activity = before > 0 && self.thread.thinking();
         self.thread.replace(state);
+        // A sliding live window can retire previously live tool rows and
+        // clear their watch. Only trust the prefix before both boundaries.
+        let stable = before.min(self.thread.retained_history_rows());
         if !self.thread.thinking() {
             self.thinking = None;
         } else if new_run || self.thinking.is_none() {
@@ -112,35 +232,78 @@ impl Chat {
                 tick: None,
             }));
         }
-        self.refresh_rows(anchor, false);
+        // During a disclosure animation even an unchanged older tool row
+        // can be changing height. Keep the existing full reflow in that case.
+        let stable = if reset || self.disclosures.active() { 0 } else { stable };
+        self.refresh_rows_from(anchor, false, stable, had_activity);
         if reset {
             self.jump_latest();
         }
     }
+    pub(super) fn replace_tool_detail(&mut self, row: String, detail: wire::ToolDetail) {
+        let anchor = self.visible_anchor().map(|(at, _)| at);
+        let old = self.thread.detail.as_ref().map(|(id, _)| id.as_str());
+        let [previous, current] = self.thread.find_rows(&self.items, [old, Some(&row)]);
+        self.thread.detail = Some((row, detail));
+
+        // This changes content, not the transcript's rows. Replacing the
+        // one stored detail can resize its old and new virtual groups.
+        for index in [previous, current.filter(|&i| Some(i) != previous)]
+            .into_iter()
+            .flatten()
+        {
+            self.list.remeasure_items(index..index + 1);
+        }
+        if let Some(at) = anchor {
+            self.list.scroll_to(at);
+        }
+    }
+
     pub(super) fn refresh_rows(&mut self, anchor: Anchor, prepend: bool) {
-        self.items = self.thread.display_rows();
+        self.refresh_rows_from(anchor, prepend, 0, false);
+    }
+
+    fn refresh_rows_from(
+        &mut self, anchor: Anchor, prepend: bool, stable: usize, had_activity: bool,
+    ) {
+        let start = replace_virtual_rows(&self.thread, &mut self.items, stable, had_activity);
         let size = self.items.len();
         let old = self.list.item_count();
         if old != size {
             let at = size.min(old);
             self.list.splice(at..old, size - at);
         }
-        self.list.remeasure_items(0..size);
+        if start > 0 && matches!(self.items.first(), Some(Row::Earlier)) {
+            // Its loading/retry label is independent of the message rows.
+            self.list.remeasure_items(0..1);
+        }
+        self.list.remeasure_items(start..size);
         if prepend {
             self.list.pause_following_tail();
         }
-        if let Some((id, offset)) = anchor
-            && let Some(n) = self.thread.find_row(&self.items, &id)
+        if !self.restore_anchor(anchor, start) && prepend {
+            self.list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    fn restore_anchor(&self, anchor: Anchor, stable_prefix: usize) -> bool {
+        // The verified virtual prefix still maps to the same messages.
+        // Outside it, look up the ID to account for prepends and regrouping.
+        if let Some((index, id, offset)) = anchor
+            && let Some(n) = (index < stable_prefix)
+                .then_some(index)
+                .or_else(|| self.thread.find_row(&self.items, &id))
         {
             self.list.scroll_to(ListOffset {
                 item_ix: n,
                 offset_in_item: offset,
             });
-        } else if prepend {
-            self.list.scroll_to(ListOffset {
-                item_ix: 0,
-                offset_in_item: px(0.),
-            });
+            true
+        } else {
+            false
         }
     }
     pub(super) fn transcript(&self, cx: &Context<Self>) -> AnyElement {
@@ -211,7 +374,7 @@ impl Chat {
                             .child(icon("arrow-down", 16., INK)),
                     )
                     .on_click(cx.listener(|chat, _, _, cx| {
-                        chat.jump_latest();
+                        chat.return_to_live();
                         cx.notify();
                     }));
                 body.child(
@@ -239,7 +402,8 @@ impl Chat {
                 Row::Earlier => {
                     let mut top = col().items_center();
                     if let Some(cursor) = self.thread.previous() {
-                        let label = if self.pager.loading.is_some() {
+                        let loading = self.pager.loading.is_some();
+                        let label = if loading {
                             "Загрузка…"
                         } else if self.pager.failed == Some(cursor) {
                             if self.pager.stale {
@@ -257,10 +421,11 @@ impl Chat {
                                 .bg(rgb(SURFACE))
                                 .rounded(self.corners() * 0.5)
                                 .text_size(px(14.))
-                                .on_click(cx.listener(move |chat, _, w, cx| {
-                                    chat.pager.scrolled();
-                                    chat.load_earlier(cursor, w, cx);
-                                })),
+                                .when(!loading, |d| {
+                                    d.on_click(cx.listener(move |chat, _, w, cx| {
+                                        chat.load_earlier(cursor, HistoryLoad::Tap, w, cx);
+                                    }))
+                                }),
                         );
                     }
                     if self.thread.clipped {
@@ -289,12 +454,12 @@ impl Chat {
                                             rgb(INK).into(),
                                             self.corners(),
                                         )
-                                        .child(self.selectable(k, &m.text, vec![], cx)),
+                                        .child(self.selectable(k, m.text.clone(), vec![], cx)),
                                     ),
                                 )
                             }
                             Role::Assistant => body.child(self.answer(m, cx)),
-                            _ => body.child(small().child(self.selectable(k, &m.text, vec![], cx))),
+                            _ => body.child(small().child(self.selectable(k, m.text.clone(), vec![], cx))),
                         };
                     *n
                 }
@@ -304,32 +469,52 @@ impl Chat {
             let caption = self.look.caption(message.timestamp_ms, t);
             let id = message.id.clone();
             let k = key(&id, usize::MAX);
+            let visit = self.visit;
             body = body.child(
                 row()
                     .ml(px(-10.))
                     .mt(px(1.))
                     .child(
-                        button(("copy", k), "Скопировать ответ")
-                            .child(if self.copied == Some(k) {
+                        button(("copy", k), "Скопировать текст ответа")
+                            .child(if self.copied.is_some_and(|(id, _)| id == k) {
                                 icon("check", 16., GREEN)
                             } else {
                                 icon("copy", 16., DIM)
                             })
                             .on_click(cx.listener(move |chat, _, _, cx| {
-                                if let Some(n) = chat.thread.rows.iter().position(|m| m.id == id) {
-                                    let text = chat.thread.answer(n);
-                                    if !text.is_empty() {
-                                        chat.copy(text, k, cx);
-                                    }
-                                }
+                                chat.copy_visible_answer(visit, end, &id, cx);
                             })),
                     )
-                    .child(small().flex_1().min_w_0().child(caption)),
+                    .child(small().flex_1().min_w_0().child(if self.copied == Some((k, true)) {
+                        "Скопирована часть ответа".to_owned()
+                    } else {
+                        caption
+                    })),
             );
         }
         body.into_any_element()
     }
-    fn toggle_tool(&mut self, id: &str, index: usize, cx: &mut Context<Self>) -> bool {
+    fn toggle_tool(
+        &mut self,
+        target: ToolDisclosure<'_>,
+        visit: u64,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.visit != visit || self.panel.is_some() {
+            return false;
+        }
+        // History can prepend or merge groups between paint and dispatch.
+        // Remeasure the current matching row, never its old neighbor.
+        let matches = |row: &Row| target.matches(row, &self.thread);
+        let index = if self.items.get(index).is_some_and(&matches) {
+            index
+        } else if let Some(current) = self.items.iter().position(matches) {
+            current
+        } else {
+            return false;
+        };
+        let id = target.key();
         let open = !self.thread.open.remove(id);
         if open {
             self.thread.open.insert(id.to_owned());
@@ -347,38 +532,45 @@ impl Chat {
         open
     }
     fn tools(&self, index: usize, r: Range<usize>, cx: &Context<Self>) -> Div {
-        let first = &self.thread.rows[r.start];
-        let chain = first
-            .tool_layout
-            .as_ref()
-            .and_then(|l| l.chain.as_deref())
-            .unwrap_or(&first.id);
-        let id = format!("chain:{chain}");
-        let open = self.thread.open.contains(&id);
+        let visit = self.visit;
         let now = Instant::now();
-        let group = key(&id, 0);
-        let progress = self.disclosures.progress(&id, open, now);
-        let rows = &self.thread.rows[r.clone()];
-        let (glyph, color) = status(rows);
-        let header = line(("chain", group), "Вызовы инструментов")
-            .ml(px(-9.))
-            .child(icon(glyph, 14., color))
-            .child(
-                small()
-                    .text_size(px(14.))
-                    .child(shared::tool_count(r.len(), 0)),
-            )
-            .child(motion::chevron("group-chevron", open, 14., cx))
-            .on_click(cx.listener(move |chat, _, _, cx| {
-                chat.toggle_tool(&id, index, cx);
-            }));
-        let chain = col().when(self.look.compact_tools, |d| d.child(header));
-        if self.look.compact_tools && !open && progress.is_none() {
-            return chain;
-        }
+        let rows = self.thread.rows.range(r.clone());
+        let compact = if self.look.compact_tools {
+            let first = &self.thread.rows[r.start];
+            let id = format!("chain:{}", tool_chain(first));
+            let member = first.id.clone();
+            let open = self.thread.open.contains(&id);
+            let group = key(&id, 0);
+            let progress = self.disclosures.progress(&id, open, now);
+            let (glyph, color) = status(rows.clone());
+            let header = line(("chain", group), "Вызовы инструментов")
+                .ml(px(-9.))
+                .child(icon(glyph, 14., color))
+                .child(
+                    small()
+                        .text_size(px(14.))
+                        .child(shared::tool_count(r.len(), 0)),
+                )
+                .child(motion::chevron("group-chevron", open, 14., cx))
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    chat.toggle_tool(
+                        ToolDisclosure::Group { key: &id, member: &member },
+                        visit,
+                        index,
+                        cx,
+                    );
+                }));
+            let chain = col().child(header);
+            if !open && progress.is_none() {
+                return chain;
+            }
+            Some((chain, group, progress))
+        } else {
+            None
+        };
         let mut contents = col().w_full().min_w_0();
         for m in rows {
-            let (glyph, color) = status(std::slice::from_ref(m));
+            let (glyph, color) = status(std::iter::once(m));
             let layout = m.tool_layout.as_ref();
             let watch = layout.and_then(|l| l.watch);
             let id = m.id.clone();
@@ -403,10 +595,10 @@ impl Chat {
                 })
                 .child(motion::chevron("tool-chevron", expanded, 13., cx))
                 .on_click(cx.listener(move |chat, _, w, cx| {
-                    if chat.toggle_tool(&id, index, cx)
+                    if chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx)
                         && let Some(watch) = watch
                     {
-                        chat.query(Query::Detail(watch, id.clone()), w, cx);
+                        chat.request_tool_detail(watch, id.clone(), w, cx);
                     }
                 }));
             tool = tool.child(heading);
@@ -417,30 +609,97 @@ impl Chat {
                 {
                     for (n, text) in [&detail.subject, &detail.output].into_iter().enumerate() {
                         if !text.is_empty() {
-                            details = details.child(self.code(key(&m.id, n), "", text, cx));
+                            details = details.child(self.code(key(&m.id, n), "", text.clone(), cx));
                         }
                     }
                     if detail.truncated {
                         details = details.child(small().child("Вывод сокращён"));
                     }
                 } else {
-                    details = details.child(self.code(k, "", &m.text, cx));
+                    details = details.child(self.code(k, "", m.text.clone(), cx));
                 }
                 tool = tool.child(motion::reveal(("details", k), progress, details));
             }
             contents = contents.child(tool);
         }
-        if self.look.compact_tools {
-            return chain.child(motion::reveal(("reveal-chain", group), progress, contents));
+        if let Some((chain, group, progress)) = compact {
+            chain.child(motion::reveal(("reveal-chain", group), progress, contents))
+        } else {
+            contents
         }
-        contents
     }
+    fn copy_visible_answer(
+        &mut self,
+        visit: u64,
+        index: usize,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.visit != visit {
+            return;
+        }
+        let is_footer = |row: &Message| row.id == id && row.turn.is_some();
+        let rows = &self.thread.rows;
+        let Some(end) = rows
+            .get(index)
+            .filter(|row| is_footer(row))
+            .map(|_| index)
+            .or_else(|| rows.iter().rposition(is_footer))
+        else {
+            return;
+        };
+
+        const LOAD: &str = "Текст ответа ещё не загружен. Откройте предыдущие сообщения.";
+        const UNAVAILABLE: &str = "Текст ответа недоступен в показанной истории.";
+        const EMPTY: &str = "В этом ходе нет текста ответа.";
+
+        let (text, partial) = self.thread.answer_with_coverage(end);
+        if text.is_empty() {
+            self.notice = Some(if !partial {
+                EMPTY
+            } else if self.thread.previous().is_some() {
+                LOAD
+            } else {
+                UNAVAILABLE
+            });
+            cx.notify();
+        } else {
+            if matches!(self.notice, Some(LOAD | UNAVAILABLE | EMPTY)) {
+                self.notice = None;
+            }
+            self.copy(text, key(id, usize::MAX), partial, cx);
+        }
+    }
+
+    fn answer_shell(place: markup::Placement, was_item: bool) -> Div {
+        row()
+            .items_start()
+            .min_w_0()
+            .when(place.quote, |d| {
+                d.border_l_2()
+                    .border_color(rgb(DIM))
+                    .pl(px(10.))
+                    .text_color(rgb(QUIET))
+            })
+            .when(place.depth > 0, |d| {
+                d.pl(px(5. + place.depth.saturating_sub(1).min(4) as f32 * 14.))
+                    .when(was_item, |d| d.mt(px(-8.)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(px(17.))
+                            .text_color(rgb(QUIET))
+                            .child(place.prefix),
+                    )
+            })
+    }
+
     fn answer(&self, m: &Message, cx: &Context<Self>) -> Div {
         let mut body = col().gap(px(14.)).min_w_0();
         let mut was_item = false;
         for (i, block) in markup::blocks(&m.text).into_iter().enumerate() {
             let k = key(&m.id, i);
-            match block {
+            let (place, content) = match block {
                 Block::Paragraph {
                     text,
                     prefix,
@@ -468,45 +727,28 @@ impl Chat {
                             )
                         })
                         .collect();
-                    let p = row()
-                        .items_start()
-                        .min_w_0()
-                        .when(heading > 0, |d| {
-                            d.font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(if heading == 1 { 21. } else { 18. }))
-                        })
-                        .when(quote, |d| {
-                            d.border_l_2()
-                                .border_color(rgb(DIM))
-                                .pl(px(10.))
-                                .text_color(rgb(QUIET))
-                        })
-                        .when(depth > 0, |d| {
-                            d.pl(px(5. + depth.saturating_sub(1).min(4) as f32 * 14.))
-                                .when(was_item, |d| d.mt(px(-8.)))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .min_w(px(17.))
-                                        .text_color(rgb(QUIET))
-                                        .child(prefix),
-                                )
-                        })
-                        .child(
-                            self.selectable(k, &text.value, spans, cx)
-                                .min_w_0()
-                                .flex_1(),
-                        );
+                    let p = Self::answer_shell(
+                        markup::Placement {
+                            prefix,
+                            quote,
+                            depth,
+                        },
+                        was_item,
+                    )
+                    .when(heading > 0, |d| {
+                        d.font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(if heading == 1 { 21. } else { 18. }))
+                    })
+                    .child(self.selectable(k, text.value, spans, cx).min_w_0().flex_1());
                     was_item = depth > 0;
                     body = body.child(p);
                     continue;
                 }
-                Block::Code(language, text) => {
-                    body = body.child(self.code(k, &language, &text, cx))
-                }
-                Block::Table(rows) => {
+                Block::Code(language, text, place) => (place, self.code(k, &language, text, cx)),
+                Block::Table(rows, place) => {
                     let width = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-                    body = body.child(
+                    (
+                        place,
                         col()
                             .overflow_hidden()
                             .rounded(self.corners() * 0.5)
@@ -527,16 +769,30 @@ impl Chat {
                                             .child(cell)
                                     }))
                             })),
-                    );
+                    )
                 }
-                Block::Rule => body = body.child(div().h(px(1.)).bg(rgb(EDGE))),
-            }
-            was_item = false;
+                Block::Rule(place) => (place, div().h(px(1.)).bg(rgb(EDGE))),
+            };
+            let item = place.depth > 0;
+            body = body.child(if item || place.quote {
+                Self::answer_shell(place, was_item).child(content.min_w_0().flex_1())
+            } else {
+                content
+            });
+            was_item = item;
         }
         body
     }
-    fn code(&self, k: usize, language: &str, text: &str, cx: &Context<Self>) -> Div {
-        let content = text.to_owned();
+    fn code(
+        &self,
+        k: usize,
+        language: &str,
+        text: String,
+        cx: &Context<Self>,
+    ) -> Div {
+        let rendered = SharedString::from(text);
+        // The copy button shares the rendered buffer until it is clicked.
+        let clipboard = rendered.clone();
         col()
             .bg(rgb(SURFACE))
             .px(px(12.))
@@ -549,20 +805,20 @@ impl Chat {
                     .child(small().flex_1().truncate().child(language.to_owned()))
                     .child(
                         button(("copy-block", k), "Скопировать блок")
-                            .child(if self.copied == Some(k) {
+                            .child(if self.copied.is_some_and(|(id, _)| id == k) {
                                 icon("check", 16., GREEN)
                             } else {
                                 icon("copy", 15., DIM)
                             })
                             .on_click(
                                 cx.listener(move |chat, _, _, cx| {
-                                    chat.copy(content.clone(), k, cx)
+                                    chat.copy(clipboard.as_str().to_owned(), k, false, cx)
                                 }),
                             ),
                     ),
             )
             .child(
-                self.selectable(k, text, vec![], cx)
+                self.selectable(k, rendered, vec![], cx)
                     .text_size(px(13.))
                     .line_height(px(19.))
                     .when_some(self.mono.clone(), |d, f| d.font_family(f)),
@@ -571,11 +827,11 @@ impl Chat {
     fn selectable(
         &self,
         target: usize,
-        text: &str,
+        text: impl Into<SharedString>,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
         cx: &Context<Self>,
     ) -> Div {
-        let text = SharedString::from(text.to_owned());
+        let text = text.into();
         let range = self
             .selected
             .as_ref()
@@ -634,17 +890,15 @@ impl Chat {
             })
     }
 }
-fn status(rows: &[Message]) -> (&'static str, u32) {
-    if rows.iter().any(|m| {
+fn status<'a>(mut rows: impl Iterator<Item = &'a Message> + Clone) -> (&'static str, u32) {
+    if rows.clone().any(|m| {
         matches!(
             m.tool_status.as_deref(),
             Some("failed" | "denied" | "cancelled")
         )
     }) {
         ("x", RED)
-    } else if rows
-        .iter()
-        .any(|m| m.streaming || matches!(m.tool_status.as_deref(), Some("running" | "pending")))
+    } else if rows.any(|m| m.streaming || matches!(m.tool_status.as_deref(), Some("running" | "pending")))
     {
         ("loader-circle", BLUE)
     } else {

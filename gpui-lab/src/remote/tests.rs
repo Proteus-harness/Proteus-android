@@ -1,6 +1,36 @@
 use super::*;
 use crate::remote::Action::*;
 #[test]
+fn ambiguous_core_send_is_neither_a_phone_disconnect_nor_a_definite_refusal() {
+    let core = match parse(br#"{"type":"error","code":"unavailable","message":"opaque"}"#) {
+        Err(error) => error,
+        Ok(_) => panic!("expected an error reply"),
+    };
+    assert_eq!(core, Failure::CoreUnavailable);
+    assert_ne!(core, Failure::Link);
+    assert_ne!(core, Failure::Denied);
+    assert!(core.send_delivery_uncertain());
+    assert_eq!(core.label(), "Нет подтверждения от ядра Proteus");
+
+    for (code, failure) in [
+        ("busy", Failure::Busy),
+        ("unauthorized", Failure::Denied),
+        ("unsupported", Failure::Unsupported),
+        ("future_code", Failure::Rejected),
+    ] {
+        let frame = serde_json::json!({"type":"error","code":code});
+        let received = match parse(&serde_json::to_vec(&frame).unwrap()) {
+            Err(error) => error,
+            Ok(_) => panic!("expected an error reply"),
+        };
+        assert_eq!(received, failure);
+        assert!(!received.send_delivery_uncertain());
+    }
+    assert!(Failure::Link.send_delivery_uncertain());
+    assert!(Failure::Protocol.send_delivery_uncertain());
+}
+
+#[test]
 fn codes_are_scoped_and_never_part_of_saved_identity() {
     let key = SecretKey::from_bytes(&[3; 32]).public();
     let code = "ab".repeat(32);
@@ -66,6 +96,55 @@ fn split_and_coalesced_frames_are_checked_against_the_current_chat() {
     );
 }
 #[test]
+fn watch_releases_outlier_frame_scratch_only_after_small_frames_return() {
+    const PING: &[u8] = b"{\"type\":\"ping\"}\n";
+    let mut f = Frames::default();
+
+    // A complete small line is borrowed from the current read.
+    f.feed(PING, "a", |_| panic!("ping is not a state")).unwrap();
+    assert_eq!(f.0.capacity(), 0);
+
+    let text = "д".repeat(45_000);
+    let messages: Vec<_> = (0..10)
+        .map(|idx| serde_json::json!({
+            "id": format!("row-{idx}"), "role": "assistant",
+            "text": text, "streaming": false,
+        }))
+        .collect();
+    let mut data = serde_json::to_vec(&serde_json::json!({
+        "type": "state", "chat": "a", "title": "Test",
+        "messages": messages, "requests": [], "truncated": false,
+    }))
+    .unwrap();
+    data.push(b'\n');
+    for _ in 0..2 {
+        let mut seen = 0;
+        for chunk in data.chunks(64 * 1024 - 1) {
+            f.feed(chunk, "a", |state| {
+                assert_eq!(state.messages.len(), 10);
+                assert!(state.messages.iter().all(|row| row.text == text));
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(seen, 1);
+        assert!(f.0.is_empty());
+        assert!(f.0.capacity() >= data.len() - 1);
+    }
+
+    // A normal heartbeat after an outlier releases scratch but not the watch.
+    f.feed(PING, "a", |_| panic!("ping is not a state")).unwrap();
+    assert_eq!(f.0.capacity(), 0);
+    for byte in PING {
+        f.feed(&[*byte], "a", |_| panic!("ping is not a state"))
+            .unwrap();
+    }
+    assert!(f.0.capacity() > 0);
+    assert!(f.0.is_empty());
+}
+
+#[test]
 #[ignore = "requires Desktop tests::android_interop, private direct address"]
 fn desktop_interop() {
     let link = Zeroizing::new(
@@ -90,7 +169,8 @@ fn desktop_interop() {
         panic!()
     };
     assert_eq!(settings[0].value, "Atlas");
-    let stream = client.watch(id).unwrap();
+    let stream = client.watch_stream().unwrap();
+    Link::start_watch(&stream, id).unwrap();
     let mut frames = Frames::default();
     let mut until = |ready: fn(&State) -> bool| loop {
         let mut found = None;

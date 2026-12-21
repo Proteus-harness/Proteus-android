@@ -1,9 +1,11 @@
 """Prepare ABI-local source patches from Cargo.lock without editing Cargo's cache."""
 import json
 from pathlib import Path
+from stat import S_IMODE
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 
 target = sys.argv[1]
@@ -24,9 +26,46 @@ lock = Path('Cargo.lock').read_text()
 patches = {}
 
 
-def write_changed(path, text):
-    if not path.exists() or path.read_text() != text:
-        path.write_text(text)
+def publish_changed(parent, files):
+    with TemporaryDirectory(prefix=".metadata-", dir=parent) as directory:
+        changes = []
+        for name, text in files:
+            path = parent / name
+            existing = path.exists()
+            if existing and path.read_text() == text:
+                continue
+            staged = Path(directory) / name
+            staged.write_text(text)
+            if existing:
+                staged.chmod(S_IMODE(path.stat().st_mode))
+            changes.append((staged, path))
+        # Finish both writes before replacing either existing file.
+        for staged, path in changes:
+            staged.replace(path)
+
+
+def refresh_source(source, dest, edited, identity):
+    marker = dest.with_name(f'.{dest.name}.proteus-source')
+    if (marker.is_file() and marker.read_text() == identity
+            and all((dest / path).is_file() and (dest / path).read_text() == code
+                    for path, code in edited.items())):
+        return
+    # Complete every transform before retiring the old source generation.
+    # An overlay would retain files deleted by a new upstream or patch set.
+    with TemporaryDirectory(prefix=f'.{dest.name}-', dir=dest.parent) as temporary:
+        staged = Path(temporary) / 'source'
+        stamp = Path(temporary) / 'source-id'
+        # This is a Cargo path dependency: do not inherit old cache mtimes.
+        shutil.copytree(source, staged, copy_function=shutil.copy,
+                        ignore=shutil.ignore_patterns('.git', 'target'))
+        for path, code in edited.items():
+            (staged / path).write_text(code)
+        stamp.write_text(identity)
+        marker.unlink(missing_ok=True)
+        if dest.exists():
+            shutil.rmtree(dest)
+        staged.replace(dest)
+        stamp.replace(marker)
 
 
 def patch(name, version, files):
@@ -34,20 +73,20 @@ def patch(name, version, files):
     pkg, = [p for p in packages if p['name'] == name and p['version'] == version]
     source = Path(pkg['manifest_path']).parent
     dest = out / name
-    edited = {path: transform((source / path).read_text()) for path, transform in files.items()}
-    if any(not (dest / p).is_file() or (dest / p).read_text() != code for p, code in edited.items()):
-        shutil.copytree(source, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git', 'target'))
-        for path, code in edited.items():
-            (dest / path).write_text(code)
     source_id = pkg['source']
     registry = 'crates-io' if source_id.startswith('registry+') else source_id.split('?')[0].removeprefix('git+')
-    patches.setdefault(registry, []).append(name)
     # The only lockfile change permitted is the source of each patched crate.
     start = lock.index(f'[[package]]\nname = "{name}"\nversion = "{version}"\n')
     end = lock.index('\n[[package]]', start)
     lines = lock[start:end].splitlines(keepends=True)
     if f'source = "{source_id}"\n' not in lines:
         raise ValueError(f'Unexpected source of {name}')
+    identity_fields = ('name =', 'version =', 'source =', 'checksum =')
+    identity = ''.join(line for line in lines if line.startswith(identity_fields))
+    identity += json.dumps(sorted(files)) + '\n'
+    edited = {path: transform((source / path).read_text()) for path, transform in files.items()}
+    refresh_source(source, dest, edited, identity)
+    patches.setdefault(registry, []).append(name)
     lock = lock[:start] + ''.join(line for line in lines if not line.startswith(('source =', 'checksum ='))) + lock[end:]
 
 
@@ -134,5 +173,4 @@ for registry, names in patches.items():
     manifest += f'\n[patch."{registry}"]\n'
     for name in names:
         manifest += f'{name} = {{ path = "{name}" }}\n'
-write_changed(out / 'Cargo.toml', manifest)
-write_changed(out / 'Cargo.lock', lock)
+publish_changed(out, [('Cargo.toml', manifest), ('Cargo.lock', lock)])

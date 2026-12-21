@@ -1,7 +1,7 @@
 //! The same authenticated transport as the stable client. All blocking operations
 //! run off the GPUI thread. The UI never supplies URLs or free-form RPC payloads.
 use crate::wire::*;
-use proteus_phone::{Client, EndpointId, SecretKey, Stream};
+use proteus_phone::{Client, EndpointId, READ_BUFFER_BYTES, SecretKey, Stream};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -17,6 +17,7 @@ const MAX_LINK: usize = 2048;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Failure {
     Link,
+    CoreUnavailable,
     Protocol,
     Pairing,
     Denied,
@@ -30,9 +31,29 @@ pub enum Failure {
 }
 pub type Result<T> = std::result::Result<T, Failure>;
 impl Failure {
+    fn from_remote_code(code: &str) -> Self {
+        match code {
+            "unavailable" => Self::CoreUnavailable,
+            "unauthorized" => Self::Denied,
+            "expired" => Self::Expired,
+            "busy" => Self::Busy,
+            "not_found" | "stale" => Self::Stale,
+            "too_large" => Self::TooLarge,
+            "unsupported" => Self::Unsupported,
+            _ => Self::Rejected,
+        }
+    }
+
+    pub fn send_delivery_uncertain(self) -> bool {
+        // Desktop can return unavailable when Core accepted a send but its
+        // response was lost. This alone does not mean the phone link is down.
+        matches!(self, Self::Link | Self::Protocol | Self::CoreUnavailable)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Link => "Нет связи с компьютером",
+            Self::CoreUnavailable => "Нет подтверждения от ядра Proteus",
             Self::Protocol => "Некорректный ответ Desktop",
             Self::Pairing => "Нужна ссылка из настроек Proteus Desktop → Телефон",
             Self::Denied => "Нет доступа. Проверьте привязку на компьютере",
@@ -203,17 +224,7 @@ fn parse(bytes: &[u8]) -> Result<Reply> {
     }
     let frame: Reply = serde_json::from_slice(bytes).map_err(|_| Protocol)?;
     match &frame {
-        Reply::Error { code } => {
-            return Err(match code.as_str() {
-                "unauthorized" => Denied,
-                "expired" => Expired,
-                "busy" => Busy,
-                "not_found" | "stale" => Stale,
-                "too_large" => TooLarge,
-                "unsupported" => Unsupported,
-                _ => Rejected,
-            });
-        }
+        Reply::Error { code } => return Err(Failure::from_remote_code(code)),
         Reply::Chats { chats, .. } if !chats.iter().all(|c| valid(&c.id)) => return Err(Protocol),
         Reply::Created { chat } if !valid(chat) => return Err(Protocol),
         Reply::State(s)
@@ -238,6 +249,16 @@ pub struct Upload {
     pub name: String,
     pub bytes: Vec<u8>,
 }
+// Let the composer reject an impossible send without disturbing its draft.
+pub(crate) fn validate_send_size(text: &str, file: Option<&Upload>) -> Result<()> {
+    if text.len() > MAX_TEXT
+        || file.is_some_and(|f| f.bytes.is_empty() || f.bytes.len() > 5 * 1024 * 1024)
+    {
+        return Err(Failure::TooLarge);
+    }
+    Ok(())
+}
+
 pub enum Action {
     Send(String, Option<Arc<Upload>>),
     Cancel(String),
@@ -270,13 +291,8 @@ impl Query {
             Self::Do(op) => {
                 let mut v = match op {
                     Send(text, file) => {
-                        if text.len() > MAX_TEXT {
-                            return Err(Failure::TooLarge);
-                        }
+                        validate_send_size(text, file.as_deref())?;
                         if let Some(file) = file {
-                            if file.bytes.is_empty() || file.bytes.len() > 5 * 1024 * 1024 {
-                                return Err(Failure::TooLarge);
-                            }
                             json!({"op":"send_files","chat":chat,"text":text,"files":[{"name":file.name,"size":file.bytes.len(),"kind":"file"}]})
                         } else {
                             if text.trim().is_empty() {
@@ -384,15 +400,16 @@ impl Link {
     fn rpc(&self, data: &[u8]) -> Result<Reply> {
         let s = self.open(data)?;
         let mut bytes = Vec::new();
+        let mut chunk = vec![0; READ_BUFFER_BYTES];
         loop {
-            let chunk = s.read().map_err(|_| Failure::Link)?;
-            if chunk.is_empty() {
+            let count = s.read_into(&mut chunk).map_err(|_| Failure::Link)?;
+            if count == 0 {
                 break;
             }
-            if bytes.len() + chunk.len() > MAX_FRAME {
+            if bytes.len() + count > MAX_FRAME {
                 return Err(Failure::TooLarge);
             }
-            bytes.extend_from_slice(&chunk);
+            bytes.extend_from_slice(&chunk[..count]);
         }
         parse(bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?)
     }
@@ -406,10 +423,16 @@ impl Link {
     pub fn cancel(&self) {
         self.0.cancel()
     }
-    pub fn watch(&self, chat: &str) -> Result<Arc<Stream>> {
-        Ok(Arc::new(self.open(
-            json!({"op":"watch","chat":chat}).to_string().as_bytes(),
-        )?))
+    /// Obtain the handle before sending. Navigation can cancel the watch
+    /// even while the remote is still accepting its first request.
+    pub fn watch_stream(&self) -> Result<Arc<Stream>> {
+        self.0.stream().map(Arc::new).map_err(|_| Failure::Link)
+    }
+
+    pub fn start_watch(stream: &Stream, chat: &str) -> Result<()> {
+        stream
+            .send(json!({"op":"watch","chat":chat}).to_string().as_bytes())
+            .map_err(|_| Failure::Link)
     }
 }
 
@@ -426,16 +449,28 @@ impl Frames {
             return Err(Failure::Link);
         }
         for part in chunk.split_inclusive(|&b| b == b'\n') {
-            if self.0.len() + part.len() > MAX_FRAME {
+            let frame_len = self.0.len() + part.len();
+            if frame_len > MAX_FRAME {
                 return Err(Failure::TooLarge);
             }
-            self.0.extend_from_slice(part);
-            if self.0.last() != Some(&b'\n') {
+            let Some(line) = part.strip_suffix(b"\n") else {
+                self.0.extend_from_slice(part);
                 continue;
+            };
+            let reply = if self.0.is_empty() {
+                // A line already contained in the transport chunk needs no scratch copy.
+                parse(line)?
+            } else {
+                self.0.extend_from_slice(line);
+                parse(&self.0)?
+            };
+            // Retain scratch for sustained large frames, but don't keep an
+            // unusually large buffer after returning to a one-chunk frame.
+            if frame_len <= 64 * 1024 && self.0.capacity() > 256 * 1024 {
+                self.0 = Vec::new();
+            } else {
+                self.0.clear();
             }
-            self.0.pop();
-            let reply = parse(&self.0)?;
-            self.0.clear();
             match reply {
                 Reply::Ping => {}
                 Reply::State(s) if s.chat == chat => send(s)?,

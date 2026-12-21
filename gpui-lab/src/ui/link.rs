@@ -6,6 +6,12 @@ use crate::remote::{Action, Failure, Frames, Identity, Link, Query, Reply, Ticke
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistoryLoad {
+    Auto,
+    Tap,
+}
+
 pub(super) struct Watch(pub Arc<proteus_phone::Stream>);
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -20,7 +26,45 @@ impl Drop for Chat {
     }
 }
 
+fn apply_watch_summary(
+    chats: &mut [crate::wire::Chat],
+    state: &crate::wire::State,
+    previous: Option<&crate::wire::State>,
+) {
+    let running = state.run_id.is_some();
+    let pending = state.requests.len();
+    // Most streaming snapshots only replace message text. The previous
+    // ready snapshot already described the same selected row.
+    if previous.is_some_and(|before| {
+        before.chat == state.chat
+            && before.title == state.title
+            && before.run_id.is_some() == running
+            && before.requests.len() == pending
+    }) {
+        return;
+    }
+    if let Some(summary) = chats.iter_mut().find(|s| s.id == state.chat) {
+        if summary.title != state.title {
+            summary.title.clone_from(&state.title);
+        }
+        summary.running = running;
+        summary.pending = pending;
+    }
+}
+
 impl Chat {
+    fn replace_session_catalog(&mut self, mut chats: Vec<crate::wire::Chat>, folders: bool) {
+        // The catalog owns membership and placement. For the selected, ready
+        // chat the watch already owns the live title and activity badges.
+        if self.ready && self.active.as_deref() == Some(self.thread.tail.chat.as_str()) {
+            // New membership may contain a stale projection or the selected
+            // chat may be listed for the first time. Always overlay the watch.
+            apply_watch_summary(&mut chats, &self.thread.tail, None);
+        }
+        self.sessions = chats;
+        self.folders_supported = folders;
+    }
+
     pub(super) fn pick(&mut self, kind: i32, w: &mut Window, cx: &mut Context<Self>) {
         if self.picking || self.pending || self.connecting {
             return;
@@ -35,10 +79,12 @@ impl Chat {
         cx.spawn_in(w, async move |this, cx| {
             let item = rx.recv().await;
             let _ = this.update_in(cx, |chat, w, cx| {
-                chat.picking = false;
+                // A canceled picker from the previous visit can finish
+                // after a new picker already owns the current visit.
                 if visit != chat.visit {
                     return;
                 }
+                chat.picking = false;
                 match item {
                     Ok(Pick::Code(s)) => chat.pair(s, w, cx),
                     Ok(Pick::File(file))
@@ -136,9 +182,9 @@ impl Chat {
                             }
                         };
                         chat.link = Some(link);
-                        chat.sessions = chats;
-                        chat.folders_supported = folders;
+                        chat.replace_session_catalog(chats, folders);
                         chat.retry = 0;
+                        chat.reconnecting = None;
                         // Only restore an existing visit on reconnect. A different
                         // session must never inherit an unconfirmed draft.
                         if let Some(id) = chat
@@ -151,17 +197,17 @@ impl Chat {
                             chat.open(Panel::Sessions, w, cx);
                         }
                     }
-                    Ok(None) => chat.paired = false,
+                    Ok(None) => {
+                        chat.paired = false;
+                        chat.stop_retry();
+                    }
                     Err(e) => {
                         // A failed cold reconnect must not look like a fresh
                         // installation. Keep the saved peer and offer retry.
                         if restoring || matches!(e, Failure::Storage) {
                             chat.paired = true;
                         }
-                        chat.notice = Some(e.label());
-                        if matches!(e, Failure::Link) && chat.paired {
-                            chat.schedule_retry(w, cx);
-                        }
+                        chat.report_link_failure(e, w, cx);
                     }
                 }
                 cx.notify();
@@ -170,6 +216,26 @@ impl Chat {
         .detach();
         cx.notify();
     }
+    pub(super) fn may_retry(&self, window_active: bool) -> bool {
+        window_active && self.paired && !self.connecting && self.link.is_none() && self.retry > 0
+    }
+
+    fn stop_retry(&mut self) {
+        self.retry = 0;
+        self.reconnecting = None;
+    }
+
+    fn report_link_failure(&mut self, error: Failure, w: &mut Window, cx: &mut Context<Self>) {
+        self.notice = Some(error.label());
+        if error == Failure::Link && self.paired {
+            self.schedule_retry(w, cx);
+        } else {
+            // A previous transport failure cannot schedule retries for a
+            // terminal response. Manual reconnect remains available.
+            self.stop_retry();
+        }
+    }
+
     fn schedule_retry(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let visit = self.visit;
         self.retry = (self.retry + 1).min(5);
@@ -179,8 +245,7 @@ impl Chat {
                 .timer(Duration::from_secs(seconds))
                 .await;
             let _ = this.update_in(cx, |chat, w, cx| {
-                if chat.visit == visit && chat.paired && w.is_window_active() && chat.link.is_none()
-                {
+                if chat.visit == visit && chat.may_retry(w.is_window_active()) {
                     chat.connect(None, w, cx);
                 }
             });
@@ -193,12 +258,9 @@ impl Chat {
         self.stop_link();
         self.sessions.clear();
         self.active = None;
-        self.thread = Thread::default();
-        self.thinking = None;
+        self.reset_transcript();
         self.request_draft = Draft::default();
         self.question = 0;
-        self.items.clear();
-        self.list.reset(0);
         self.saved.clear();
         self.editor = Draft::default();
         self.attachment = None;
@@ -226,12 +288,9 @@ impl Chat {
         })
         .detach();
     }
-    fn stop_link(&mut self) {
+    fn stop_visit(&mut self) {
         self.watch = None;
         self.visit += 1;
-        if let Some(link) = self.link.take() {
-            link.cancel();
-        }
         if self.pending_send {
             self.unconfirmed = true;
         }
@@ -240,19 +299,39 @@ impl Chat {
         self.ready = false;
         self.thinking = None;
         self.loading = false;
+        self.queued_detail = None;
         self.pager = Pager::default();
         self.thread.deferred = None;
+        self.thread.cancel_tool_detail();
         self.watching = None;
         self.picking = false;
         self.reconnecting = None;
+        self.queued_catalog = None;
     }
+    fn stop_link(&mut self) {
+        self.stop_visit();
+        if let Some(link) = self.link.take() {
+            link.cancel();
+        }
+    }
+
+    fn watch_failed(&mut self, error: Failure, w: &mut Window, cx: &mut Context<Self>) {
+        if error == Failure::Stale && !self.ready {
+            // This subscription was refused for the selected chat, not for
+            // the device. Keep the authenticated link and the scoped draft.
+            self.stop_visit();
+            self.open(Panel::Sessions, w, cx);
+            self.query(Query::List, w, cx);
+            self.notice = Some(error.label());
+        } else {
+            self.lost(error, w, cx);
+        }
+    }
+
     fn lost(&mut self, error: Failure, w: &mut Window, cx: &mut Context<Self>) {
         self.stop_link();
-        self.notice = Some(error.label());
         self.dismiss(w, cx);
-        if error == Failure::Link {
-            self.schedule_retry(w, cx);
-        }
+        self.report_link_failure(error, w, cx);
     }
     pub(super) fn select(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
         let Some(link) = self.link.clone() else {
@@ -265,9 +344,14 @@ impl Chat {
             self.dismiss(w, cx);
             return;
         }
+        self.dismiss(w, cx);
+        let reopening = (self.active.as_ref() == Some(&id))
+            .then(|| self.thread.take_reopening_input())
+            .flatten();
         if let Some(old) = self.active.take()
-            && (!self.editor.text.is_empty() || self.attachment.is_some())
+            && (self.unconfirmed || !self.editor.text.is_empty() || self.attachment.is_some())
         {
+            // Keep the delivery warning even if the user cleared the composer.
             self.saved.insert(
                 old,
                 (
@@ -279,36 +363,44 @@ impl Chat {
         }
         (self.editor, self.attachment, self.unconfirmed) =
             self.saved.remove(&id).unwrap_or_default();
-        self.dismiss(w, cx);
         self.notice = None;
         self.active = Some(id.clone());
         self.ready = false;
         self.visit += 1;
-        self.thread = Thread::default();
-        self.thinking = None;
-        self.request_draft = Draft::default();
-        self.question = 0;
-        self.items.clear();
-        self.list.reset(0);
+        self.reset_transcript();
+        if !self.thread.reopen_input(reopening) {
+            self.request_draft = Draft::default();
+            self.question = 0;
+        } else {
+            self.request_draft.marked = None;
+        }
         self.list.set_follow_mode(FollowMode::Tail);
         self.watch = None;
         self.loading = false;
+        self.queued_detail = None;
         self.pager = Pager::default();
         self.copied = None;
+        let stream = match link.watch_stream() {
+            Ok(stream) => stream,
+            Err(e) => {
+                self.watch_failed(e, w, cx);
+                return;
+            }
+        };
+        self.watch = Some(Watch(stream.clone()));
         let visit = self.visit;
         let (tx, rx) = async_channel::bounded(2);
         // Blocking Iroh calls are cancellable and never occupy the GPUI executor
         // for the lifetime of a watch. A bounded mailbox limits slow renders.
         std::thread::spawn(move || {
             let run = || -> std::result::Result<(), Failure> {
-                let stream = link.watch(&id)?;
-                tx.send_blocking(Ok(WatchEvent::Started(Watch(stream.clone()))))
-                    .map_err(|_| Failure::Link)?;
+                Link::start_watch(&stream, &id)?;
                 let mut frames = Frames::default();
+                let mut chunk = vec![0; proteus_phone::READ_BUFFER_BYTES];
                 loop {
-                    let chunk = stream.read().map_err(|_| Failure::Link)?;
-                    frames.feed(&chunk, &id, |s| {
-                        tx.send_blocking(Ok(WatchEvent::State(s)))
+                    let count = stream.read_into(&mut chunk).map_err(|_| Failure::Link)?;
+                    frames.feed(&chunk[..count], &id, |s| {
+                        tx.send_blocking(Ok(s))
                             .map_err(|_| Failure::Link)
                     })?;
                 }
@@ -325,32 +417,24 @@ impl Chat {
                             return false;
                         }
                         match event {
-                            Ok(WatchEvent::Started(watch)) => chat.watch = Some(watch),
-                            Ok(WatchEvent::State(state)) => {
+                            Ok(state) => {
                                 let reset = !chat.ready;
-                                if state.requests.first().map(crate::session::prompt_id)
-                                    != chat.thread.request_id()
-                                {
+                                if !chat.thread.request_matches(state.requests.first()) {
                                     if chat.panel == Some(Panel::Request) {
                                         chat.dismiss(w, cx)
                                     }
                                     chat.request_draft = Draft::default();
                                     chat.question = 0;
                                 }
-                                if let Some(summary) =
-                                    chat.sessions.iter_mut().find(|s| s.id == state.chat)
-                                {
-                                    summary.title.clone_from(&state.title);
-                                    summary.running = state.run_id.is_some();
-                                    summary.pending = state.requests.len();
-                                }
+                                let previous = (!reset).then_some(&chat.thread.tail);
+                                apply_watch_summary(&mut chat.sessions, &state, previous);
                                 chat.replace(state, reset, cx);
                                 chat.ready = true;
                                 chat.retry = 0;
                                 chat.apply_deferred(w, cx);
                             }
                             Err(e) => {
-                                chat.lost(e, w, cx);
+                                chat.watch_failed(e, w, cx);
                                 return false;
                             }
                         }
@@ -365,6 +449,71 @@ impl Chat {
         }));
         self.query(Query::Options, w, cx);
     }
+    pub(super) fn browse_folder(
+        &mut self,
+        parent: Option<uuid::Uuid>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel != Some(Panel::New) || !self.folders_supported {
+            return;
+        }
+        self.folder_revision = self.folder_revision.wrapping_add(1);
+        self.folders = None;
+        self.folder_parent = parent;
+        self.queued_folder = true;
+        self.apply_folder_navigation(w, cx);
+        cx.notify();
+    }
+
+    pub(super) fn recover_folder_navigation(
+        &mut self,
+        revision: u64,
+        parent: Option<uuid::Uuid>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel == Some(Panel::New)
+            && revision == self.folder_revision
+            && self.folders.is_none()
+            && !self.queued_folder
+            && !self.loading
+            && !self.pending
+        {
+            self.browse_folder(parent, w, cx);
+        }
+    }
+
+    fn apply_folder_navigation(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.panel == Some(Panel::New)
+            && !self.loading
+            && !self.pending
+            && self.queued_folder
+        {
+            self.queued_folder = false;
+            self.query(Query::Folders(self.folder_parent), w, cx);
+        }
+    }
+
+    pub(super) fn create_in_folder(
+        &mut self,
+        id: uuid::Uuid,
+        revision: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel == Some(Panel::New)
+            && self.folder_revision == revision
+            && self
+                .folders
+                .as_ref()
+                .and_then(|page| page.current.as_ref())
+                .is_some_and(|folder| folder.id == id)
+        {
+            self.query(Query::Do(Action::New(Some(id))), w, cx);
+        }
+    }
+
     pub(super) fn apply_deferred(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.ready
             && self.thread.idle()
@@ -374,20 +523,54 @@ impl Chat {
         {
             self.query(Query::Do(Action::Set(id, value)), w, cx);
         }
+        self.apply_catalog_refresh(w, cx, true);
+    }
+
+    pub(super) fn apply_catalog_refresh(
+        &mut self, w: &mut Window, cx: &mut Context<Self>, preserve_notice: bool,
+    ) {
+        let Some(refresh) = self.queued_catalog else {
+            return;
+        };
+        let request = match (refresh, self.panel) {
+            (CatalogRefresh::Sessions, Some(Panel::Sessions)) => Query::List,
+            (CatalogRefresh::Models, Some(Panel::Models))
+                if !self.demo && self.active.is_some() => Query::Options,
+            _ => {
+                self.queued_catalog = None;
+                return;
+            }
+        };
+        if self.loading || self.pending || self.link.is_none() {
+            return;
+        }
+        self.queued_catalog = None;
+        let notice = self.notice;
+        self.query(request, w, cx);
+        if preserve_notice {
+            // A queued read must not erase the preceding operation's error.
+            self.notice = notice;
+        }
     }
     pub(super) fn load_earlier(
         &mut self,
         cursor: wire::HistoryCursor,
+        origin: HistoryLoad,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.ready || self.thread.previous() != Some(cursor) || self.pager.loading.is_some() {
+        if !self.ready
+            || self.link.is_none()
+            || self.thread.previous() != Some(cursor)
+            || self.pager.loading.is_some()
+        {
             return;
         }
         if self.pager.failed == Some(cursor) && self.pager.stale {
             // Replaying the same stale cursor can never work. Renew just this
             // watch on an explicit tap, preserving the editor and its upload.
-            if !self.pending
+            if origin == HistoryLoad::Tap
+                && !self.pending
                 && !self.picking
                 && let Some(id) = self.active.clone()
             {
@@ -395,9 +578,44 @@ impl Chat {
                 self.select(id, w, cx);
             }
         } else {
+            if origin == HistoryLoad::Tap {
+                // Only an admitted tap earns a fresh automatic page budget.
+                self.pager.scrolled();
+            }
             self.query(Query::History(cursor), w, cx);
         }
     }
+    fn open_tool_detail_is_live(&self, watch: uuid::Uuid, row: &str) -> bool {
+        self.ready
+            && self.thread.open.contains(row)
+            && self.thread.rows.iter().rev().any(|m| {
+                m.id == row && m.tool_layout.as_ref().and_then(|l| l.watch) == Some(watch)
+            })
+    }
+
+    pub(super) fn request_tool_detail(
+        &mut self,
+        watch: uuid::Uuid,
+        row: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // One latest disclosure intent for the one visible detail result.
+        // Reuse the existing unary slot instead of spawning on each tap.
+        self.queued_detail = Some((watch, row));
+        self.apply_tool_detail(w, cx);
+    }
+
+    fn apply_tool_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.pending
+            && !self.loading
+            && let Some((watch, row)) = self.queued_detail.take()
+            && self.open_tool_detail_is_live(watch, &row)
+        {
+            self.query(Query::Detail(watch, row), w, cx);
+        }
+    }
+
     pub(super) fn query(&mut self, q: Query, w: &mut Window, cx: &mut Context<Self>) {
         let Some(link) = self.link.clone() else {
             return;
@@ -417,7 +635,10 @@ impl Chat {
             }
             self.pager.begin(cursor);
         } else if write {
+            // Created must be able to select its new chat; a picker still
+            // owns this visit until Android finishes importing or cancels.
             if self.pending
+                || (self.picking && matches!(q, Query::Do(Action::New(_))))
                 || (!self.ready && !matches!(q, Query::Do(Action::New(_) | Action::Forget)))
             {
                 return;
@@ -430,10 +651,16 @@ impl Chat {
             }
             self.loading = true;
         }
+        let folder_revision = matches!(q, Query::Folders(..)).then_some(self.folder_revision);
         let id = self.active.clone().unwrap_or_default();
+        let scroll_revision = self.scroll_revision.get();
+        let draft_revision = self.editor.text_revision();
         let visit = self.visit;
-        if history.is_none() {
+        if history.is_none() && !matches!(q, Query::Detail(..)) {
             self.notice = None;
+        }
+        if let Query::Detail(watch, row) = &q {
+            self.thread.begin_tool_detail(*watch, row);
         }
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
@@ -448,6 +675,10 @@ impl Chat {
                 if visit != chat.visit {
                     return;
                 }
+                let detail_current = match &q {
+                    Query::Detail(watch, row) => chat.thread.finish_tool_detail(*watch, row),
+                    _ => false,
+                };
                 if let Some(cursor) = history {
                     if !chat.pager.finish(cursor, chat.thread.previous()) {
                         cx.notify();
@@ -459,13 +690,26 @@ impl Chat {
                 } else {
                     chat.loading = false;
                 }
+                let folder_current = folder_revision.is_none_or(|revision| {
+                    chat.panel == Some(Panel::New) && revision == chat.folder_revision
+                });
                 match result {
                     Ok(Reply::Chats { chats, folders }) => {
-                        chat.sessions = chats;
-                        chat.folders_supported = folders;
+                        chat.replace_session_catalog(chats, folders);
                     }
-                    Ok(Reply::Folders(page)) => chat.folders = Some(page),
-                    Ok(Reply::Options { settings, .. }) => chat.thread.options(settings),
+                    Ok(Reply::Folders(page)) => {
+                        if folder_current {
+                            chat.folders = Some(page);
+                        }
+                    }
+                    Ok(Reply::Options { settings, .. }) => {
+                        chat.thread.options(settings);
+                        // A successful read or setting write has already
+                        // supplied this chat's catalog. Do not fetch it twice.
+                        if chat.queued_catalog == Some(CatalogRefresh::Models) {
+                            chat.queued_catalog = None;
+                        }
+                    }
                     Ok(Reply::History { cursor, page, .. }) => {
                         let anchor = chat.anchor();
                         if chat.thread.prepend(cursor, page) {
@@ -475,19 +719,16 @@ impl Chat {
                             chat.pager.stale = true;
                         }
                     }
+                    Ok(Reply::ToolDetail { .. }) if !detail_current => {}
                     Ok(Reply::ToolDetail {
                         row, watch, detail, ..
                     }) => {
-                        if chat.thread.rows.iter().any(|m| {
-                            m.id == row
-                                && m.tool_layout.as_ref().and_then(|l| l.watch) == Some(watch)
-                        }) {
+                        // The user may have closed this row during the read.
+                        // Do not displace another open row's displayed detail.
+                        if chat.open_tool_detail_is_live(watch, &row) {
                             // A remote tool can grow again after its reveal has settled.
-                            if chat.thread.open.contains(&row) {
-                                chat.list.pause_following_tail();
-                            }
-                            chat.thread.detail = Some((row, detail));
-                            chat.refresh_rows(chat.anchor(), false);
+                            chat.list.pause_following_tail();
+                            chat.replace_tool_detail(row, detail);
                         }
                     }
                     Ok(Reply::Created { chat: id }) => {
@@ -496,19 +737,30 @@ impl Chat {
                     Ok(Reply::Ok) => match q {
                         Query::Do(Action::Forget) => chat.forget_local(w, cx),
                         Query::Do(Action::Send(text, _)) => {
-                            if chat.editor.text == text {
+                            // An edit-and-retype can have the same text as the
+                            // send, but it no longer owns the submitted draft.
+                            if chat.editor.text_revision() == draft_revision
+                                && chat.editor.text == text
+                            {
                                 chat.editor = Draft::default();
                                 w.notify_text_input_changed(&chat.focus);
                             }
                             chat.attachment = None;
                             chat.unconfirmed = false;
-                            chat.jump_latest();
+                            // A newer reading gesture wins over the send's
+                            // default jump. The ACK still clears the composer.
+                            if scroll_revision == chat.scroll_revision.get()
+                                || chat.list.is_following_tail()
+                            {
+                                chat.return_to_live();
+                            }
                         }
                         _ => {}
                     },
+                    Err(e) if !folder_current && !matches!(e, Failure::Link | Failure::Denied) => {}
                     Err(e) => {
                         let sending = matches!(q, Query::Do(Action::Send(..)));
-                        if sending && matches!(e, Failure::Link | Failure::Protocol) {
+                        if sending && e.send_delivery_uncertain() {
                             chat.unconfirmed = true;
                         }
                         if matches!(e, Failure::Link | Failure::Denied) {
@@ -518,21 +770,18 @@ impl Chat {
                         if let Some(cursor) = history {
                             chat.pager.failed = Some(cursor);
                             chat.pager.stale = e == Failure::Stale;
-                        } else {
+                        } else if !matches!(q, Query::Detail(..)) || chat.notice.is_none() {
                             chat.notice = Some(e.label());
                         }
                     }
                     _ => unreachable!(),
                 }
                 chat.apply_deferred(w, cx);
+                chat.apply_tool_detail(w, cx);
                 cx.notify();
+                chat.apply_folder_navigation(w, cx);
             });
         })
         .detach();
     }
-}
-
-enum WatchEvent {
-    Started(Watch),
-    State(crate::wire::State),
 }

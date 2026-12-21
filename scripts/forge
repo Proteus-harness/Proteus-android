@@ -3,12 +3,26 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 pilot=$root/../Proteus-core/.local/forge-pilot/forge
+supports_forge() {
+    local version
+    [[ -x $1 ]] && version=$("$1" --forge-version) && [[ $version == 'forge v0.1.4 '* ]]
+}
+
+forge=${PROTEUS_FORGE_BINARY:-}
+pilot_selected=false
 if [[ -z ${FORGE_HOME:-} && -x $pilot/bin/forge ]]; then
-    FORGE_HOME=$pilot
+    if [[ -n $forge ]]; then
+        # Preserve the default resource home of an explicitly selected binary.
+        FORGE_HOME=$pilot
+    elif FORGE_HOME=$pilot supports_forge "$pilot/bin/forge"; then
+        FORGE_HOME=$pilot
+        forge=$pilot/bin/forge
+        pilot_selected=true
+    fi
 fi
 export FORGE_HOME=${FORGE_HOME:-$HOME/.forge}
-forge=${PROTEUS_FORGE_BINARY:-$FORGE_HOME/bin/forge}
-if [[ ! -x $forge || $("$forge" --forge-version) != 'forge v0.1.4 '* ]]; then
+forge=${forge:-$FORGE_HOME/bin/forge}
+if [[ $pilot_selected == false ]] && ! supports_forge "$forge"; then
     echo 'Install Forge v0.1.4 or set FORGE_HOME (see README.md)' >&2
     exit 1
 fi

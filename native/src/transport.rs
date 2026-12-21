@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const ALPN: &[u8] = b"proteus/remote/1";
 const HEADER_LIMIT: usize = 64 * 1024;
+pub const READ_BUFFER_BYTES: usize = 64 * 1024;
 // Compact JSON control frame, or a JSON header + LF + 4 raw files.
 pub const MAX_REQUEST: usize = HEADER_LIMIT + 1 + 20 * 1024 * 1024;
 
@@ -150,14 +151,27 @@ impl Stream {
     }
 
     pub fn read(&self) -> Result<Vec<u8>> {
-        let mut reader = self.reader.try_lock().map_err(|_| "stream in use")?;
-        let recv = reader.as_mut().ok_or("not open")?;
-        wait(&self.stop, 35, async {
-            let mut data = vec![0; 64 * 1024];
+        self.read_using(async |recv| {
+            let mut data = vec![0; READ_BUFFER_BYTES];
             let count = recv.read(&mut data).await?.unwrap_or(0);
             data.truncate(count);
             Ok(data)
         })
+    }
+
+    /// Read into reusable caller storage. A zero count is the end of stream.
+    pub fn read_into(&self, data: &mut [u8]) -> Result<usize> {
+        if data.is_empty() {
+            return Err("empty receive buffer".into());
+        }
+        let len = data.len().min(READ_BUFFER_BYTES);
+        self.read_using(async |recv| Ok(recv.read(&mut data[..len]).await?.unwrap_or(0)))
+    }
+
+    fn read_using<T>(&self, read: impl AsyncFnOnce(&mut RecvStream) -> Result<T>) -> Result<T> {
+        let mut reader = self.reader.try_lock().map_err(|_| "stream in use")?;
+        let recv = reader.as_mut().ok_or("not open")?;
+        wait(&self.stop, 35, read(recv))
     }
 
     pub fn cancel(&self) {

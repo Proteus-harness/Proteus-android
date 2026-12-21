@@ -65,6 +65,10 @@ final class Platform {
     }
     static void pick(Activity a, int kind, long token) {
         a.runOnUiThread(() -> {
+            if (a.isFinishing() || a.isDestroyed()) {
+                picked(kind,token,"error",null);
+                return;
+            }
             try {
                 Intent i=kind==SCAN ? new Intent(MediaStore.ACTION_IMAGE_CAPTURE) :
                     new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
@@ -85,26 +89,71 @@ final class Platform {
                         int edge=Math.max(info.getSize().getWidth(),info.getSize().getHeight());
                         decoder.setTargetSampleSize(Math.max(1,(edge+1535)/1536));
                     });
-                    int w=img.getWidth(),h=img.getHeight();if((long)w*h>4000000) throw new IOException();
-                    int[] rgb=new int[w*h]; img.getPixels(rgb,0,w,0,0,w,h);img.recycle();
+                    if (img == null) throw new IOException();
+                    int w,h;
+                    int[] rgb;
+                    try {
+                        w=img.getWidth();h=img.getHeight();
+                        if ((long)w*h>4000000) throw new IOException();
+                        rgb=new int[w*h];
+                        img.getPixels(rgb,0,w,0,0,w,h);
+                    } finally {
+                        img.recycle();
+                    }
                     String code=new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(new RGBLuminanceSource(w,h,rgb)))).getText();
                     picked(kind,token,"",code.getBytes(java.nio.charset.StandardCharsets.UTF_8));return;
                 }
                 android.net.Uri uri=data.getData();
                 if (uri==null || !"content".equals(uri.getScheme())) throw new IOException();
                 String name="attachment";
-                try(android.database.Cursor c=ctx.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
-                    if(c!=null && c.moveToFirst() && !c.isNull(0))name=c.getString(0);
+                android.database.Cursor metadata;
+                try {
+                    metadata = ctx.getContentResolver().query(uri,
+                        new String[]{OpenableColumns.DISPLAY_NAME},null,null,null);
+                } catch (UnsupportedOperationException e) {
+                    // A stream-only provider can still supply the attachment.
+                    metadata = null;
                 }
-                try(InputStream in=ctx.getContentResolver().openInputStream(uri)) {
-                    ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] part=new byte[32768];int n;
-                    while((n=in.read(part))!=-1) {
-                        if(out.size()+n>LIMIT){picked(kind,token,"large",null);return;}
-                        out.write(part,0,n);
+                try(android.database.Cursor c=metadata){
+                    if (c != null && c.moveToFirst()) {
+                        int column = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        if (column >= 0 && !c.isNull(column)) {
+                            String displayName = c.getString(column);
+                            if (displayName != null && !displayName.isEmpty()) name = displayName;
+                        }
                     }
-                    picked(kind,token,name,out.toByteArray());
                 }
+                byte[] bytes;
+                try(InputStream in=ctx.getContentResolver().openInputStream(uri)) {
+                    bytes = readDocument(in);
+                }
+                if (bytes == null) picked(kind,token,"large",null);
+                else picked(kind,token,name,bytes);
             }catch(Exception e){picked(kind,token,"error",null);}
         },"ProteusDocument").start();
+    }
+
+    /** Keep backing storage within the attachment limit, even on growth. */
+    private static byte[] readDocument(InputStream in) throws IOException {
+        final int block = 32 * 1024;
+        byte[] bytes = new byte[block];
+        int size = 0;
+        for (;;) {
+            int room = bytes.length - size;
+            int n = room == 0 ? 0 : in.read(bytes, size, Math.min(block, room));
+            if (n < 0) break;
+            if (n > 0) {
+                size += n;
+                continue;
+            }
+            // Check EOF before growing. One extra byte distinguishes a full
+            // attachment from an oversized one, without retaining that byte.
+            int next = in.read();
+            if (next < 0) break;
+            if (size == LIMIT) return null;
+            if (room == 0) bytes = Arrays.copyOf(bytes, Math.min(LIMIT, size * 2));
+            bytes[size++] = (byte) next;
+        }
+        return size == bytes.length ? bytes : Arrays.copyOf(bytes, size);
     }
 }

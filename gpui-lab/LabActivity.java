@@ -79,9 +79,14 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
             first = 0;
             end = event.getPointerCount();
         }
+        // Palm rejection can cancel only the pointer that went up.
+        int forwardedAction = Build.VERSION.SDK_INT >= 33
+                && action == MotionEvent.ACTION_POINTER_UP
+                && (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0
+                ? MotionEvent.ACTION_CANCEL : action;
         boolean handled = false;
         for (int i = first; i < end; i++) {
-            handled |= touch(action, event.getPointerId(i), event.getX(i), event.getY(i));
+            handled |= touch(forwardedAction, event.getPointerId(i), event.getX(i), event.getY(i));
         }
         return handled;
     }
@@ -118,11 +123,15 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
             decor.requestApplyInsets();
         } else {
             Rect frame = new Rect();
+            int[] origin = new int[2];
             decor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
                 decor.getWindowVisibleDisplayFrame(frame);
-                int height = decor.getRootView().getHeight();
-                int hidden = height - frame.bottom;
-                imeHeight(hidden > height / 5 ? hidden : 0);
+                View root = decor.getRootView();
+                root.getLocationOnScreen(origin);
+                int height = root.getHeight();
+                // The visible frame is in screen coordinates, including in split screen.
+                long hidden = (long) origin[1] + height - frame.bottom;
+                imeHeight(hidden > height / 5 ? (int) Math.min(hidden, height) : 0);
             });
         }
     }

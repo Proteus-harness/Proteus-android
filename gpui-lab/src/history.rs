@@ -74,6 +74,8 @@ pub fn fragment_id(id: &str, end: usize) -> String {
     format!("\0{end}:{id}")
 }
 
+const AUTO_PAGE_BURST: u8 = 3;
+
 /// Bound automatic filling for tiny pages (e.g. 100 hidden reasoning entries).
 /// Scrolling or tapping allows another burst. An error needs an explicit retry.
 #[derive(Default)]
@@ -82,15 +84,23 @@ pub struct Pager {
     pub failed: Option<HistoryCursor>,
     pub stale: bool,
     burst: u8,
+    ignore_loading: bool,
 }
 impl Pager {
     pub fn scrolled(&mut self) {
         self.burst = 0;
     }
     pub fn automatic(&self, cursor: HistoryCursor) -> bool {
-        self.loading.is_none() && self.failed != Some(cursor) && self.burst < 3
+        self.loading.is_none() && self.failed != Some(cursor) && self.burst < AUTO_PAGE_BURST
+    }
+    pub fn stay_live(&mut self) {
+        // Keep owning the existing RPC until it finishes, even if a new
+        // scroll addresses the same cursor. Its old view cannot refill us.
+        self.ignore_loading = self.loading.is_some();
+        self.burst = AUTO_PAGE_BURST;
     }
     pub fn begin(&mut self, cursor: HistoryCursor) {
+        self.ignore_loading = false;
         self.loading = Some(cursor);
         self.stale = false;
         self.failed = None;
@@ -103,7 +113,7 @@ impl Pager {
             return false;
         }
         self.loading = None;
-        current == Some(cursor)
+        !std::mem::take(&mut self.ignore_loading) && current == Some(cursor)
     }
 }
 
@@ -180,5 +190,25 @@ mod tests {
         assert!(!p.stale && p.failed.is_none());
         assert!(!p.finish(next, Some(cursor(3))));
         assert!(p.loading.is_none());
+    }
+
+    #[test]
+    fn returning_to_live_fences_the_pending_page_without_retrying_a_failure() {
+        let mut pager = Pager::default();
+        let c = cursor(50);
+        pager.begin(c);
+        pager.stay_live();
+        assert_eq!(pager.loading, Some(c));
+        assert!(!pager.finish(c, Some(c)));
+        assert!(!pager.automatic(c));
+        pager.scrolled();
+        assert!(pager.automatic(c));
+        pager.begin(c);
+        assert!(pager.finish(c, Some(c)));
+
+        pager.failed = Some(c);
+        pager.stay_live();
+        pager.scrolled();
+        assert!(!pager.automatic(c));
     }
 }

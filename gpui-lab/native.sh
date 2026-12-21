@@ -8,6 +8,8 @@ case ${1:-} in
     x86_64) target=x86_64-linux-android;;
     *) echo "Expected arm64-v8a or x86_64" >&2; exit 2;;
 esac
+# Verify the Desktop wire/schema and theme pin before compiling a local APK.
+python3 -X utf8 ../scripts/sync_desktop.py
 bin=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin
 clang=$bin/${target}29-clang
 key=${target//-/_}
@@ -21,12 +23,26 @@ if [[ $target == aarch64-linux-android ]] && ! printf '.arch_extension lse128\n.
     "$clang" -x assembler -c -o /dev/null - 2>/dev/null; then
     flags+=' --cfg portable_atomic_no_outline_atomics'
 fi
+# Keep each ABI's mutable Cargo overlay stable until its build is published.
+mkdir -p -- build
+exec 9>>"build/.$target.native.lock"
+flock -x 9
 metadata=()
 if [[ $# -ge 2 ]]; then metadata+=("$2"); fi
-python3 compat.py "$target" "${metadata[@]}"
+python3 -X utf8 compat.py "$target" "${metadata[@]}" 9>&-
 env "CC_$key=$clang" "AR_$key=$bin/llvm-ar" "CXX_$key=$clang++" \
     "CARGO_TARGET_${key^^}_LINKER=$clang" \
     "CARGO_TARGET_${key^^}_RUSTFLAGS=$flags" \
-    ../scripts/forge build --manifest-path "build/$target/Cargo.toml" --locked --release --target "$target"
-mkdir -p "build/native/$1"
-cp "$CARGO_TARGET_DIR/$target/release/libproteus_lab.so" "build/native/$1/"
+    ../scripts/forge build --manifest-path "build/$target/Cargo.toml" --locked --release --target "$target" 9>&-
+native="build/native/$1"
+mkdir -p -- "$native"
+# Keep the previous complete library if the copy runs out of disk space.
+staging=$(mktemp -d -- "$native/.native.XXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+cp -- "$CARGO_TARGET_DIR/$target/release/libproteus_lab.so" "$staging/libproteus_lab.so"
+# An APK caller owns a private staging directory. Copy its library
+# while the ABI lock still protects this exact build's generation.
+if [[ -n ${3:-} ]]; then
+    cp -- "$staging/libproteus_lab.so" "$3"
+fi
+mv -fT -- "$staging/libproteus_lab.so" "$native/libproteus_lab.so"

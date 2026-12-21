@@ -4,29 +4,77 @@ set -euo pipefail
 cd "$(dirname "$0")"
 : "${ANDROID_HOME:?Set ANDROID_HOME}"
 abi=${1:-arm64-v8a}
+case $abi in
+    arm64-v8a|x86_64) ;;
+    *) echo "Expected arm64-v8a or x86_64" >&2; exit 2;;
+esac
+# A checkout update must not mix this native build with newer APK inputs.
+cargo_inputs=$(sha256sum -- Cargo.toml Cargo.lock)
+apk_sources=(LabActivity.java Platform.java AndroidManifest.xml)
+apk_inputs=$(sha256sum -- "${apk_sources[@]}")
+verify_apk_inputs() {
+    if [[ $(sha256sum -- "${apk_sources[@]}") != "$apk_inputs" ]]; then
+        echo "Activity or manifest inputs changed during Android packaging; rerun the build" >&2
+        exit 1
+    fi
+}
 tools=$ANDROID_HOME/build-tools/36.1.0
 android=$ANDROID_HOME/platforms/android-36/android.jar
+# Diagnose a partial SDK install before spending time in the native build.
+if [[ ! -f $android || ! -r $android ]]; then
+    echo "Android SDK Platform 36 is missing or unreadable: $android" >&2
+    exit 1
+fi
+for tool in d8 aapt2 zipalign apksigner; do
+    if [[ ! -f $tools/$tool || ! -x $tools/$tool ]]; then
+        echo "Android SDK Build-Tools 36.1.0 is incomplete: $tools/$tool" >&2
+        exit 1
+    fi
+done
 out=$PWD/build
 mkdir -p -- "$out"
 work=$(mktemp -d "$out/apk.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-./native.sh "$abi" "$work/metadata.json"
-# Use the IME and clipboard bridges from the exact Cargo.lock checkout.
-gp=$(python3 notices.py "$abi" "$work/NOTICES.txt" "$work/metadata.json")
-mkdir -p "$work/classes" "$work/dex"
 # Pin the QR decoder independently of any local build tool caches.
 sha=71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13
 jar=${ZXING_JAR:-$out/core-3.5.4.jar}
-if [[ ! -f $jar ]]; then
-    [[ -z ${ZXING_JAR:-} ]] || { echo "Missing ZXING_JAR: $jar" >&2; exit 1; }
-    curl --fail --silent --show-error https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar -o "$work/zxing.jar"
-    echo "$sha  $work/zxing.jar" | sha256sum --check --status
-    mv "$work/zxing.jar" "$jar"
+valid_zxing() {
+    local sum
+    [[ -f $1 ]] || return 1
+    sum=$(sha256sum < "$1") || return 1
+    [[ ${sum%% *} == "$sha" ]]
+}
+if ! valid_zxing "$jar"; then
+    if [[ -n ${ZXING_JAR:-} ]]; then
+        echo "ZXING_JAR is missing or has the wrong checksum: $jar" >&2
+        exit 1
+    fi
+    offline=${CARGO_NET_OFFLINE:-}
+    case ${offline,,} in
+        1|true|yes|on)
+            printf 'ZXing cache missing or invalid in offline mode: %s. Supply ZXING_JAR.\n' "$jar" >&2
+            exit 1;;
+    esac
+    # Repair only the managed cache, and only after verifying the complete download.
+    # A stalled dependency transfer must not leave a local build waiting forever.
+    curl --fail --silent --show-error --connect-timeout 15 --max-time 60 \
+        https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.4/core-3.5.4.jar -o "$work/zxing.jar"
+    valid_zxing "$work/zxing.jar" || { echo "Downloaded ZXing jar has the wrong checksum" >&2; exit 1; }
+    mv -fT -- "$work/zxing.jar" "$jar"
 fi
-echo "$sha  $jar" | sha256sum --check --status
+./native.sh "$abi" "$work/metadata.json" "$work/libproteus_lab.so"
+# Use the IME and clipboard bridges from the exact Cargo.lock checkout.
+gp=$(python3 -X utf8 notices.py "$abi" "$work/NOTICES.txt" "$work/metadata.json")
+current_inputs=$(sha256sum -- Cargo.toml Cargo.lock)
+if [[ $current_inputs != "$cargo_inputs" ]]; then
+    echo "Cargo inputs changed during Android packaging; rerun the build" >&2
+    exit 1
+fi
+verify_apk_inputs
+mkdir -p "$work/classes" "$work/dex"
 # Keep the locked IME bridge, but use gpui-mobile's process-lived host. A
 # NativeActivity would spawn a second GPUI app on a different native thread.
-python3 - "$gp/src/android/java/dev/gpui/mobile/GpuiInputActivity.java" "$work/GpuiInputActivity.java" <<'PYTHON'
+python3 -X utf8 - "$gp/src/android/java/dev/gpui/mobile/GpuiInputActivity.java" "$work/GpuiInputActivity.java" <<'PYTHON'
 from pathlib import Path
 import sys
 src = Path(sys.argv[1]).read_text()
@@ -42,30 +90,61 @@ javac -encoding UTF-8 --release 11 -classpath "$android:$jar" -d "$work/classes"
 "$tools/d8" --lib "$android" --min-api 29 --release --output "$work/dex" "$jar" "$work"/classes/dev/gpui/mobile/*.class "$work"/classes/dev/proteus/gpuilab/*.class
 "$tools/aapt2" compile --dir res -o "$work/res.zip"
 "$tools/aapt2" link -I "$android" --manifest AndroidManifest.xml -o "$work/base.apk" "$work/res.zip"
-python3 - "$work" "$abi" <<'PY'
+python3 -X utf8 - "$work" "$abi" <<'PY'
 from pathlib import Path
 import sys,zipfile
 work, abi = sys.argv[1:]
 p = Path(work)
 with zipfile.ZipFile(p/'base.apk','a',zipfile.ZIP_DEFLATED) as z:
     z.write(p/'dex/classes.dex','classes.dex')
-    z.write(f'build/native/{abi}/libproteus_lab.so',f'lib/{abi}/libproteus_lab.so')
+    z.write(p/'libproteus_lab.so',f'lib/{abi}/libproteus_lab.so')
     z.write(p/'NOTICES.txt','assets/licenses/NOTICES.txt')
 PY
+verify_apk_inputs
 "$tools/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
 # CI may supply the Lab signing key. Never silently replace a missing release key.
 apk=$out/Proteus-GPUI-Lab-$abi.apk
+signed=$work/${apk##*/}
 if [[ -n ${PROTEUS_LAB_KEYSTORE:-} ]]; then
     "$tools/apksigner" sign --ks "$PROTEUS_LAB_KEYSTORE" --ks-key-alias "${KEY_ALIAS:?}" \
-        --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$apk" "$work/aligned.apk"
+        --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$signed" "$work/aligned.apk"
 else
     key=$out/lab-debug.keystore
     if [[ ! -e $key ]]; then
-        keytool -genkeypair -alias lab -keystore "$key" -storepass android -keypass android \
+        candidate=$work/lab-debug.keystore
+        keytool -genkeypair -alias lab -keystore "$candidate" -storepass android -keypass android \
             -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=Proteus Lab Debug'
+        # Both ABI builds must use the first complete store, never replace it.
+        if ! ln -T -- "$candidate" "$key" 2>"$work/key-link.err" && [[ ! -f $key ]]; then
+            cat "$work/key-link.err" >&2
+            exit 1
+        fi
     fi
-    "$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$apk" "$work/aligned.apk"
+    "$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$signed" "$work/aligned.apk"
 fi
-"$tools/apksigner" verify "$apk"
-"$tools/zipalign" -c -P 16 4 "$apk"
+"$tools/apksigner" verify "$signed"
+"$tools/zipalign" -c -P 16 4 "$signed"
+# Serialize final publication for cooperating builds of the same APK.
+exec 8>>"$apk.publish.lock"
+flock -x 8
+
+# Keep the last usable APK until both checks pass. The optional v4 sidecar
+# must never be paired with a different APK, even briefly during promotion.
+if [[ -d $apk || -d $apk.idsig ]]; then
+    printf 'Build output is a directory: %s or %s.idsig\n' "$apk" "$apk" >&2
+    exit 1
+fi
+previous_idsig=$work/previous.idsig
+if [[ -e $apk.idsig || -L $apk.idsig ]]; then
+    mv -fT -- "$apk.idsig" "$previous_idsig"
+fi
+if ! mv -fT -- "$signed" "$apk"; then
+    if [[ -e $previous_idsig || -L $previous_idsig ]]; then
+        mv -fT -- "$previous_idsig" "$apk.idsig"
+    fi
+    exit 1
+fi
+if [[ -f $signed.idsig ]]; then
+    mv -fT -- "$signed.idsig" "$apk.idsig"
+fi
 sha256sum "$apk"

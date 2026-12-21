@@ -82,34 +82,116 @@ impl Geometry {
         None
     }
 }
+struct ModelFilter<'a> {
+    needle: String,
+    group: Option<&'a str>,
+    group_matches: bool,
+}
+
+impl<'a> ModelFilter<'a> {
+    fn new(query: &str) -> Self {
+        Self {
+            needle: query.trim().to_lowercase(),
+            group: None,
+            group_matches: false,
+        }
+    }
+
+    fn includes(&mut self, name: &str, group: Option<&'a str>) -> bool {
+        if self.needle.is_empty() {
+            return true;
+        }
+        // Provider labels repeat across their models. Fold that label just
+        // once per group, and skip name folding if the provider matches.
+        if self.group != group {
+            self.group = group;
+            self.group_matches =
+                group.is_some_and(|group| group.to_lowercase().contains(&self.needle));
+        }
+        self.group_matches || name.to_lowercase().contains(&self.needle)
+    }
+}
+
 pub(super) struct Drag {
     widget: Widget,
     at: Point<Pixels>,
 }
+fn fit_popup_height(
+    anchor: Bounds<Pixels>,
+    height: Pixels,
+    safe_top: Pixels,
+    keyboard_inset: Pixels,
+    header: bool,
+) -> (Pixels, Pixels, Pixels) {
+    let safe_top = safe_top.min(height);
+    let keyboard_inset = keyboard_inset.min(height - safe_top);
+    let room = height - safe_top - keyboard_inset;
+    // Preserve a minimum usable body when it fits. Drop the surrounding
+    // margins before drawing over the keyboard on a short viewport.
+    let min_body = room.min(px(76.));
+    let extra = room - min_body;
+    let pad_top = px(8.).min(extra);
+    let pad_bottom = px(if header { 8. } else { 12. }).min(extra - pad_top);
+    let top_floor = safe_top + pad_top;
+    let bottom_floor = keyboard_inset + pad_bottom;
+    let slack = extra - pad_top - pad_bottom;
+    let (top, bottom) = if header {
+        let anchor_top = anchor.bottom().max(safe_top + px(40.)) + px(4.);
+        (
+            anchor_top.max(top_floor).min(top_floor + slack),
+            bottom_floor,
+        )
+    } else {
+        let anchor_bottom = height - anchor.top() + px(5.);
+        (
+            top_floor,
+            anchor_bottom.max(bottom_floor).min(bottom_floor + slack),
+        )
+    };
+    (top, bottom, (height - top - bottom).max(px(0.)))
+}
+
 impl Chat {
     pub(super) fn lane_bounds(&self, lane: Lane) -> impl IntoElement + use<> {
         measure(self.geometry.lanes[lane as usize].clone())
     }
-    fn visible(&self, p: &Placement) -> bool {
+    // Visibility, labels and the popup all read the same per-frame
+    // metadata. Don't scan a long history once per widget placement.
+    pub(super) fn badge_turn(&self) -> Option<&wire::TurnInfo> {
+        if self.panel == Some(Panel::Appearance) || (!self.demo && self.active.is_none()) {
+            return None;
+        }
+        let needs_turn = self.panel == Some(Panel::Metrics)
+            || self.dragging.as_ref().is_some_and(|d| d.widget != Widget::Model)
+            || self
+                .look
+                .widgets
+                .0
+                .iter()
+                .any(|p| p.visible && p.widget != Widget::Model);
+        needs_turn.then(|| self.thread.last_turn()).flatten()
+    }
+
+    fn visible(&self, p: &Placement, turn: Option<&wire::TurnInfo>) -> bool {
         if !p.visible || (!self.demo && self.active.is_none()) {
             return false;
         }
         match p.widget {
             Widget::Model => true,
-            Widget::Usage => self.thread.last_turn().is_some_and(|t| {
+            Widget::Usage => turn.is_some_and(|t| {
                 t.input_tokens.is_some() || t.output_tokens.is_some() || !t.model.is_empty()
             }),
-            Widget::Speed => self.thread.last_turn().and_then(|t| t.tps).is_some(),
+            Widget::Speed => turn.and_then(|t| t.tps).is_some(),
         }
     }
-    pub(super) fn has_widgets(&self, lane: Lane) -> bool {
+    pub(super) fn has_widgets(&self, lane: Lane, turn: Option<&wire::TurnInfo>) -> bool {
         self.look
             .widgets
             .0
             .iter()
-            .any(|p| p.lane == lane && self.visible(p))
+            .any(|p| p.lane == lane && self.visible(p, turn))
     }
-    fn badge_face(&self, id: Widget, compact: bool) -> Div {
+    fn badge_face(&self, id: Widget, compact: bool, turn: Option<&wire::TurnInfo>) -> Div {
         let scale = self.look.scale;
         let mut body = row()
             .min_w_0()
@@ -130,28 +212,32 @@ impl Chat {
                 }
                 "Объём".to_owned()
             }
-            Widget::Speed => self
-                .thread
-                .last_turn()
+            Widget::Speed => turn
                 .and_then(|t| t.tps)
                 .map(|rate| format!("{rate:.0} TPS"))
                 .unwrap_or_default(),
         };
         body.child(div().min_w_0().truncate().child(label))
     }
-    pub(super) fn badges(&self, lane: Lane, end: bool, cx: &Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn badges(
+        &self,
+        lane: Lane,
+        end: bool,
+        turn: Option<&wire::TurnInfo>,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         let count = self
             .look
             .widgets
             .0
             .iter()
-            .filter(|p| p.lane == lane && self.visible(p))
+            .filter(|p| p.lane == lane && self.visible(p, turn))
             .count();
         self.look
             .widgets
             .0
             .into_iter()
-            .filter(|p| p.lane == lane && p.end == end && self.visible(p))
+            .filter(|p| p.lane == lane && p.end == end && self.visible(p, turn))
             .map(|p| {
                 let id = p.widget;
                 let title = match id {
@@ -183,14 +269,14 @@ impl Chat {
                     .rounded(self.corners() * 0.5)
                     .when(active, |d| d.bg(rgb(FIELD)))
                     .child(measure(self.geometry.badges[id as usize].clone()))
-                    .child(self.badge_face(id, compact))
+                    .child(self.badge_face(id, compact, turn))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         chat.popup_widget = id;
                         chat.popup_anchor = chat.geometry.badges[id as usize].get();
                         if id == Widget::Model {
                             chat.open(Panel::Models, w, cx);
-                            if chat.thread.settings.is_empty() && !chat.demo {
-                                chat.query(Query::Options, w, cx);
+                            if chat.thread.settings.is_empty() {
+                                chat.refresh_models(chat.visit, w, cx);
                             }
                         } else {
                             chat.open(Panel::Metrics, w, cx);
@@ -251,7 +337,12 @@ impl Chat {
         .absolute()
         .inset_0()
     }
-    pub(super) fn widget_overlay(&self, drag: &Drag, w: &Window) -> Div {
+    pub(super) fn widget_overlay(
+        &self,
+        drag: &Drag,
+        w: &Window,
+        turn: Option<&wire::TurnInfo>,
+    ) -> Div {
         let target = self.geometry.target(drag, &self.look);
         let at = drag.at;
         let size = w.viewport_size();
@@ -290,17 +381,30 @@ impl Chat {
                     .bg(rgb(HOVER))
                     .border_1()
                     .border_color(rgb(if target.is_some() { BLUE } else { EDGE }))
-                    .child(self.badge_face(drag.widget, false)),
+                    .child(self.badge_face(drag.widget, false, turn)),
             )
     }
+    pub(super) fn options_view(&self) -> OptionsView {
+        OptionsView {
+            visit: self.visit,
+            revision: self.thread.options_revision(),
+        }
+    }
+
     pub(super) fn choose_option(
         &mut self,
+        view: OptionsView,
         id: &str,
         i: usize,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending || self.loading || (!self.ready && !self.demo) {
+        // The index belongs to the view that drew the row, never its successor.
+        if view != self.options_view()
+            || self.pending
+            || self.loading
+            || (!self.ready && !self.demo)
+        {
             return;
         }
         let Some(field) = self.thread.settings.iter_mut().find(|f| f.id == id) else {
@@ -321,6 +425,21 @@ impl Chat {
         }
         cx.notify();
     }
+    fn refresh_models(&mut self, visit: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if visit == self.visit
+            && self.panel == Some(Panel::Models)
+            && !self.demo
+            && self.active.is_some()
+            && self.link.is_some()
+        {
+            self.queued_catalog = Some(CatalogRefresh::Models);
+            self.apply_catalog_refresh(w, cx, false);
+            if self.queued_catalog.is_some() {
+                cx.notify();
+            }
+        }
+    }
+
     fn model_menu(&self, cx: &Context<Self>) -> Div {
         let mut body = col().w_full().gap_1();
         let model = self.thread.settings.iter().find(|f| f.id == "model");
@@ -329,19 +448,6 @@ impl Chat {
             .settings
             .iter()
             .find(|f| f.id == "reasoning_effort");
-        if model.is_none() && effort.is_none() {
-            return body.child(
-                action(
-                    "reload-options",
-                    if self.loading {
-                        "Загрузка…"
-                    } else {
-                        "Обновить список моделей"
-                    },
-                )
-                .on_click(cx.listener(|chat, _, w, cx| chat.query(Query::Options, w, cx))),
-            );
-        }
         if let Some(f) = model {
             let name = f
                 .options
@@ -382,8 +488,11 @@ impl Chat {
                     v.name.as_str()
                 });
             if field.options.len() == 1 {
+                let view = self.options_view();
                 body = body.child(action("effort", "Effort").child(label.to_owned()).on_click(
-                    cx.listener(|chat, _, w, cx| chat.choose_option("reasoning_effort", 0, w, cx)),
+                    cx.listener(move |chat, _, w, cx| {
+                        chat.choose_option(view, "reasoning_effort", 0, w, cx)
+                    }),
                 ));
             } else {
                 body = body
@@ -401,9 +510,25 @@ impl Chat {
                     )));
             }
         }
-        body
+        // Desktop can change its model/catalog while this phone keeps a
+        // usable old list. Refresh explicitly without reopening the session.
+        let visit = self.visit;
+        body.when(!self.demo, |d| {
+            d.child(
+                action(
+                    "reload-options",
+                    if self.loading || self.queued_catalog == Some(CatalogRefresh::Models) {
+                        "Загрузка…"
+                    } else {
+                        "Обновить список моделей"
+                    },
+                )
+                .on_click(cx.listener(move |chat, _, w, cx| chat.refresh_models(visit, w, cx))),
+            )
+        })
     }
     fn model_list(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let view = self.options_view();
         let header = row()
             .flex_none()
             .child(
@@ -447,18 +572,10 @@ impl Chat {
             .gap(px(1.));
         let mut group = None;
         let mut any = false;
-        let needle = self.search.text.trim().to_lowercase();
+        let mut filter = ModelFilter::new(&self.search.text);
         if let Some(f) = self.thread.settings.iter().find(|f| f.id == "model") {
             for (i, option) in f.options.iter().enumerate() {
-                if !needle.is_empty()
-                    && !option.name.to_lowercase().contains(&needle)
-                    && !option
-                        .group
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .contains(&needle)
-                {
+                if !filter.includes(&option.name, option.group.as_deref()) {
                     continue;
                 }
                 any = true;
@@ -488,7 +605,7 @@ impl Chat {
                                 |d, v| d.child(small().child(v.clone())),
                             ))
                             .on_click(cx.listener(move |chat, _, w, cx| {
-                                chat.choose_option("model", i, w, cx)
+                                chat.choose_option(view, "model", i, w, cx)
                             })),
                     );
             }
@@ -498,13 +615,13 @@ impl Chat {
         }
         col().min_h_0().max_h(px(356.)).child(header).child(list)
     }
-    fn metrics(&self) -> Div {
+    fn metrics(&self, turn: Option<&wire::TurnInfo>) -> Div {
         let mut body = col().gap_2().p_1().child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Последний ответ"),
         );
-        if let Some(t) = self.thread.last_turn() {
+        if let Some(t) = turn {
             if !t.model.is_empty() {
                 body = body.child(small().child(t.model.clone()));
             }
@@ -530,7 +647,13 @@ impl Chat {
         }
         body
     }
-    pub(super) fn widget_popup(&self, panel: Panel, w: &Window, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn widget_popup(
+        &self,
+        panel: Panel,
+        w: &Window,
+        turn: Option<&wire::TurnInfo>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let safe = safe_area(w);
         let size = w.viewport_size();
         let inset = safe
@@ -538,25 +661,15 @@ impl Chat {
             .max(px(gpui_mobile::keyboard_height() / w.scale_factor()));
         let anchor = self.popup_anchor.unwrap_or_default();
         let header = self.look.widgets.entry(self.popup_widget).lane == Lane::Header;
-        let width = px(282.).min(size.width - safe.left - safe.right - px(16.));
+        let width = px(282.).min((size.width - safe.left - safe.right - px(16.)).max(px(0.)));
         let left = (anchor.center().x - width * 0.5)
             .min(size.width - safe.right - width - px(8.))
             .max(safe.left + px(8.));
-        let top = if header {
-            anchor.bottom().max(safe.top + px(40.)) + px(4.)
-        } else {
-            safe.top + px(8.)
-        };
-        let bottom = if header {
-            inset + px(8.)
-        } else {
-            (size.height - anchor.top() + px(5.)).max(inset + px(12.))
-        };
-        let limit = (size.height - top - bottom).max(px(76.));
+        let (top, bottom, limit) = fit_popup_height(anchor, size.height, safe.top, inset, header);
         let body = match panel {
             Panel::Models => self.model_menu(cx),
             Panel::ModelList => self.model_list(w, cx),
-            _ => self.metrics(),
+            _ => self.metrics(turn),
         };
         let page = match panel {
             Panel::Models => "model",

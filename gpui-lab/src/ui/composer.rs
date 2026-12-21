@@ -1,23 +1,49 @@
 use super::*;
+use crate::remote::validate_send_size;
+use std::sync::Weak;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputTarget {
+    Chat,
+    Request,
+    Search,
+}
+
 impl Chat {
+    fn input_target(&self) -> InputTarget {
+        if self.panel == Some(Panel::Request) {
+            InputTarget::Request
+        } else if self.show_search {
+            InputTarget::Search
+        } else {
+            InputTarget::Chat
+        }
+    }
+
+    fn owns_editor(&self, visit: u64, target: InputTarget) -> bool {
+        self.visit == visit && target == self.input_target()
+    }
+
     pub(super) fn input(&self) -> &Draft {
-        if self.panel == Some(Panel::Request) {
-            &self.request_draft
-        } else if self.show_search {
-            &self.search
-        } else {
-            &self.editor
+        match self.input_target() {
+            InputTarget::Chat => &self.editor,
+            InputTarget::Request => &self.request_draft,
+            InputTarget::Search => &self.search,
         }
     }
-    fn input_mut(&mut self) -> &mut Draft {
-        if self.panel == Some(Panel::Request) {
-            &mut self.request_draft
-        } else if self.show_search {
-            &mut self.search
-        } else {
-            &mut self.editor
+
+    pub(super) fn input_mut(&mut self) -> &mut Draft {
+        match self.input_target() {
+            InputTarget::Chat => &mut self.editor,
+            InputTarget::Request => &mut self.request_draft,
+            InputTarget::Search => &mut self.search,
         }
     }
+
+    fn active_field_scroll(&self) -> &ScrollHandle {
+        &self.field_scroll[self.input_target() as usize]
+    }
+
     fn can_send(&self) -> bool {
         self.ready
             && self.thread.tail.requests.is_empty()
@@ -26,7 +52,10 @@ impl Chat {
             && !self.picking
             && (self.attachment.is_some() || !self.editor.text.trim().is_empty())
     }
-    fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn send(&mut self, visit: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if self.visit != visit {
+            return;
+        }
         if self.panel.is_some() {
             self.root.focus(w, cx);
             return;
@@ -34,35 +63,58 @@ impl Chat {
         if !self.can_send() {
             return;
         }
+        if let Err(error) = validate_send_size(&self.editor.text, self.attachment.as_deref()) {
+            self.notice = Some(error.label());
+            cx.notify();
+            return;
+        }
         let action = Action::Send(self.editor.text.clone(), self.attachment.clone());
         self.dismiss(w, cx);
         self.query(Query::Do(action), w, cx);
     }
+    fn discard_attachment(&mut self, visit: u64, rendered: &Weak<Upload>, cx: &mut Context<Self>) {
+        if self.visit == visit
+            && !self.pending
+            && self
+                .attachment
+                .as_ref()
+                .is_some_and(|file| std::ptr::eq(rendered.as_ptr(), Arc::as_ptr(file)))
+        {
+            self.attachment = None;
+            cx.notify();
+        }
+    }
+
     pub(super) fn changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         w.notify_text_input_changed(&self.focus);
-        self.field_scroll.scroll_to_bottom();
+        let input = self.input();
+        // Follow typing at the tail without moving an in-place edit offscreen.
+        if input.selection.end == input.text.len() {
+            self.active_field_scroll().scroll_to_bottom();
+        }
         cx.notify();
     }
     pub(super) fn field(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
         let focused = self.focus.is_focused(w);
-        let empty = self.input().text.is_empty();
-        let label = if self.show_search {
-            "Поиск Model"
-        } else if self.panel == Some(Panel::Request) {
-            "Свой ответ"
-        } else {
-            "Сообщение для Proteus"
+        let target = self.input_target();
+        let visit = self.visit;
+        let input = self.input();
+        let empty = input.text.is_empty();
+        let label = match target {
+            InputTarget::Chat => "Сообщение для Proteus",
+            InputTarget::Request => "Свой ответ",
+            InputTarget::Search => "Поиск Model",
         };
         let styled = StyledText::new(if empty {
             label.to_owned()
         } else {
-            self.input().text.clone()
+            input.text.clone()
         });
         let layout = styled.layout().clone();
         let hit = layout.clone();
         let focus = self.focus.clone();
         let entity = cx.entity();
-        let cursor = self.input().selection.end;
+        let cursor = input.selection.end;
         let editor = div()
             .relative()
             .w_full()
@@ -87,7 +139,7 @@ impl Chat {
                 .inset_0(),
             );
         div()
-            .id("draft")
+            .id(("draft", target as usize))
             .track_focus(&self.focus)
             .aria_label(label)
             .px(px(9.))
@@ -97,13 +149,16 @@ impl Chat {
             .when(empty, |d| d.text_color(rgb(QUIET)))
             .child(
                 div()
-                    .id("draft-scroll")
-                    .track_scroll(&self.field_scroll)
+                    .id(("draft-scroll", target as usize))
+                    .track_scroll(self.active_field_scroll())
                     .overflow_y_scroll()
-                    .max_h(px(if self.show_search { 24. } else { 90. }))
+                    .max_h(px(if matches!(target, InputTarget::Search) { 24. } else { 90. }))
                     .child(editor),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                if !this.owns_editor(visit, target) {
+                    return;
+                }
                 let index = hit
                     .index_for_position(event.position())
                     .unwrap_or_else(|i| i);
@@ -124,15 +179,27 @@ impl Chat {
                 }
                 cx.notify();
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+                if !this.owns_editor(visit, target) {
+                    return;
+                }
                 let key = &event.keystroke;
                 match key.key.as_str() {
                     "backspace" => this.input_mut().backspace(),
-                    "enter" if !key.modifiers.shift => {
-                        this.send(w, cx);
+                    "enter" if this.show_search => {
+                        // Search is single-line. Keep the filter and retire its
+                        // composition before hiding the keyboard.
+                        this.search.marked = None;
+                        this.root.focus(w, cx);
                         cx.stop_propagation();
                         return;
                     }
+                    "enter" if !key.modifiers.shift && this.panel != Some(Panel::Request) => {
+                        this.send(visit, w, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    // A free-form answer has an explicit Next/Send button.
                     "enter" => this.input_mut().edit(None, "\n", false, None),
                     _ if let Some(s) = &key.key_char
                         && !key.modifiers.control =>
@@ -146,7 +213,13 @@ impl Chat {
             }))
             .into_any_element()
     }
-    pub(super) fn composer(&self, w: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn composer(
+        &self,
+        w: &Window,
+        turn: Option<&wire::TurnInfo>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let visit = self.visit;
         let busy = self.thread.busy();
         let ready = self.can_send();
         let scale = self.look.scale;
@@ -171,20 +244,20 @@ impl Chat {
             Some(
                 action("enqueue", "В очередь")
                     .text_color(rgb(BLUE))
-                    .on_click(cx.listener(|chat, _, w, cx| chat.send(w, cx)))
+                    .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx)))
                     .into_any_element(),
             )
         } else {
             None
         };
-        let has_dock = self.dragging.is_some() || action.is_some() || self.has_widgets(Lane::Dock);
+        let has_dock = self.dragging.is_some() || action.is_some() || self.has_widgets(Lane::Dock, turn);
         let dock = shared::activity_strip()
             .relative()
             .min_h(px(40.))
             .child(self.lane_bounds(Lane::Dock))
-            .children(self.badges(Lane::Dock, false, cx))
+            .children(self.badges(Lane::Dock, false, turn, cx))
             .child(div().flex_1())
-            .children(self.badges(Lane::Dock, true, cx))
+            .children(self.badges(Lane::Dock, true, turn, cx))
             .when_some(action, |d, a| {
                 d.child(row().w_full().justify_end().child(a))
             });
@@ -202,13 +275,17 @@ impl Chat {
                     .min_h(px(36.))
                     .child(icon("plus", 16. * scale, INK))
                     .when(!self.demo, |d| {
-                        d.on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Attach, w, cx)))
+                        d.on_click(cx.listener(move |chat, _, w, cx| {
+                            if chat.visit == visit {
+                                chat.open(Panel::Attach, w, cx);
+                            }
+                        }))
                     }),
             )
-            .children(self.badges(Lane::Controls, false, cx))
+            .children(self.badges(Lane::Controls, false, turn, cx))
             .child(div().flex_1())
-            .children(self.badges(Lane::Controls, true, cx))
-            .when(busy, |el| {
+            .children(self.badges(Lane::Controls, true, turn, cx))
+            .when_some(self.thread.tail.run_id.clone(), |el, run| {
                 el.child(
                     button("stop", "Остановить")
                         .min_w(px(30.))
@@ -221,9 +298,10 @@ impl Chat {
                                 .bg(rgb(0x673a3a))
                                 .child(icon("square", 15. * scale, RED)),
                         )
-                        .on_click(cx.listener(|chat, _, w, cx| {
-                            if let Some(run) = chat.thread.tail.run_id.clone() {
-                                chat.query(Query::Do(Action::Cancel(run)), w, cx);
+                        .on_click(cx.listener(move |chat, _, w, cx| {
+                            // The visible Stop belongs to this run, not a queued successor.
+                            if chat.visit == visit && chat.thread.tail.run_id.as_ref() == Some(&run) {
+                                chat.query(Query::Do(Action::Cancel(run.clone())), w, cx);
                             }
                         })),
                 )
@@ -245,13 +323,16 @@ impl Chat {
                                     if ready { ON_PRIMARY } else { DIM },
                                 )),
                         )
-                        .on_click(cx.listener(|chat, _, w, cx| chat.send(w, cx))),
+                        .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx))),
                 )
             });
         let input = shared::input_body()
             .gap_0()
             .py_1()
             .when_some(self.attachment.as_ref(), |d, file| {
+                // The old button must not remove a replacement with the same
+                // name, or keep the previous upload's bytes alive.
+                let rendered = Arc::downgrade(file);
                 d.child(
                     row()
                         .pl(px(12.))
@@ -259,11 +340,8 @@ impl Chat {
                         .child(
                             button("discard-file", "Убрать файл")
                                 .child(icon("x", 17., DIM))
-                                .on_click(cx.listener(|chat, _, _, cx| {
-                                    if !chat.pending {
-                                        chat.attachment = None;
-                                        cx.notify();
-                                    }
+                                .on_click(cx.listener(move |chat, _, _, cx| {
+                                    chat.discard_attachment(visit, &rendered, cx);
                                 })),
                         ),
                 )

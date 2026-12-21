@@ -44,6 +44,11 @@ pub(super) enum Control {
     Effort,
 }
 
+enum WidgetSetting {
+    Pinned,
+    Visible,
+}
+
 fn section(name: &'static str) -> Div {
     shared::section()
         .flex_none()
@@ -378,12 +383,31 @@ impl Chat {
                 ),
             )
     }
+    fn toggle_widget(&mut self, widget: Widget, setting: WidgetSetting, cx: &mut Context<Self>) {
+        if self.panel != Some(Panel::Appearance) || self.page != Page::Widgets {
+            return;
+        }
+        // A retained settings row owns the widget it displayed, not a slot
+        // that may now belong to another widget after a reorder or reset.
+        let Some(placement) = self.look.widgets.0.iter_mut().find(|p| p.widget == widget) else {
+            return;
+        };
+        let value = match setting {
+            WidgetSetting::Pinned => &mut placement.pinned,
+            WidgetSetting::Visible => &mut placement.visible,
+        };
+        *value = !*value;
+        self.persist();
+        cx.notify();
+    }
+
     fn widget_options(&self, cx: &Context<Self>) -> Div {
         let mut group = section("Виджеты").child(small().text_color(rgb(QUIET)).child(
             "Для переноса удерживайте виджет в чате. Закреплённые виджеты остаются на месте.",
         ));
-        for (i, p) in self.look.widgets.0.iter().copied().enumerate() {
-            let (title, glyph) = match p.widget {
+        for p in self.look.widgets.0.iter().copied() {
+            let widget = p.widget;
+            let (title, glyph) = match widget {
                 Widget::Model => ("Model", "settings-2"),
                 Widget::Usage => ("Объём", "chart-column"),
                 Widget::Speed => ("Скорость (TPS)", "gauge"),
@@ -410,7 +434,7 @@ impl Chat {
                         )
                         .child(
                             button(
-                                ("pin", i),
+                                ("pin", widget as usize),
                                 if p.pinned {
                                     "Открепить"
                                 } else {
@@ -421,19 +445,15 @@ impl Chat {
                             .child(icon("pin", 16., if p.pinned { BLUE } else { DIM }))
                             .on_click(cx.listener(
                                 move |chat, _, _, cx| {
-                                    chat.look.widgets.0[i].pinned = !p.pinned;
-                                    chat.persist();
-                                    cx.notify();
+                                    chat.toggle_widget(widget, WidgetSetting::Pinned, cx);
                                 },
                             )),
                         )
                         .child(
-                            button(("visible", i), title)
+                            button(("visible", widget as usize), title)
                                 .child(toggle(p.visible, self.corners(), cx))
                                 .on_click(cx.listener(move |chat, _, _, cx| {
-                                    chat.look.widgets.0[i].visible = !p.visible;
-                                    chat.persist();
-                                    cx.notify();
+                                    chat.toggle_widget(widget, WidgetSetting::Visible, cx);
                                 })),
                         ),
                 ),
@@ -591,20 +611,47 @@ impl Chat {
     }
     pub(super) fn scrub(&self, control: Control) -> Option<usize> {
         self.slider
-            .filter(|(key, _)| *key == control)
-            .map(|(_, pos)| pos)
+            .filter(|(key, _, view)| {
+                *key == control && (*key != Control::Effort || *view == self.options_view())
+            })
+            .map(|(_, pos, _)| pos)
     }
+    fn slider_surface_is_open(&self, key: Control) -> bool {
+        let page = match key {
+            Control::Font => Page::Chat,
+            Control::Radius | Control::Scale => Page::Interface,
+            Control::Effort => return self.panel == Some(Panel::Models),
+        };
+        self.panel == Some(Panel::Appearance) && self.page == page
+    }
+
     fn adjust(
         &mut self,
         key: Control,
+        view: OptionsView,
         phase: TouchPhase,
         n: usize,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        let owns = self.slider.is_some_and(|(active, _, started)| {
+            active == key && (key != Control::Effort || started == view)
+        });
+        if !self.slider_surface_is_open(key) || (phase != TouchPhase::Started && !owns) {
+            return false;
+        }
+        if key == Control::Effort && view != self.options_view() {
+            // Retire only this drag. A stale callback must not cancel a drag
+            // already started on the replacement catalog or settings page.
+            if owns {
+                self.slider = None;
+                cx.notify();
+            }
+            return false;
+        }
         match phase {
             TouchPhase::Cancelled => self.slider = None,
-            TouchPhase::Moved | TouchPhase::Started => self.slider = Some((key, n)),
+            TouchPhase::Moved | TouchPhase::Started => self.slider = Some((key, n, view)),
             TouchPhase::Ended => {
                 self.slider = None;
                 match key {
@@ -612,8 +659,8 @@ impl Chat {
                     Control::Scale => self.look.scale = (n + 80) as f32 / 100.,
                     Control::Font => self.look.text_size = (n + 12) as u8,
                     Control::Effort => {
-                        self.choose_option("reasoning_effort", n, w, cx);
-                        return;
+                        self.choose_option(view, "reasoning_effort", n, w, cx);
+                        return true;
                     }
                 }
                 self.persist();
@@ -621,6 +668,7 @@ impl Chat {
             }
         }
         cx.notify();
+        true
     }
     // The same 28/3/22 pill geometry as Desktop's declarative/steps.rs,
     // or the narrow 4/3/14 compact track from gpui-component/slider.rs.
@@ -633,6 +681,7 @@ impl Chat {
     ) -> Stateful<Div> {
         let entity = cx.entity();
         let pill = key == Control::Effort;
+        let view = self.options_view();
         let radius = self.corners() * 0.5;
         let thumb = self.effort_thumb.clone();
         div()
@@ -696,9 +745,13 @@ impl Chat {
                             } else {
                                 tick((e.position.x - b.left() - edge) / width, count)
                             };
-                            entity.update(cx, |chat, cx| chat.adjust(key, e.phase, index, w, cx));
-                            w.prevent_default();
-                            cx.stop_propagation();
+                            let claimed = entity.update(cx, |chat, cx| {
+                                chat.adjust(key, view, e.phase, index, w, cx)
+                            });
+                            if claimed {
+                                w.prevent_default();
+                                cx.stop_propagation();
+                            }
                         });
                     },
                 )

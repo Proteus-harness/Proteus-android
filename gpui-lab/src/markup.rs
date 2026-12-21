@@ -17,6 +17,21 @@ pub struct Style {
     pub strike: bool,
 }
 #[derive(Debug)]
+pub struct Placement {
+    pub prefix: String,
+    pub quote: bool,
+    pub depth: usize,
+}
+impl Placement {
+    fn new(depth: usize, prefix: &str, quote: bool) -> Self {
+        Self {
+            prefix: prefix.into(),
+            quote,
+            depth,
+        }
+    }
+}
+#[derive(Debug)]
 pub enum Block {
     Paragraph {
         text: Text,
@@ -25,9 +40,9 @@ pub enum Block {
         quote: bool,
         depth: usize,
     },
-    Code(String, String),
-    Table(Vec<Vec<String>>),
-    Rule,
+    Code(String, String, Placement),
+    Table(Vec<Vec<String>>, Placement),
+    Rule(Placement),
 }
 impl Text {
     fn add(&mut self, s: &str, style: Style) {
@@ -42,7 +57,15 @@ impl Text {
             Node::Strong(_) => style.bold = true,
             Node::Emphasis(_) => style.italic = true,
             Node::Delete(_) => style.strike = true,
-            Node::InlineCode(_) => style.code = true,
+            Node::Text(text) => {
+                self.add(&text.value, style);
+                return;
+            }
+            Node::InlineCode(code) => {
+                style.code = true;
+                self.add(&code.value, style);
+                return;
+            }
             Node::Link(_) | Node::LinkReference(_) => style.link = true,
             Node::Image(img) => {
                 self.add(&img.alt, style);
@@ -63,10 +86,24 @@ impl Text {
         }
     }
 }
-fn collect(out: &mut Vec<Block>, node: &Node, depth: usize, prefix: &str, quote: bool) {
+fn collect_children(
+    out: &mut Vec<Block>,
+    children: Vec<Node>,
+    depth: usize,
+    prefix: &str,
+    quote: bool,
+) {
+    let first = out.len();
+    for child in children {
+        let prefix = if out.len() == first { prefix } else { "" };
+        collect(out, child, depth, prefix, quote);
+    }
+}
+
+fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: bool) {
     match node {
         Node::List(l) => {
-            for (n, elem) in l.children.iter().enumerate() {
+            for (n, elem) in l.children.into_iter().enumerate() {
                 let Node::ListItem(item) = elem else { continue };
                 let mark = match item.checked {
                     Some(true) => "☑".into(),
@@ -74,19 +111,15 @@ fn collect(out: &mut Vec<Block>, node: &Node, depth: usize, prefix: &str, quote:
                     None if l.ordered => format!("{}.", l.start.unwrap_or(1) as usize + n),
                     None => "•".into(),
                 };
-                for (i, c) in item.children.iter().enumerate() {
-                    collect(out, c, depth + 1, if i == 0 { &mark } else { "" }, quote);
-                }
+                collect_children(out, item.children, depth + 1, &mark, quote);
             }
         }
-        Node::Blockquote(b) => {
-            for c in &b.children {
-                collect(out, c, depth, "", true);
-            }
-        }
+        // A quotation inside a list still owns that item's marker.
+        Node::Blockquote(b) => collect_children(out, b.children, depth, prefix, true),
         Node::Code(c) => out.push(Block::Code(
-            c.lang.clone().unwrap_or_default(),
-            c.value.clone(),
+            c.lang.unwrap_or_default(),
+            c.value,
+            Placement::new(depth, prefix, quote),
         )),
         Node::Table(t) => out.push(Block::Table(
             t.children
@@ -94,11 +127,12 @@ fn collect(out: &mut Vec<Block>, node: &Node, depth: usize, prefix: &str, quote:
                 .filter_map(|r| r.children())
                 .map(|r| r.iter().map(Node::to_string).collect())
                 .collect(),
+            Placement::new(depth, prefix, quote),
         )),
-        Node::ThematicBreak(_) => out.push(Block::Rule),
+        Node::ThematicBreak(_) => out.push(Block::Rule(Placement::new(depth, prefix, quote))),
         _ => {
             let mut text = Text::default();
-            text.append(node, Style::default());
+            text.append(&node, Style::default());
             let heading = match node {
                 Node::Heading(h) => h.depth,
                 _ => 0,
@@ -118,7 +152,7 @@ fn collect(out: &mut Vec<Block>, node: &Node, depth: usize, prefix: &str, quote:
 pub fn blocks(source: &str) -> Vec<Block> {
     let mut out = vec![];
     if let Ok(Node::Root(doc)) = to_mdast(source, &ParseOptions::gfm()) {
-        for c in &doc.children {
+        for c in doc.children {
             collect(&mut out, c, 0, "", false);
         }
     }
@@ -140,6 +174,28 @@ pub fn blocks(source: &str) -> Vec<Block> {
 mod tests {
     use super::*;
     #[test]
+    fn code_block_takes_the_parser_owned_code_and_language() {
+        let Node::Root(mut ast) = to_mdast("```text\nαβγ\n```", &ParseOptions::gfm()).unwrap()
+        else {
+            panic!("expected a markdown document");
+        };
+        let node = ast.children.pop().unwrap();
+        let Node::Code(original) = &node else {
+            panic!("expected a code block");
+        };
+        let body = original.value.as_ptr();
+        let language = original.lang.as_ref().unwrap().as_ptr();
+        let mut out = Vec::new();
+        collect(&mut out, node, 0, "", false);
+        let [Block::Code(lang, value, _)] = out.as_slice() else {
+            panic!("expected a projected code block");
+        };
+        assert_eq!((lang.as_str(), value.as_str()), ("text", "αβγ"));
+        assert_eq!(value.as_ptr(), body);
+        assert_eq!(lang.as_ptr(), language);
+    }
+
+    #[test]
     fn desktop_sample_and_rich_text() {
         let state: crate::wire::State = serde_json::from_str(include_str!("preview.json")).unwrap();
         let answer = state
@@ -158,7 +214,7 @@ mod tests {
         };
         assert_eq!(&text.value[text.spans[0].0.clone()], "Привет");
         assert!(text.spans[1].1.code);
-        assert!(matches!(&layout[2],Block::Table(rows) if rows[1][1]=="2"));
-        assert!(matches!(&layout[3],Block::Code(lang,src) if lang=="sh" && src=="ls -l"));
+        assert!(matches!(&layout[2],Block::Table(rows, _) if rows[1][1]=="2"));
+        assert!(matches!(&layout[3],Block::Code(lang,src,_) if lang=="sh" && src=="ls -l"));
     }
 }

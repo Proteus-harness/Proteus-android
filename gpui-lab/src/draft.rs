@@ -7,6 +7,7 @@ pub struct Draft {
     pub text: String,
     pub selection: Range<usize>,
     pub marked: Option<Range<usize>>,
+    text_revision: u64,
 }
 
 fn from_utf16(text: &str, units: Range<usize>) -> Range<usize> {
@@ -25,6 +26,10 @@ fn from_utf16(text: &str, units: Range<usize>) -> Range<usize> {
 }
 
 impl Draft {
+    pub fn text_revision(&self) -> u64 {
+        self.text_revision
+    }
+
     pub fn bytes(&self, range: Range<usize>) -> Range<usize> {
         from_utf16(&self.text, range)
     }
@@ -45,7 +50,10 @@ impl Draft {
             .unwrap_or_else(|| self.selection.clone());
         let start = replace.start;
         let end = start + new.len();
-        self.text.replace_range(replace, new);
+        if &self.text[replace.clone()] != new {
+            self.text.replace_range(replace, new);
+            self.text_revision = self.text_revision.wrapping_add(1);
+        }
         self.marked = (composing && !new.is_empty()).then_some(start..end);
         self.selection = cursor
             .map(|offset| {
@@ -70,8 +78,20 @@ impl Draft {
 pub fn words(text: &str, first: usize, last: usize) -> Range<usize> {
     let limit = text.len().saturating_sub(1);
     let (a, b) = (first.min(last).min(limit), first.max(last).min(limit));
-    let mut selected = 0..text.len();
-    for (start, word) in text.split_word_bound_indices() {
+    // A word boundary always follows LF, including the CRLF case.
+    // Start at that known boundary without changing Unicode segmentation.
+    // Searching for it is bounded even in one enormous unbroken line.
+    const LOOKBEHIND: usize = 4096;
+    let start_at = if a >= LOOKBEHIND {
+        let lo = text.floor_char_boundary(a - LOOKBEHIND);
+        let hi = text.floor_char_boundary(a);
+        text[lo..hi].rfind('\n').map_or(0, |i| lo + i + 1)
+    } else {
+        0
+    };
+    let mut selected = start_at..text.len();
+    for (offset, word) in text[start_at..].split_word_bound_indices() {
+        let start = start_at + offset;
         if start <= a {
             selected.start = start;
         }

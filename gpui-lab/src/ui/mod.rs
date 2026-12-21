@@ -20,7 +20,7 @@ use crate::{
 use components::*;
 use gpui::{prelude::*, *};
 use settings::Page;
-use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 #[derive(PartialEq, Clone, Copy)]
 enum Panel {
@@ -34,11 +34,42 @@ enum Panel {
     Metrics,
     Forget,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogRefresh {
+    Sessions,
+    Models,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatWait {
+    Connecting,
+    Offline,
+    Opening,
+    Unavailable,
+}
+
+impl ChatWait {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "Подключение…",
+            Self::Offline => "Не в сети",
+            Self::Opening => "Загрузка…",
+            Self::Unavailable => "Сессия не открыта",
+        }
+    }
+}
+
 struct Selection {
     target: usize,
     range: Range<usize>,
     text: SharedString,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OptionsView {
+    visit: u64,
+    revision: u64,
+}
+
 type Saved = (Draft, Option<Arc<Upload>>, bool);
 pub struct Chat {
     os: Arc<Platform>,
@@ -46,6 +77,9 @@ pub struct Chat {
     sessions: Vec<wire::Chat>,
     folders_supported: bool,
     folders: Option<wire::Folders>,
+    folder_revision: u64,
+    folder_parent: Option<uuid::Uuid>,
+    queued_folder: bool,
     thread: Thread,
     items: Vec<Row>,
     ready: bool,
@@ -54,7 +88,9 @@ pub struct Chat {
     pending: bool,
     pending_send: bool,
     unconfirmed: bool,
+    queued_catalog: Option<CatalogRefresh>,
     loading: bool,
+    queued_detail: Option<(uuid::Uuid, String)>,
     picking: bool,
     demo: bool,
     retry: u8,
@@ -73,7 +109,8 @@ pub struct Chat {
     root: FocusHandle,
     list: ListState,
     show_jump: bool,
-    field_scroll: ScrollHandle,
+    scroll_revision: Rc<Cell<u64>>,
+    field_scroll: [ScrollHandle; 3],
     selected: Option<Selection>,
     panel: Option<Panel>,
     mono: Option<SharedString>,
@@ -89,12 +126,12 @@ pub struct Chat {
     geometry: widgets::Geometry,
     dragging: Option<widgets::Drag>,
     reorder: Option<(usize, usize)>,
-    slider: Option<(settings::Control, usize)>,
+    slider: Option<(settings::Control, usize, OptionsView)>,
     search: Draft,
     show_search: bool,
     pager: Pager,
     thinking: Option<Entity<transcript::Activity>>,
-    copied: Option<usize>,
+    copied: Option<(usize, bool)>,
     feedback: Option<Task<()>>,
 }
 impl Chat {
@@ -106,7 +143,10 @@ impl Chat {
         // GPUI calls this with the ListState mutably borrowed. Read the
         // *new* offset after the gesture, not the event's previous range.
         let chat = cx.weak_entity();
+        let scroll_revision = Rc::new(Cell::new(0u64));
+        let gestures = scroll_revision.clone();
         list.set_scroll_handler(move |event, w, cx| {
+            gestures.set(gestures.get().wrapping_add(1));
             if event.visible_range.start <= 3 {
                 let chat = chat.clone();
                 w.defer(cx, move |w, cx| {
@@ -125,6 +165,9 @@ impl Chat {
             sessions: vec![],
             folders_supported: false,
             folders: None,
+            folder_revision: 0,
+            folder_parent: None,
+            queued_folder: false,
             thread: Thread::default(),
             items: vec![],
             ready: false,
@@ -133,7 +176,9 @@ impl Chat {
             pending: false,
             pending_send: false,
             unconfirmed: false,
+            queued_catalog: None,
             loading: false,
+            queued_detail: None,
             picking: false,
             demo: false,
             retry: 0,
@@ -152,7 +197,8 @@ impl Chat {
             focus: cx.focus_handle(),
             list,
             show_jump: false,
-            field_scroll: ScrollHandle::new(),
+            scroll_revision,
+            field_scroll: Default::default(),
             selected: None,
             panel: None,
             mono: cx
@@ -182,7 +228,7 @@ impl Chat {
             feedback: None,
         };
         cx.observe_window_activation(window, |chat, w, cx| {
-            if w.is_window_active() && chat.paired && chat.link.is_none() && chat.retry > 0 {
+            if chat.may_retry(w.is_window_active()) {
                 chat.connect(None, w, cx);
             }
         })
@@ -197,8 +243,14 @@ impl Chat {
         px(self.look.corners)
     }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Android discards the old IME composition on focus loss. Keep the
+        // visible text and caret, but don't let the next keyboard replace it.
+        self.input_mut().marked = None;
         self.panel = None;
+        self.folder_parent = None;
+        self.queued_folder = false;
         self.motion_menu = None;
+        self.queued_catalog = None;
         self.effort_thumb.set(None);
         self.show_search = false;
         self.search = Draft::default();
@@ -213,12 +265,12 @@ impl Chat {
         self.dismiss(window, cx);
         self.panel = Some(panel);
     }
-    fn copy(&mut self, text: String, id: usize, cx: &mut Context<Self>) {
+    fn copy(&mut self, text: String, id: usize, partial: bool, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied = Some(id);
+        self.copied = Some((id, partial));
         self.feedback = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(1400))
+                .timer(Duration::from_millis(if partial { 3500 } else { 1400 }))
                 .await;
             let _ = this.update(cx, |chat, cx| {
                 chat.copied = None;
@@ -227,7 +279,33 @@ impl Chat {
         }));
         cx.notify();
     }
-    fn header(&self, cx: &Context<Self>) -> AnyElement {
+    fn waiting_for_chat(&self) -> Option<ChatWait> {
+        if self.ready || self.active.is_none() {
+            return None;
+        }
+        Some(if self.link.is_none() {
+            if self.connecting {
+                ChatWait::Connecting
+            } else {
+                ChatWait::Offline
+            }
+        } else if self.watching.is_some() {
+            ChatWait::Opening
+        } else {
+            // The successful reconnect catalog need not contain the previous
+            // chat. Keep its transcript/draft available but don't claim a
+            // watch is loading when no subscription owns this visit.
+            ChatWait::Unavailable
+        })
+    }
+
+    fn show_sessions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open(Panel::Sessions, w, cx);
+        self.queued_catalog = Some(CatalogRefresh::Sessions);
+        self.apply_catalog_refresh(w, cx, true);
+    }
+
+    fn header(&self, turn: Option<&wire::TurnInfo>, cx: &Context<Self>) -> AnyElement {
         let header = row()
             .text_size(px(14.))
             .h(px(44.))
@@ -267,7 +345,7 @@ impl Chat {
                         .child("Копировать")
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(s) = this.selected.take() {
-                                this.copy(s.text[s.range].to_owned(), s.target, cx);
+                                this.copy(s.text[s.range].to_owned(), s.target, false, cx);
                             }
                         })),
                 )
@@ -303,10 +381,7 @@ impl Chat {
             d.on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx)))
         })
         .when(connected, |d| {
-            d.on_click(cx.listener(|chat, _, w, cx| {
-                chat.open(Panel::Sessions, w, cx);
-                chat.query(Query::List, w, cx)
-            }))
+            d.on_click(cx.listener(|chat, _, w, cx| chat.show_sessions(w, cx)))
         });
         let tab = row()
             .id("tail")
@@ -331,17 +406,17 @@ impl Chat {
                 d.child(div().size(px(6.)).bg(rgb(GREEN)).rounded_full())
             })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.jump_latest();
+                this.return_to_live();
                 cx.notify()
             }));
         header
             .relative()
             .child(self.lane_bounds(Lane::Header))
             .child(top)
-            .children(self.badges(Lane::Header, false, cx))
+            .children(self.badges(Lane::Header, false, turn, cx))
             .child(tab)
             .child(div().flex_1())
-            .children(self.badges(Lane::Header, true, cx))
+            .children(self.badges(Lane::Header, true, turn, cx))
             .when(connected, |r| {
                 r.child(
                     button("new", "Новый чат")
@@ -373,7 +448,7 @@ impl Chat {
                 .child(
                     action("show-list", "Открыть сессии")
                         .bg(rgb(FIELD))
-                        .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Sessions, w, cx))),
+                        .on_click(cx.listener(|chat, _, w, cx| chat.show_sessions(w, cx))),
                 )
                 .into_any_element();
         }
@@ -433,10 +508,11 @@ impl Render for Chat {
         } else {
             safe.bottom
         };
+        let turn = self.badge_turn();
         let overlay = self
             .dragging
             .as_ref()
-            .map(|drag| self.widget_overlay(drag, w));
+            .map(|drag| self.widget_overlay(drag, w, turn));
         self.geometry.clear();
         let settings = self.panel == Some(Panel::Appearance);
         let can_dismiss = self.dragging.is_some()
@@ -459,7 +535,7 @@ impl Render for Chat {
             .when(can_dismiss, |d| {
                 d.on_back_gesture(cx.listener(|chat, e: &BackGestureEvent, w, cx| {
                     if e.phase == BackGesturePhase::Committed {
-                        chat.back(w, cx);
+                        chat.system_back(w, cx);
                     }
                 }))
             })
@@ -477,7 +553,7 @@ impl Render for Chat {
                             d.child(self.motion_options(anchor, w, cx))
                         })
                 } else {
-                    root.child(self.header(cx))
+                    root.child(self.header(turn, cx))
                         .child(
                             col()
                                 .flex_1()
@@ -486,24 +562,21 @@ impl Render for Chat {
                                 .bg(rgb(BG))
                                 .rounded_t(self.corners())
                                 .pb(bottom + px(9.))
-                                .when_some(self.notice, |d, n| d.child(self.banner(n, cx)))
+                                .when_some(self.notice, |d, n| d.child(self.banner(n, false, cx)))
                                 .when(self.unconfirmed, |d| {
                                     d.child(self.banner(
                                         "Нет подтверждения. Сверьте переписку перед повтором.",
+                                        true,
                                         cx,
                                     ))
                                 })
-                                .when(!self.ready && self.active.is_some(), |d| {
+                                .when_some(self.waiting_for_chat(), |d, status| {
                                     d.child(
                                         row()
                                             .px(px(14.))
                                             .gap(px(12.))
-                                            .child(small().child(if self.link.is_some() {
-                                                "Загрузка…"
-                                            } else {
-                                                "Не в сети"
-                                            }))
-                                            .when(!self.connecting && self.link.is_none(), |r| {
+                                            .child(small().child(status.label()))
+                                            .when(status == ChatWait::Offline, |r| {
                                                 r.child(
                                                     action("retry-link", "Подключиться").on_click(
                                                         cx.listener(|chat, _, w, cx| {
@@ -511,12 +584,20 @@ impl Render for Chat {
                                                         }),
                                                     ),
                                                 )
+                                            })
+                                            .when(status == ChatWait::Unavailable, |r| {
+                                                r.child(
+                                                    action("choose-session", "Открыть сессии")
+                                                        .on_click(cx.listener(|chat, _, w, cx| {
+                                                            chat.show_sessions(w, cx)
+                                                        })),
+                                                )
                                             }),
                                     )
                                 })
                                 .map(|body| {
                                     if self.active.is_some() || self.demo {
-                                        body.child(self.transcript(cx)).child(self.composer(w, cx))
+                                        body.child(self.transcript(cx)).child(self.composer(w, turn, cx))
                                     } else {
                                         body.child(self.welcome(cx))
                                     }
@@ -526,14 +607,13 @@ impl Render for Chat {
                             d.child(self.widget_gestures(cx))
                         })
                         .children(overlay)
-                        .when_some(self.panel, |d, p| d.child(self.options(w, p, cx)))
+                        .when_some(self.panel, |d, p| d.child(self.options(w, p, turn, cx)))
                 }
             })
     }
 }
 impl Chat {
-    fn banner(&self, text: &'static str, cx: &Context<Self>) -> Stateful<Div> {
-        let uncertain = self.unconfirmed && text.starts_with("Нет подтверждения");
+    fn banner(&self, text: &'static str, uncertain: bool, cx: &Context<Self>) -> Stateful<Div> {
         row()
             .id(if uncertain { "uncertain" } else { "notice" })
             .px(px(12.))
@@ -553,6 +633,22 @@ impl Chat {
                     })),
             )
     }
+    fn system_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // If Android delivered Back to GPUI while the IME is still visible,
+        // hide only the keyboard. A later Back can close the sheet or search.
+        if self.motion_menu.is_none()
+            && self.dragging.is_none()
+            && self.focus.is_focused(w)
+            && gpui_mobile::keyboard_height() > 0.
+        {
+            self.input_mut().marked = None;
+            self.root.focus(w, cx);
+            cx.notify();
+        } else {
+            self.back(w, cx);
+        }
+    }
+
     fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.motion_menu.take().is_some() || self.dragging.take().is_some() {
             cx.notify();
@@ -572,10 +668,7 @@ impl Chat {
         }
         if self.panel.is_none() && self.selected.is_none() && self.demo {
             self.demo = false;
-            self.thread = Thread::default();
-            self.thinking = None;
-            self.items.clear();
-            self.list.reset(0);
+            self.reset_transcript();
         }
         self.dismiss(w, cx);
     }

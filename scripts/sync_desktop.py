@@ -4,7 +4,9 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import stat
 import subprocess
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "branding"
@@ -59,14 +61,36 @@ def main():
         for name, (path, sections) in PARTS.items():
             blobs[name] = excerpt(path, git("show", f"{commit}:{path}"), sections)
         OUTPUT.mkdir(exist_ok=True)
-        for name, blob in blobs.items():
-            (OUTPUT / Path(name).name).write_bytes(blob)
         manifest = {
             "repository": "https://github.com/Proteus-harness/Proteus-desktop",
             "commit": commit,
             "sha256": {name: hashlib.sha256(blob).hexdigest() for name, blob in blobs.items()},
         }
-        LOCK.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        # Finish all writes before changing the working snapshot. Publish the
+        # new manifest last, so an interrupted promotion still fails closed.
+        with TemporaryDirectory(prefix=".desktop.", dir=OUTPUT) as directory:
+            staging = Path(directory)
+            files = {Path(name).name: blob for name, blob in blobs.items()}
+            files[LOCK.name] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+            for name, blob in files.items():
+                path = staging / name
+                path.write_bytes(blob)
+                try:
+                    mode = (OUTPUT / name).stat().st_mode
+                except FileNotFoundError:
+                    continue
+                path.chmod(stat.S_IMODE(mode))
+            # A directory cannot be replaced by a staged regular file.
+            # Refuse known collisions before publishing any part of the snapshot.
+            for name in files:
+                destination = OUTPUT / name
+                try:
+                    if stat.S_ISDIR(destination.lstat().st_mode):
+                        raise IsADirectoryError(f"Desktop snapshot destination is a directory: {destination}")
+                except FileNotFoundError:
+                    pass
+            for name in files:
+                (staging / name).replace(OUTPUT / name)
     pinned = json.loads(LOCK.read_text(encoding="utf-8"))
     for name in (*SOURCES, *PARTS):
         actual = hashlib.sha256((OUTPUT / Path(name).name).read_bytes()).hexdigest()

@@ -1,17 +1,41 @@
 //! One native bottom sheet, one text input at a time. Never use a display
 //! title as a session, folder, setting, or request key.
 use super::*;
+
+#[derive(Clone)]
+struct InputQuestionView {
+    visit: u64,
+    request: Arc<str>,
+    field: Arc<str>,
+    index: usize,
+    count: usize,
+}
+
 impl Chat {
     pub(super) fn new_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.pending {
             return;
         }
         self.open(Panel::New, w, cx);
-        self.folders = None;
         if self.folders_supported {
-            self.query(Query::Folders(None), w, cx);
+            self.browse_folder(None, w, cx);
         }
     }
+    fn select_from_sessions(
+        &mut self,
+        id: &str,
+        visit: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.visit == visit
+            && self.panel == Some(Panel::Sessions)
+            && self.sessions.iter().any(|s| s.id == id)
+        {
+            self.select(id.to_owned(), w, cx);
+        }
+    }
+
     fn sessions(&self, cx: &Context<Self>) -> Div {
         let mut content = col().gap(px(3.)).child(
             line("create", "Новый чат")
@@ -20,13 +44,16 @@ impl Chat {
                 .on_click(cx.listener(|chat, _, w, cx| chat.new_panel(w, cx))),
         );
         if self.sessions.is_empty() {
-            return content.child(small().px(px(10.)).child("Нет открытых чатов"));
+            let label = if self.loading || self.queued_catalog == Some(CatalogRefresh::Sessions) {
+                "Проверяю список чатов…"
+            } else {
+                "Нет открытых чатов"
+            };
+            return content.child(small().px(px(10.)).child(label));
         }
-        let mut seen = std::collections::HashSet::new();
-        for first in &self.sessions {
-            if !seen.insert(first.project) {
-                continue;
-            }
+        let visit = self.visit;
+        for group in session_groups(&self.sessions) {
+            let first = group[0].1;
             content = content.child(
                 row()
                     .gap(px(8.))
@@ -35,12 +62,7 @@ impl Chat {
                     .child(icon("folder", 15., QUIET))
                     .child(small().truncate().child(first.workspace.clone())),
             );
-            for (i, s) in self
-                .sessions
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.project == first.project)
-            {
+            for (i, s) in group {
                 let id = s.id.clone();
                 let title = if s.title.is_empty() {
                     "Новая сессия"
@@ -60,7 +82,9 @@ impl Chat {
                         })
                         .when(s.running, |d| d.child(icon("loader-circle", 16., GREEN)))
                         .on_click(
-                            cx.listener(move |chat, _, w, cx| chat.select(id.clone(), w, cx)),
+                            cx.listener(move |chat, _, w, cx| {
+                                chat.select_from_sessions(&id, visit, w, cx)
+                            }),
                         ),
                 );
             }
@@ -69,38 +93,54 @@ impl Chat {
     }
     fn folders(&self, cx: &Context<Self>) -> Div {
         let mut content = col().gap(px(6.));
+        if self.picking {
+            return content
+                .child(small().child("Новый чат будет доступен после обработки вложения"));
+        }
         if !self.folders_supported {
             return content.child(primary("start", "Создать чат").on_click(
                 cx.listener(|chat, _, w, cx| chat.query(Query::Do(Action::New(None)), w, cx)),
             ));
         }
         let Some(page) = &self.folders else {
-            return content.child(
-                action(
-                    "reload-folders",
-                    if self.loading {
-                        "Загрузка…"
-                    } else {
-                        "Открыть папки"
-                    },
+            if self.loading || self.pending || self.queued_folder {
+                return content.child(small().child("Загрузка…"));
+            }
+            let revision = self.folder_revision;
+            let parent = self.folder_parent;
+            return content
+                .child(
+                    action(
+                        "reload-folders",
+                        if parent.is_some() { "Повторить" } else { "Открыть папки" },
+                    )
+                    .on_click(cx.listener(move |chat, _, w, cx| {
+                        chat.recover_folder_navigation(revision, parent, w, cx)
+                    })),
                 )
-                .on_click(cx.listener(|chat, _, w, cx| chat.query(Query::Folders(None), w, cx))),
-            );
+                .when(parent.is_some(), |d| {
+                    d.child(action("folders-root", "К списку проектов").on_click(cx.listener(
+                        move |chat, _, w, cx| {
+                            chat.recover_folder_navigation(revision, None, w, cx)
+                        },
+                    )))
+                });
         };
         if let Some(here) = &page.current {
             let id = here.id;
+            let revision = self.folder_revision;
             content = content
                 .child(
                     line("root", "Проекты")
                         .child(icon("chevron-left", 16., INK))
                         .child("Проекты")
                         .on_click(
-                            cx.listener(|chat, _, w, cx| chat.query(Query::Folders(None), w, cx)),
+                            cx.listener(|chat, _, w, cx| chat.browse_folder(None, w, cx)),
                         ),
                 )
                 .child(div().pl(px(10.)).child(here.name.clone()))
                 .child(primary("start", "Создать чат здесь").on_click(cx.listener(
-                    move |chat, _, w, cx| chat.query(Query::Do(Action::New(Some(id))), w, cx),
+                    move |chat, _, w, cx| chat.create_in_folder(id, revision, w, cx),
                 )));
         } else {
             content = content.child(small().pl(px(10.)).child("Выберите проект на компьютере"));
@@ -121,7 +161,7 @@ impl Chat {
                     )
                     .child(icon("chevron-right", 15., DIM))
                     .on_click(cx.listener(move |chat, _, w, cx| {
-                        chat.query(Query::Folders(Some(id)), w, cx)
+                        chat.browse_folder(Some(id), w, cx)
                     })),
             );
         }
@@ -133,6 +173,25 @@ impl Chat {
         }
         content
     }
+    fn current_question(&self, view: &InputQuestionView) -> Option<&wire::Question> {
+        // A previously painted input listener cannot own the new question.
+        if self.visit != view.visit || self.panel != Some(Panel::Request) {
+            return None;
+        }
+        let wire::Prompt::Input { id, questions, .. } = self.thread.tail.requests.first()? else {
+            return None;
+        };
+        if id != view.request.as_ref()
+            || questions.len() != view.count
+            || self.question.min(questions.len().saturating_sub(1)) != view.index
+        {
+            return None;
+        }
+        questions
+            .get(view.index)
+            .filter(|q| q.id == view.field.as_ref())
+    }
+
     fn request(&self, w: &Window, cx: &Context<Self>) -> Div {
         let mut content = col().gap(px(9.));
         match self.thread.tail.requests.first() {
@@ -177,9 +236,13 @@ impl Chat {
                 let Some(q) = questions.get(index) else {
                     return content.child("Продолжите на компьютере");
                 };
-                let id = id.clone();
-                let qid = q.id.clone();
-                let multi = q.multi_select;
+                let view = InputQuestionView {
+                    visit: self.visit,
+                    request: Arc::from(id.as_str()),
+                    field: Arc::from(q.id.as_str()),
+                    index,
+                    count: questions.len(),
+                };
                 content = content
                     .child(small().child(format!("{title} · {} / {}", index + 1, questions.len())))
                     .when(!q.header.is_empty(), |d| {
@@ -197,7 +260,7 @@ impl Chat {
                         .get(&q.id)
                         .is_some_and(|a| a.contains(&option.label));
                     let label = option.label.clone();
-                    let field = qid.clone();
+                    let view = view.clone();
                     content = content.child(
                         line(("answer", i), &label)
                             .child(
@@ -210,7 +273,18 @@ impl Chat {
                             )
                             .when(picked, |d| d.bg(rgb(FIELD)).child(icon("check", 16., INK)))
                             .on_click(cx.listener(move |chat, _, w, cx| {
-                                let answer = chat.thread.answers.entry(field.clone()).or_default();
+                                let Some(q) = chat.current_question(&view) else {
+                                    return;
+                                };
+                                if !q.options.iter().any(|o| o.label == label) {
+                                    return;
+                                }
+                                let multi = q.multi_select;
+                                let answer = chat
+                                    .thread
+                                    .answers
+                                    .entry(view.field.to_string())
+                                    .or_default();
                                 if let Some(n) = answer.iter().position(|v| v == &label) {
                                     answer.remove(n);
                                 } else {
@@ -233,9 +307,12 @@ impl Chat {
                     );
                 }
                 let last = index + 1 == questions.len();
+                let back_view = view.clone();
                 let previous =
                     action("prev", "Назад").on_click(cx.listener(move |chat, _, w, cx| {
-                        chat.move_question(index.saturating_sub(1), w, cx)
+                        if chat.current_question(&back_view).is_some() {
+                            chat.move_question(index.saturating_sub(1), w, cx);
+                        }
                     }));
                 let next = primary(
                     "next",
@@ -246,10 +323,16 @@ impl Chat {
                     },
                 )
                 .on_click(cx.listener(move |chat, _, w, cx| {
-                    if chat.pending || chat.thread.request_id() != Some(id.as_str()) {
+                    if chat.pending {
                         return;
                     }
-                    let answer = chat.thread.answers.entry(qid.clone()).or_default();
+                    let Some(q) = chat.current_question(&view) else {
+                        return;
+                    };
+                    let free = q.is_other || q.options.is_empty();
+                    let multi = q.multi_select;
+                    let field = view.field.to_string();
+                    let mut answer = chat.thread.answers.get(&field).cloned().unwrap_or_default();
                     let text = chat.request_draft.text.trim();
                     if free && !text.is_empty() && !answer.iter().any(|a| a == text) {
                         if !multi {
@@ -263,12 +346,17 @@ impl Chat {
                         return;
                     }
                     if last {
+                        // A failed send leaves both the chosen options and the
+                        // editor intact. Build each payload from their live state.
+                        let mut answers = chat.thread.answers.clone();
+                        answers.insert(field, answer);
                         chat.query(
-                            Query::Do(Action::Answer(id.clone(), chat.thread.answers.clone())),
+                            Query::Do(Action::Answer(view.request.to_string(), answers)),
                             w,
                             cx,
                         );
                     } else {
+                        chat.thread.answers.insert(field, answer);
                         chat.move_question(index + 1, w, cx);
                     }
                 }));
@@ -284,32 +372,50 @@ impl Chat {
         }
     }
     fn move_question(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.thread
+            .move_answer_draft(self.question, index, &mut self.request_draft);
         self.question = index;
         self.root.focus(w, cx);
         self.notice = None;
-        self.request_draft = Draft::default();
-        if let Some(wire::Prompt::Input { questions, .. }) = self.thread.tail.requests.first()
-            && let Some(q) = questions.get(index)
-            && let Some(a) = self.thread.answers.get_mut(&q.id)
-            && let Some(pos) = a
-                .iter()
-                .position(|s| !q.options.iter().any(|o| o.label == *s))
-        {
-            self.request_draft.edit(None, &a.remove(pos), false, None);
-        }
         cx.notify();
     }
-    pub(super) fn options(&self, window: &Window, panel: Panel, cx: &Context<Self>) -> AnyElement {
-        if matches!(panel, Panel::Metrics | Panel::Models | Panel::ModelList) {
-            return self.widget_popup(panel, window, cx);
+    fn paste_from_clipboard(&mut self, visit: u64, w: &mut Window, cx: &mut Context<Self>) {
+        const NO_CLIPBOARD_TEXT: &str = "В буфере обмена нет текста";
+        if self.visit != visit || self.panel != Some(Panel::Attach) {
+            return;
         }
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|text| !text.is_empty())
+        else {
+            self.notice = Some(NO_CLIPBOARD_TEXT);
+            cx.notify();
+            return;
+        };
+        if self.notice == Some(NO_CLIPBOARD_TEXT) {
+            self.notice = None;
+        }
+        self.editor.edit(None, &text, false, None);
+        self.changed(w, cx);
+        self.dismiss(w, cx);
+    }
+
+    pub(super) fn options(
+        &self,
+        window: &Window,
+        panel: Panel,
+        turn: Option<&wire::TurnInfo>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if matches!(panel, Panel::Metrics | Panel::Models | Panel::ModelList) {
+            return self.widget_popup(panel, window, turn, cx);
+        }
+        let visit = self.visit;
         let (title,body)=match panel {
             Panel::Appearance|Panel::Models|Panel::ModelList|Panel::Metrics=>unreachable!("separate surfaces"),Panel::Sessions=>("Сессии",self.sessions(cx)),Panel::Request=>("Запрос",self.request(window,cx)),Panel::New=>("Новый чат",self.folders(cx)),
             Panel::Attach=>("Добавить",col().gap(px(8.)).child(line("file","Прикрепить файл").child(icon("file",17.,INK)).child("Файл до 5 МБ").on_click(cx.listener(|chat,_,w,cx|chat.pick(51,w,cx))))
-                .child(line("paste","Вставить").child(icon("clipboard-paste",17.,INK)).child("Вставить из буфера").on_click(cx.listener(|chat,_,w,cx|{
-                    if let Some(text)=cx.read_from_clipboard().and_then(|i|i.text()){chat.editor.edit(None,&text,false,None);chat.changed(w,cx);}
-                    chat.dismiss(w,cx);
-                })))),
+                .child(line("paste","Вставить").child(icon("clipboard-paste",17.,INK)).child("Вставить из буфера").on_click(cx.listener(move |chat,_,w,cx|chat.paste_from_clipboard(visit,w,cx))))),
             Panel::Forget=>("Отвязать устройство?",col().gap(px(12.)).child("Черновики и ключ этого устройства будут удалены с телефона. Переписка останется на компьютере.")
                 .when(self.link.is_some(),|d|d.child(primary("revoke","Отозвать доступ и отвязать").on_click(cx.listener(|chat,_,w,cx|chat.query(Query::Do(Action::Forget),w,cx)))))
                 .child(action("erase","Удалить только на телефоне").text_color(rgb(RED)).on_click(cx.listener(|chat,_,w,cx|chat.forget_local(w,cx)))))
@@ -387,4 +493,18 @@ impl Chat {
             .child(motion::enter("sheet", sheet, 26., cx))
             .into_any_element()
     }
+}
+
+// The first appearance of a project determines its header and group order.
+fn session_groups(chats: &[wire::Chat]) -> Vec<Vec<(usize, &wire::Chat)>> {
+    let mut positions = HashMap::new();
+    let mut groups: Vec<Vec<_>> = Vec::new();
+    for (index, chat) in chats.iter().enumerate() {
+        let group = *positions.entry(chat.project).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push((index, chat));
+    }
+    groups
 }

@@ -52,7 +52,7 @@
 
 ## Сборка с Forge
 
-Требуются Linux x86_64, Bash, Python 3, JDK 17+, Android SDK Platform 36,
+Требуются Linux x86_64, Bash, `flock` (util-linux), Python 3, JDK 17+, Android SDK Platform 36,
 Build Tools 36.1.0, NDK 23.2.8568313, rustup и [Forge 0.1.4](https://github.com/0xtlt/forge/releases/tag/v0.1.4).
 Скрипт находит Forge в `FORGE_HOME`, соседнем `Proteus-core/.local/forge-pilot/forge`
 или `~/.forge`. Команды выполняются из `gpui-lab/`.
@@ -65,12 +65,18 @@ rustup toolchain install 1.100.1 --profile minimal --component llvm-tools --targ
 ./apk.sh x86_64       # эмулятор
 ```
 
+Перед сборкой проверяется закреплённый снимок Desktop. При `Desktop snapshot differs for …`
+восстановите файлы снимка или обновите их из совместимого коммита Desktop:
+`python3 ../scripts/sync_desktop.py --from-desktop <путь> --revision <коммит>`.
+
 Для другой установки NDK укажите `ANDROID_NDK_HOME`. Каждый APK самодостаточен:
 установите только один `build/Proteus-GPUI-Lab-<ABI>.apk` на Android 10+
 с Vulkan 1.1. Проверьте архитектуру командой `adb shell getprop ro.product.cpu.abi`.
-Скрипт скачивает ZXing 3.5.4 и проверяет SHA-256. Для автономной сборки задайте
-`ZXING_JAR`. Локальный ключ создаётся в `build/lab-debug.keystore`. Удалив его,
-вы потеряете возможность обновлять уже установленные локальные сборки.
+Скрипт проверяет SHA-256 ZXing 3.5.4 до нативной сборки. При
+`CARGO_NET_OFFLINE=true` он не скачивает ZXing: положите проверенный JAR в
+`build/core-3.5.4.jar` или задайте `ZXING_JAR`. Локальный ключ создаётся
+в `build/lab-debug.keystore`. Удалив его, вы потеряете возможность
+обновлять уже установленные локальные сборки.
 Для подписи своим ключом передайте `PROTEUS_LAB_KEYSTORE` (абсолютный путь),
 `KEY_ALIAS`, `STORE_PASSWORD` и `KEY_PASSWORD` через окружение.
 
