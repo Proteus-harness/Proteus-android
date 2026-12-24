@@ -2,10 +2,11 @@
 //! run off the GPUI thread. The UI never supplies URLs or free-form RPC payloads.
 use crate::wire::*;
 use proteus_phone::{Client, EndpointId, READ_BUFFER_BYTES, SecretKey, Stream};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
+    hash::{BuildHasher, RandomState},
     sync::Arc,
 };
 use uuid::Uuid;
@@ -207,15 +208,38 @@ fn valid(s: &str) -> bool {
     !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
 }
 fn valid_rows(rows: &[Message]) -> bool {
-    rows.len() <= 100
-        && rows.iter().map(|m| &m.id).collect::<HashSet<_>>().len() == rows.len()
-        && rows.iter().all(|r| {
-            valid(&r.id)
-                && r.turn
-                    .as_ref()
-                    .and_then(|t| t.tps)
-                    .is_none_or(|n| n.is_finite() && n >= 0.)
-        })
+    const LIMIT: usize = 100;
+    if rows.len() > LIMIT {
+        return false;
+    }
+    // Each slot stores a 1-based index into the current frame. The fixed
+    // table can never be more than 100/256 full, and a hit still compares IDs.
+    let mut ids = [0u8; 256];
+    let hash = RandomState::new();
+    for (index, row) in rows.iter().enumerate() {
+        if !valid(&row.id)
+            || row
+                .turn
+                .as_ref()
+                .and_then(|t| t.tps)
+                .is_some_and(|tps| !tps.is_finite() || tps < 0.)
+        {
+            return false;
+        }
+        let mut slot = hash.hash_one(&row.id) as u8;
+        loop {
+            let prior = &mut ids[usize::from(slot)];
+            if *prior == 0 {
+                *prior = (index + 1) as u8;
+                break;
+            }
+            if rows[usize::from(*prior) - 1].id == row.id {
+                return false;
+            }
+            slot = slot.wrapping_add(1);
+        }
+    }
+    true
 }
 fn parse(bytes: &[u8]) -> Result<Reply> {
     use Failure::*;
@@ -276,10 +300,98 @@ pub enum Query {
     Detail(Uuid, String),
     Do(Action),
 }
+struct EncodedQuery<'a> {
+    header: Zeroizing<Vec<u8>>,
+    payload: &'a [u8],
+}
+
+// User content can be large. Serialize it by reference rather than
+// building a temporary serde_json::Value with a second copy of the text.
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum MessageHeader<'a> {
+    Send {
+        chat: &'a str,
+        id: Uuid,
+        text: &'a str,
+    },
+    SendFiles {
+        chat: &'a str,
+        id: Uuid,
+        text: &'a str,
+        files: [FileHeader<'a>; 1],
+    },
+    Answer {
+        chat: &'a str,
+        id: Uuid,
+        request_id: &'a str,
+        answers: &'a BTreeMap<String, Vec<String>>,
+    },
+}
+
+#[derive(Serialize)]
+struct FileHeader<'a> {
+    name: &'a str,
+    size: usize,
+    kind: &'static str,
+}
+
+fn encode_header<'a>(header: &impl Serialize, payload: &'a [u8]) -> Result<EncodedQuery<'a>> {
+    let mut header = Zeroizing::new(serde_json::to_vec(header).map_err(|_| Failure::Protocol)?);
+    if header.len() > 65536 {
+        return Err(Failure::TooLarge);
+    }
+    if !payload.is_empty() {
+        header.push(b'\n');
+    }
+    Ok(EncodedQuery { header, payload })
+}
+
 impl Query {
-    fn encode(&self, chat: &str) -> Result<Zeroizing<Vec<u8>>> {
+    fn encode(&self, chat: &str) -> Result<EncodedQuery<'_>> {
         use Action::*;
         let data = match self {
+            Self::Do(Send(text, file)) => {
+                validate_send_size(text, file.as_deref())?;
+                if let Some(file) = file {
+                    return encode_header(
+                        &MessageHeader::SendFiles {
+                            chat,
+                            id: Uuid::new_v4(),
+                            text,
+                            files: [FileHeader {
+                                name: &file.name,
+                                size: file.bytes.len(),
+                                kind: "file",
+                            }],
+                        },
+                        &file.bytes,
+                    );
+                }
+                if text.trim().is_empty() {
+                    return Err(Failure::Rejected);
+                }
+                return encode_header(
+                    &MessageHeader::Send {
+                        chat,
+                        id: Uuid::new_v4(),
+                        text,
+                    },
+                    &[],
+                );
+            }
+            Self::Do(Answer(request_id, answers)) => {
+                return encode_header(
+                    &MessageHeader::Answer {
+                        chat,
+                        id: Uuid::new_v4(),
+                        request_id,
+                        answers,
+                    },
+                    &[],
+                );
+            }
+
             Self::List => json!({"op":"list"}),
             Self::Folders(parent) => json!({"op":"folders","parent":parent}),
             Self::Options => json!({"op":"options","chat":chat}),
@@ -290,23 +402,9 @@ impl Query {
             Self::Do(Forget) => json!({"op":"forget"}),
             Self::Do(op) => {
                 let mut v = match op {
-                    Send(text, file) => {
-                        validate_send_size(text, file.as_deref())?;
-                        if let Some(file) = file {
-                            json!({"op":"send_files","chat":chat,"text":text,"files":[{"name":file.name,"size":file.bytes.len(),"kind":"file"}]})
-                        } else {
-                            if text.trim().is_empty() {
-                                return Err(Failure::Rejected);
-                            }
-                            json!({"op":"send","chat":chat,"text":text})
-                        }
-                    }
                     Cancel(run) => json!({"op":"cancel","chat":chat,"run_id":run}),
                     Approve(request, approved) => {
                         json!({"op":"approve","chat":chat,"request_id":request,"approved":approved})
-                    }
-                    Answer(request, answers) => {
-                        json!({"op":"answer","chat":chat,"request_id":request,"answers":answers})
                     }
                     Set(key, value) if matches!(key.as_str(), "model" | "reasoning_effort") => {
                         json!({"op":"set_option","chat":chat,"setting":key,"value":value})
@@ -318,15 +416,7 @@ impl Query {
                 v
             }
         };
-        let mut bytes = Zeroizing::new(serde_json::to_vec(&data).map_err(|_| Failure::Protocol)?);
-        if bytes.len() > 65536 {
-            return Err(Failure::TooLarge);
-        }
-        if let Self::Do(Send(_, Some(file))) = self {
-            bytes.push(b'\n');
-            bytes.extend_from_slice(&file.bytes);
-        }
-        Ok(bytes)
+        encode_header(&data, &[])
     }
     fn accepts(&self, chat: &str, reply: &Reply) -> bool {
         match (self, reply) {
@@ -358,6 +448,47 @@ impl Query {
     }
 }
 
+fn read_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Vec<u8>> {
+    // Read into the response's own backing buffer. Ordinary one-chunk
+    // replies no longer need a second allocation and copy.
+    let mut bytes = vec![0; READ_BUFFER_BYTES];
+    let mut len = 0;
+    loop {
+        if len == bytes.len() {
+            if len == MAX_FRAME {
+                // Exact-limit replies still need EOF. Do not grow the
+                // response just to test for one byte beyond the limit.
+                if read(&mut [0])? != 0 {
+                    return Err(Failure::TooLarge);
+                }
+                break;
+            }
+            let next_len = (len + READ_BUFFER_BYTES).min(MAX_FRAME);
+            if len >= 512 * 1024 && next_len > bytes.capacity() {
+                // Large replies can end exactly at the allocation boundary.
+                // Probe EOF before doubling their backing buffer. Small replies
+                // and reads within already reserved space keep the bulk path.
+                let mut first = [0];
+                if read(&mut first)? == 0 {
+                    break;
+                }
+                bytes.resize(next_len, 0);
+                bytes[len] = first[0];
+                len += 1;
+            } else {
+                bytes.resize(next_len, 0);
+            }
+        }
+        let n = read(&mut bytes[len..])?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+    }
+    bytes.truncate(len);
+    Ok(bytes)
+}
+
 pub struct Link(Client);
 impl Drop for Link {
     fn drop(&mut self) {
@@ -386,35 +517,21 @@ impl Link {
             let data = Zeroizing::new(format!(
                 r#"{{"op":"pair","code":"{code}","name":"Proteus GPUI"}}"#
             ));
-            if !matches!(link.rpc(data.as_bytes())?, Reply::Paired) {
+            if !matches!(link.rpc(data.as_bytes(), &[])?, Reply::Paired) {
                 return Err(Failure::Protocol);
             }
         }
         Ok(link)
     }
-    fn open(&self, data: &[u8]) -> Result<Stream> {
-        let stream = self.0.stream().map_err(|_| Failure::Link)?;
-        stream.send(data).map_err(|_| Failure::Link)?;
-        Ok(stream)
-    }
-    fn rpc(&self, data: &[u8]) -> Result<Reply> {
-        let s = self.open(data)?;
-        let mut bytes = Vec::new();
-        let mut chunk = vec![0; READ_BUFFER_BYTES];
-        loop {
-            let count = s.read_into(&mut chunk).map_err(|_| Failure::Link)?;
-            if count == 0 {
-                break;
-            }
-            if bytes.len() + count > MAX_FRAME {
-                return Err(Failure::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk[..count]);
-        }
+    fn rpc(&self, header: &[u8], payload: &[u8]) -> Result<Reply> {
+        let s = self.0.stream().map_err(|_| Failure::Link)?;
+        s.send_with_payload(header, payload).map_err(|_| Failure::Link)?;
+        let bytes = read_rpc_bytes(|buffer| s.read_into(buffer).map_err(|_| Failure::Link))?;
         parse(bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?)
     }
     pub fn query(&self, chat: &str, query: &Query) -> Result<Reply> {
-        let reply = self.rpc(&query.encode(chat)?)?;
+        let request = query.encode(chat)?;
+        let reply = self.rpc(&request.header, request.payload)?;
         if !query.accepts(chat, &reply) {
             return Err(Failure::Protocol);
         }
@@ -436,8 +553,21 @@ impl Link {
     }
 }
 
+fn append_frame_part(bytes: &mut Vec<u8>, part: &[u8]) {
+    if bytes.capacity() > MAX_FRAME / 2 && bytes.capacity() - bytes.len() < part.len() {
+        // The frame limit was checked before appending. Ordinary doubling
+        // here could allocate nearly two complete frames of storage.
+        bytes.reserve_exact(MAX_FRAME - bytes.len());
+    }
+    bytes.extend_from_slice(part);
+}
+
 #[derive(Default)]
-pub struct Frames(Vec<u8>);
+pub struct Frames {
+    bytes: Vec<u8>,
+    smaller_frames: u8,
+    idle_pings: u8,
+}
 impl Frames {
     pub fn feed(
         &mut self,
@@ -449,27 +579,50 @@ impl Frames {
             return Err(Failure::Link);
         }
         for part in chunk.split_inclusive(|&b| b == b'\n') {
-            let frame_len = self.0.len() + part.len();
+            let frame_len = self.bytes.len() + part.len();
             if frame_len > MAX_FRAME {
                 return Err(Failure::TooLarge);
             }
             let Some(line) = part.strip_suffix(b"\n") else {
-                self.0.extend_from_slice(part);
+                append_frame_part(&mut self.bytes, part);
                 continue;
             };
-            let reply = if self.0.is_empty() {
+            let reply = if self.bytes.is_empty() {
                 // A line already contained in the transport chunk needs no scratch copy.
                 parse(line)?
             } else {
-                self.0.extend_from_slice(line);
-                parse(&self.0)?
+                append_frame_part(&mut self.bytes, line);
+                parse(&self.bytes)?
             };
-            // Retain scratch for sustained large frames, but don't keep an
-            // unusually large buffer after returning to a one-chunk frame.
-            if frame_len <= 64 * 1024 && self.0.capacity() > 256 * 1024 {
-                self.0 = Vec::new();
+            self.bytes.clear();
+            let capacity = self.bytes.capacity();
+            let ping = matches!(reply, Reply::Ping);
+            if ping {
+                // A lone heartbeat between large snapshots does not
+                // indicate that the watch has settled. Three consecutive
+                // heartbeats still retire the scratch on an idle watch.
+                self.idle_pings = self.idle_pings.saturating_add(1).min(3);
             } else {
-                self.0.clear();
+                self.idle_pings = 0;
+            }
+            if capacity > 256 * 1024
+                && ((!ping && frame_len <= READ_BUFFER_BYTES) || self.idle_pings == 3)
+            {
+                self.bytes = Vec::new();
+                self.smaller_frames = 0;
+            } else if ping {
+                // Heartbeats are not samples of the snapshot size.
+            } else if capacity > 256 * 1024 && frame_len <= capacity / 4 {
+                // A resumed long chat can settle on medium snapshots rather
+                // than one-chunk heartbeats. Wait for a sustained decrease
+                // before dropping a burst-sized buffer.
+                self.smaller_frames += 1;
+                if self.smaller_frames == 3 {
+                    self.bytes.shrink_to(frame_len.next_power_of_two());
+                    self.smaller_frames = 0;
+                }
+            } else {
+                self.smaller_frames = 0;
             }
             match reply {
                 Reply::Ping => {}

@@ -20,7 +20,14 @@ use crate::{
 use components::*;
 use gpui::{prelude::*, *};
 use settings::Page;
-use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, OnceCell},
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(PartialEq, Clone, Copy)]
 enum Panel {
@@ -75,6 +82,7 @@ pub struct Chat {
     os: Arc<Platform>,
     active: Option<String>,
     sessions: Vec<wire::Chat>,
+    session_groups: OnceCell<Vec<Vec<usize>>>,
     folders_supported: bool,
     folders: Option<wire::Folders>,
     folder_revision: u64,
@@ -82,6 +90,7 @@ pub struct Chat {
     queued_folder: bool,
     thread: Thread,
     items: Vec<Row>,
+    markdown: std::cell::RefCell<crate::markup::Cache>,
     ready: bool,
     paired: bool,
     connecting: bool,
@@ -94,6 +103,7 @@ pub struct Chat {
     picking: bool,
     demo: bool,
     retry: u8,
+    retry_deadline: Option<Instant>,
     notice: Option<&'static str>,
     visit: u64,
     link: Option<Arc<Link>>,
@@ -121,6 +131,7 @@ pub struct Chat {
     motion_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     effort_thumb: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     disclosures: crate::animation::Disclosures,
+    archived_tool_status: crate::session::ArchivedToolStatus,
     popup_widget: Widget,
     popup_anchor: Option<Bounds<Pixels>>,
     geometry: widgets::Geometry,
@@ -146,13 +157,13 @@ impl Chat {
         let scroll_revision = Rc::new(Cell::new(0u64));
         let gestures = scroll_revision.clone();
         list.set_scroll_handler(move |event, w, cx| {
-            gestures.set(gestures.get().wrapping_add(1));
+            let revision = gestures.get().wrapping_add(1);
+            gestures.set(revision);
             if event.visible_range.start <= 3 {
                 let chat = chat.clone();
                 w.defer(cx, move |w, cx| {
                     let _ = chat.update(cx, |chat, cx| {
-                        chat.pager.scrolled();
-                        chat.preload(w, cx);
+                        chat.preload_after_scroll(revision, w, cx);
                     });
                 });
             }
@@ -163,6 +174,7 @@ impl Chat {
             os,
             active: None,
             sessions: vec![],
+            session_groups: OnceCell::new(),
             folders_supported: false,
             folders: None,
             folder_revision: 0,
@@ -170,6 +182,7 @@ impl Chat {
             queued_folder: false,
             thread: Thread::default(),
             items: vec![],
+            markdown: Default::default(),
             ready: false,
             paired: false,
             connecting: false,
@@ -182,6 +195,7 @@ impl Chat {
             picking: false,
             demo: false,
             retry: 0,
+            retry_deadline: None,
             notice: None,
             visit: 0,
             link: None,
@@ -214,6 +228,7 @@ impl Chat {
             motion_anchor: Default::default(),
             effort_thumb: Default::default(),
             disclosures: Default::default(),
+            archived_tool_status: Default::default(),
             popup_widget: Widget::Model,
             popup_anchor: None,
             geometry: widgets::Geometry::default(),
@@ -228,7 +243,11 @@ impl Chat {
             feedback: None,
         };
         cx.observe_window_activation(window, |chat, w, cx| {
-            if chat.may_retry(w.is_window_active()) {
+            let active = w.is_window_active();
+            if let Some(activity) = &chat.thinking {
+                activity.update(cx, |activity, cx| activity.window_activation_changed(active, cx));
+            }
+            if chat.may_retry(active) {
                 chat.connect(None, w, cx);
             }
         })
@@ -246,7 +265,13 @@ impl Chat {
         // Android discards the old IME composition on focus loss. Keep the
         // visible text and caret, but don't let the next keyboard replace it.
         self.input_mut().marked = None;
+        if self.panel == Some(Panel::New) {
+            // Folder pages belong to this sheet. Reject its late reply
+            // even if another New sheet opens without a folder request.
+            self.folder_revision = self.folder_revision.wrapping_add(1);
+        }
         self.panel = None;
+        self.folders = None;
         self.folder_parent = None;
         self.queued_folder = false;
         self.motion_menu = None;
@@ -262,8 +287,17 @@ impl Chat {
         cx.notify();
     }
     fn open(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        // The model list and its parent are two views of the same catalog.
+        // Don't lose an explicit refresh just because navigation resets the
+        // old sheet before an in-flight action completes.
+        let model_refresh = self.queued_catalog.filter(|refresh| {
+            *refresh == CatalogRefresh::Models
+                && matches!(self.panel, Some(Panel::Models | Panel::ModelList))
+                && matches!(panel, Panel::Models | Panel::ModelList)
+        });
         self.dismiss(window, cx);
         self.panel = Some(panel);
+        self.queued_catalog = model_refresh;
     }
     fn copy(&mut self, text: String, id: usize, partial: bool, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -383,6 +417,7 @@ impl Chat {
         .when(connected, |d| {
             d.on_click(cx.listener(|chat, _, w, cx| chat.show_sessions(w, cx)))
         });
+        let visit = self.visit;
         let tab = row()
             .id("tail")
             .min_w_0()
@@ -405,9 +440,8 @@ impl Chat {
             .when(self.thread.busy(), |d| {
                 d.child(div().size(px(6.)).bg(rgb(GREEN)).rounded_full())
             })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.return_to_live();
-                cx.notify()
+            .on_click(cx.listener(move |chat, _, _, cx| {
+                chat.jump_from_rendered_visit(visit, cx);
             }));
         header
             .relative()
@@ -479,7 +513,7 @@ impl Chat {
         self.notice = None;
         self.dismiss(w, cx);
         let state = serde_json::from_str(include_str!("../preview.json")).expect("built-in sample");
-        self.replace(state, true, cx);
+        self.replace(state, true, w, cx);
         // The built-in, explicitly offline preview uses the same picker, not
         // a label that looks tappable but never opens.
         self.thread.options(
@@ -491,15 +525,21 @@ impl Render for Chat {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A short list can re-engage tail following on every layout while
         // a disclosure grows. Pause through the final frame as well.
-        if self.disclosures.active() {
+        let animation_time = if self.disclosures.active() {
+            let now = std::time::Instant::now();
             self.list.pause_following_tail();
-            if self
-                .disclosures
-                .advance(std::time::Instant::now(), motion::moves(cx))
-            {
+            if self.disclosures.advance(now, motion::moves(cx)) {
                 w.request_animation_frame();
             }
-        }
+            Some(now)
+        } else {
+            None
+        };
+        // Keep the output through its closing animation, then release it
+        // even if the completed tool stays in an otherwise idle chat.
+        self.thread.release_closed_tool_detail(|id| {
+            animation_time.is_some_and(|now| self.disclosures.progress(id, false, now).is_some())
+        });
         let safe = safe_area(w);
         let focused = self.focus.is_focused(w);
         let ime = px(gpui_mobile::keyboard_height() / w.scale_factor());
@@ -541,7 +581,9 @@ impl Render for Chat {
             })
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
-                    this.back(w, cx);
+                    // The Android host maps its native Back callback to
+                    // Escape; use the same IME-first handling as a gesture.
+                    this.system_back(w, cx);
                     cx.stop_propagation();
                 }
             }))

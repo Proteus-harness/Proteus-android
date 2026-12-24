@@ -1,18 +1,23 @@
 //! Keep the phone's Graphite surfaces on the same tokens as the pinned desktop.
 use std::{env, fs, path::Path};
-fn main() {
-    let path = Path::new(file!())
-        .parent()
-        .unwrap()
-        .join("../branding/proteus.json");
-    println!("cargo::rerun-if-changed={}", path.display());
-    let root: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    let theme = root["themes"]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Resolve relative to this source file rather than the runtime value
+    // of file!(), which Rust may rewrite for reproducible builds.
+    // Rust's build-script dep-info already watches this included input.
+    println!("cargo::rerun-if-changed=Cargo.toml");
+    let root: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../branding/proteus.json"))?;
+    let mut matches = root["themes"]
         .as_array()
-        .unwrap()
+        .ok_or("Desktop palette: expected a themes array")?
         .iter()
-        .find(|t| t["name"] == "Proteus Graphite")
-        .unwrap();
+        .filter(|t| t["name"] == "Proteus Graphite");
+    let theme = matches
+        .next()
+        .ok_or("Desktop palette: missing Proteus Graphite theme")?;
+    if matches.next().is_some() {
+        return Err("Desktop palette: more than one Proteus Graphite theme".into());
+    }
     let mut out = String::new();
     for (name, key) in [
         ("BG", "background"),
@@ -38,15 +43,14 @@ fn main() {
     ] {
         let hex = theme["colors"][key]
             .as_str()
-            .unwrap()
-            .strip_prefix('#')
-            .unwrap();
-        assert!(hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+            .and_then(|value| value.strip_prefix('#'))
+            .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("Proteus Graphite: expected #RRGGBB for color {key:?}"))?;
         out.push_str(&format!("pub(super) const {name}:u32=0x{hex};\n"));
     }
     fs::write(
         Path::new(&env::var_os("OUT_DIR").unwrap()).join("palette.rs"),
         out,
-    )
-    .unwrap();
+    )?;
+    Ok(())
 }

@@ -26,15 +26,28 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     private static native void systemBars(int top, int right, int bottom, int left);
     private static native void imeHeight(int pixels);
 
-    private volatile long picker;
-    public void pick(int kind, long token) {picker=token;Platform.pick(this,kind,token);}
+    private final PickerRequests pickers = new PickerRequests();
+    public void pick(int kind, long token) {
+        runOnUiThread(() -> {
+            PickerRequests.Pending request = isFinishing() || isDestroyed()
+                    ? null : pickers.start(kind, token);
+            if (request == null) {
+                Platform.pickerRejected(kind, token);
+            } else if (!Platform.launchPicker(this, kind, request.code)) {
+                pickers.finish(request.code);
+                Platform.pickerRejected(kind, token);
+            }
+        });
+    }
     public byte[] identity(byte[] value) throws Exception {return Platform.identity(getApplicationContext(),value);}
     public void preferences(String value) {getSharedPreferences("ui",MODE_PRIVATE).edit().putString("appearance",value).apply();}
     public String preferences() {return getSharedPreferences("ui",MODE_PRIVATE).getString("appearance","");}
-    @Override protected void onActivityResult(int kind,int result,Intent data) {
-        super.onActivityResult(kind,result,data);
-        if(kind>=Platform.PICK_FILE && kind<=Platform.SCAN) {
-            Platform.result(getApplicationContext(),kind,picker,result==RESULT_OK?data:null);
+    @Override protected void onActivityResult(int code,int result,Intent data) {
+        super.onActivityResult(code,result,data);
+        PickerRequests.Pending request = pickers.finish(code);
+        if (request != null) {
+            Platform.result(getApplicationContext(), request.kind, request.token,
+                    result == RESULT_OK ? data : null);
         }
     }
 
@@ -57,7 +70,12 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
         super.onPause();
     }
     @Override protected void onSaveInstanceState(Bundle state) {
-        state.putLong("picker", picker);
+        state.putInt("pickerNext", pickers.next);
+        if (pickers.pending != null) {
+            state.putInt("pickerCode", pickers.pending.code);
+            state.putInt("pickerKind", pickers.pending.kind);
+            state.putLong("pickerToken", pickers.pending.token);
+        }
         super.onSaveInstanceState(state);
     }
     @Override public void onBackPressed() {
@@ -99,7 +117,13 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         attach(getApplicationContext());
-        if (state != null) picker = state.getLong("picker");
+        if (state != null) {
+            pickers.next = state.getInt("pickerNext", PickerRequests.FIRST);
+            if (state.containsKey("pickerCode")) {
+                pickers.pending = new PickerRequests.Pending(state.getInt("pickerCode"),
+                        state.getInt("pickerKind"), state.getLong("pickerToken"));
+            }
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, () -> {
@@ -134,5 +158,36 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
                 imeHeight(hidden > height / 5 ? (int) Math.min(hidden, height) : 0);
             });
         }
+    }
+}
+
+/** Activity-result codes own the originating token, not the newest caller. */
+final class PickerRequests {
+    static final int FIRST = 0x5000, LAST = 0x5fff;
+    int next = FIRST;
+    Pending pending;
+
+    static final class Pending {
+        final int code, kind;
+        final long token;
+        Pending(int code, int kind, long token) {
+            this.code = code;
+            this.kind = kind;
+            this.token = token;
+        }
+    }
+
+    Pending start(int kind, long token) {
+        if (pending != null) return null;
+        int code = next;
+        next = next == LAST ? FIRST : next + 1;
+        return pending = new Pending(code, kind, token);
+    }
+
+    Pending finish(int code) {
+        if (pending == null || pending.code != code) return null;
+        Pending result = pending;
+        pending = null;
+        return result;
     }
 }

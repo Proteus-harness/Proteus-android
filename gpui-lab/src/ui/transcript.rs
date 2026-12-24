@@ -4,8 +4,9 @@ use super::{link::HistoryLoad, *};
 use crate::{
     draft::words,
     markup::{self, Block},
-    session::tool_chain,
+    session::{ToolStatus, tool_chain},
 };
+use std::cell::OnceCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 use wire::{Message, Role};
@@ -22,16 +23,35 @@ pub(super) struct Activity {
     since: Instant,
     tick: Option<Task<()>>,
 }
+impl Activity {
+    pub(super) fn window_activation_changed(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active {
+            // A hidden window has nothing to repaint. Dropping the task
+            // cancels the in-flight timer, even if this row isn't rendered.
+            self.tick = None;
+        }
+        cx.notify();
+    }
+}
+
+fn activity_tick_delay(active: bool, moving: bool, elapsed: Duration) -> Option<Duration> {
+    active.then(|| {
+        if moving {
+            Duration::from_secs_f32(1. / 24.)
+        } else {
+            Duration::from_secs(elapsed.as_secs() + 1) - elapsed
+        }
+    })
+}
+
 impl Render for Activity {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let elapsed = self.since.elapsed();
-        let moving = motion::moves(cx) && w.is_window_active();
-        if self.tick.is_none() {
-            let wait = if moving {
-                Duration::from_secs_f32(1. / 24.)
-            } else {
-                Duration::from_secs(elapsed.as_secs() + 1) - elapsed
-            };
+        let active = w.is_window_active();
+        let moving = active && motion::moves(cx);
+        if self.tick.is_none()
+            && let Some(wait) = activity_tick_delay(active, moving, elapsed)
+        {
             self.tick = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |this, cx| {
@@ -60,46 +80,68 @@ impl Render for Activity {
 }
 
 fn replace_virtual_rows(
-    thread: &Thread, items: &mut Vec<Row>, stable: usize, had_activity: bool,
+    thread: &Thread, items: &mut Vec<Row>, stable: usize, had_activity: bool, compact_tools: bool,
 ) -> usize {
     if stable == 0 {
-        // A reset may retire a long history. Keep the new, smaller buffer.
-        *items = thread.display_rows();
+        // Live snapshots usually have no archived prefix, but they can
+        // reuse the list's allocation even though none of its rows are stable.
+        items.clear();
+        thread.for_each_display_row_from(0, thread.thinking(), compact_tools, None, |row| items.push(row));
+        compact_projection(items);
         return 0;
     }
 
     let activity = thread.thinking();
     let earlier = thread.has_earlier_row();
-    let (mut count, raw) = if !had_activity
-        && !activity
-        && matches!(items.first(), Some(Row::Earlier)) == earlier
-    {
-        // No synthetic Activity row interrupts the ordering by raw index.
-        // Reproject the boundary row, even if it was wholly stable: a
-        // replacement may extend its tool group into the new live suffix.
-        let first = items.partition_point(|row| match row {
-            Row::Earlier => true,
-            Row::Message(index) => *index + 1 < stable,
-            Row::Tools(range) => range.end < stable,
-            Row::Activity => false,
-        });
-        match items.get(first) {
-            Some(Row::Message(raw)) if *raw > 0 => (first, *raw),
-            Some(Row::Tools(range)) if range.start > 0 => (first, range.start),
-            _ => (0, 0),
-        }
+    let before_activity = if had_activity {
+        // The status row is normally just before the live queue (or at
+        // the end). Search backwards and never skip across it: its new
+        // position can change when the refreshed tail changes.
+        // Bound the probe; an unusually early status row keeps the fallback.
+        let start = items.len().saturating_sub(128);
+        items[start..]
+            .iter()
+            .rposition(|row| matches!(row, Row::Activity))
+            .map_or(0, |index| start + index)
+    } else if activity && thread.activity_may_precede(stable) {
+        // Preserve the archived projection if a new activity row cannot
+        // precede its stable boundary. Otherwise find the first queue anew.
+        0
     } else {
-        (0, 0)
+        items.len()
     };
+    let (mut count, raw, preserved_tool_end) =
+        if before_activity > 0 && matches!(items.first(), Some(Row::Earlier)) == earlier {
+            // Reproject the boundary row: a fresh tail can extend a tool
+            // group that previously ended at the archive boundary.
+            let prefix = &items[..before_activity];
+            let first = prefix.partition_point(|row| match row {
+                Row::Earlier => true,
+                Row::Message(index) => *index + 1 < stable,
+                Row::Tools(range, _) => range.end < stable,
+                Row::Activity => false,
+            });
+            match prefix.get(first) {
+                Some(Row::Message(raw)) if *raw > 0 => (first, *raw, None),
+                Some(Row::Tools(range, _)) => (
+                    if range.start == 0 { 0 } else { first },
+                    range.start,
+                    Some(range.end.min(stable)).filter(|&end| end > range.start),
+                ),
+                _ => (0, 0, None),
+            }
+        } else {
+            (0, 0, None)
+        };
     let mut prefix = count;
-    thread.for_each_display_row_from(raw, activity, |row| {
+    thread.for_each_display_row_from(raw, activity, compact_tools, preserved_tool_end, |row| {
         if let Some(old) = items.get_mut(count) {
             if prefix == count
                 && *old == row
                 && match &row {
                     Row::Earlier => true,
                     Row::Message(index) => *index < stable,
-                    Row::Tools(range) => range.end <= stable,
+                    Row::Tools(range, _) => range.end <= stable,
                     Row::Activity => false,
                 }
             {
@@ -113,15 +155,142 @@ fn replace_virtual_rows(
         count += 1;
     });
     items.truncate(count);
-    // A same-view update can move its anchor backwards into retained history.
-    // Do not hold a large projection after that suffix has been discarded.
-    if items.capacity() > count.saturating_mul(2).max(256) {
-        *items = std::mem::take(items).into_boxed_slice().into_vec();
-    }
+    compact_projection(items);
     prefix
 }
 
-type Anchor = Option<(usize, String, Pixels)>;
+fn compact_projection(items: &mut Vec<Row>) {
+    // A reset or an anchor rewind can retire most of a long projection.
+    if items.capacity() > items.len().saturating_mul(2).max(256) {
+        *items = std::mem::take(items).into_boxed_slice().into_vec();
+    }
+}
+
+#[cfg(test)]
+mod tool_projection_seam_tests {
+    use super::*;
+    use crate::wire::{HistoryCursor, HistoryPage, State};
+    use uuid::Uuid;
+
+    fn cursor(before: usize) -> HistoryCursor {
+        HistoryCursor { watch: Uuid::from_u128(1), epoch: Uuid::from_u128(2), before, text_end: None }
+    }
+
+    fn tools(first: usize, chain: &str) -> Vec<crate::wire::Message> {
+        (first..first + 100).map(|n| serde_json::from_value(serde_json::json!({
+            "id": format!("tool-{n}"),
+            "role": "tool",
+            "text": "tool output",
+            "streaming": false,
+            "tool_layout": { "chain": chain },
+        })).unwrap()).collect()
+    }
+
+    fn state(first: usize, chain: &str) -> State {
+        State {
+            chat: "chat".into(), messages: tools(first, chain),
+            older: Some(cursor(first)), ..State::default()
+        }
+    }
+
+    #[test]
+    fn ungrouped_tool_history_has_one_virtual_row_per_command() {
+        let mut thread = Thread::default();
+        thread.replace(state(50_001, "archive"));
+        for start in (1..50_001).step_by(100).rev() {
+            assert!(thread.prepend(cursor(start + 100), HistoryPage {
+                messages: tools(start, "archive"), older: Some(cursor(start)), clipped: false,
+            }));
+        }
+        let mut items = thread.display_rows();
+        assert_eq!(items.len(), 2, "compact projection stays grouped");
+        replace_virtual_rows(&thread, &mut items, 0, false, false);
+        assert_eq!(items.len(), thread.rows.len() + 1, "ungrouped commands share a giant virtual row");
+        assert!(items.iter().skip(1).enumerate().all(|(raw, row)| {
+            matches!(row, Row::Tools(range, _) if *range == (raw..raw + 1))
+        }));
+
+        thread.replace(state(50_001, "different live chain"));
+        let stable = thread.retained_history_rows();
+        replace_virtual_rows(&thread, &mut items, stable, false, false);
+        assert_eq!(items.len(), thread.rows.len() + 1);
+        let mut fresh = Vec::new();
+        replace_virtual_rows(&thread, &mut fresh, 0, false, false);
+        assert_eq!(items, fresh, "incremental ungrouped projection drifted");
+        replace_virtual_rows(&thread, &mut items, 0, false, true);
+        assert_eq!(items, thread.display_rows(), "return to compact preserves tool order");
+    }
+
+    #[test]
+    fn live_projection_rechecks_tool_chain_boundary_without_changing_rows() {
+        let mut thread = Thread::default();
+        thread.replace(state(301, "archive"));
+        for start in [201, 101, 1] {
+            assert!(thread.prepend(cursor(start + 100), HistoryPage {
+                messages: tools(start, "archive"), older: Some(cursor(start)), clipped: false,
+            }));
+        }
+        let mut items = thread.display_rows();
+        let stable = thread.retained_history_rows();
+        for chain in ["archive", "new chain", "archive"] {
+            thread.replace(state(301, chain));
+            replace_virtual_rows(&thread, &mut items, stable, false, true);
+            assert_eq!(items, thread.display_rows());
+        }
+        let mut queued = state(301, "archive");
+        queued.run_id = Some("run".into());
+        queued.messages[0].id = "queued-msg".into();
+        queued.messages[0].role = crate::wire::Role::User;
+        queued.messages[0].tool_layout = None;
+        thread.replace(queued);
+        replace_virtual_rows(&thread, &mut items, stable, false, true);
+        assert_eq!(items, thread.display_rows());
+        assert!(items.iter().any(|r| matches!(r, Row::Activity)));
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn live_projection_reuses_small_buffer_and_releases_a_retired_archive() {
+    fn state(rows: usize) -> crate::wire::State {
+        crate::wire::State {
+            messages: (0..rows).map(|n| serde_json::from_value(serde_json::json!({
+                "id": format!("line-{n}"),
+                "role": "assistant",
+                "text": "line",
+                "streaming": false,
+            })).unwrap()).collect(),
+            ..Default::default()
+        }
+    }
+    let mut thread = Thread::default();
+    thread.replace(state(32));
+    let mut rows = thread.display_rows();
+    let allocation = rows.as_ptr();
+    for _ in 0..100 {
+        thread.replace(state(32));
+        assert_eq!(replace_virtual_rows(&thread, &mut rows, 0, false, true), 0);
+        assert_eq!(rows, thread.display_rows());
+        assert_eq!(rows.as_ptr(), allocation, "ordinary live snapshots should reuse the buffer");
+    }
+
+    thread.replace(state(5_000));
+    replace_virtual_rows(&thread, &mut rows, 0, false, true);
+    assert!(rows.capacity() >= 5_000);
+    thread.replace(state(32));
+    assert_eq!(replace_virtual_rows(&thread, &mut rows, 0, false, true), 0);
+    assert_eq!(rows, thread.display_rows());
+    assert!(rows.capacity() <= 256);
+}
+
+pub(super) struct SavedAnchor {
+    index: usize,
+    id: String,
+    offset: Pixels,
+    prepended_raw: Option<usize>,
+}
+type Anchor = Option<SavedAnchor>;
 
 #[derive(Clone, Copy)]
 enum ToolDisclosure<'a> {
@@ -137,7 +306,7 @@ impl<'a> ToolDisclosure<'a> {
     }
 
     fn matches(self, row: &Row, thread: &Thread) -> bool {
-        let Row::Tools(range) = row else { return false };
+        let Row::Tools(range, _) = row else { return false };
         let member = match self {
             Self::Group { key, member } => {
                 if key.strip_prefix("chain:") != Some(tool_chain(&thread.rows[range.start])) {
@@ -151,14 +320,90 @@ impl<'a> ToolDisclosure<'a> {
     }
 }
 
+// Neither the movable load-more control nor the transient Activity row
+// is a stable reading anchor. Prefer the next content, or the preceding
+// content when Activity is the final item.
+fn reading_anchor_row(items: &[Row], at: usize) -> Option<usize> {
+    let has_content = |row: &Row| !matches!(row, Row::Earlier | Row::Activity);
+    if has_content(items.get(at)?) {
+        return Some(at);
+    }
+    items[at + 1..].iter().position(has_content).map(|offset| at + 1 + offset)
+        .or_else(|| items[..at].iter().rposition(has_content))
+}
+
+#[cfg(test)]
+mod reading_anchor_tests {
+    use super::*;
+    use crate::{session::Thread, wire::{HistoryCursor, HistoryPage, State}};
+    use uuid::Uuid;
+
+    #[test]
+    fn activity_moving_into_an_older_page_does_not_take_the_reading_anchor_with_it() {
+        let cursor = HistoryCursor {
+            watch: Uuid::from_u128(1), epoch: Uuid::from_u128(2), before: 100, text_end: None,
+        };
+        let message = |id: &str| serde_json::from_value(serde_json::json!({
+            "id": id, "role": "user", "text": id, "streaming": false,
+        })).unwrap();
+        let mut thread = Thread::default();
+        thread.replace(State {
+            chat: "chat".into(),
+            messages: vec![message("live"), message("queued-live")],
+            older: Some(cursor),
+            run_id: Some("running".into()),
+            ..Default::default()
+        });
+        let before = thread.display_rows();
+        let activity = before.iter().position(|row| matches!(row, Row::Activity)).unwrap();
+        let saved = before[reading_anchor_row(&before, activity).unwrap()].key(&thread).to_owned();
+
+        assert!(thread.prepend(cursor, HistoryPage {
+            messages: vec![message("before"), message("queued-archived")],
+            older: None, clipped: false,
+        }));
+        let after = thread.display_rows();
+        let restored = thread.find_row(&after, &saved).unwrap();
+        let new_activity = after.iter().position(|row| matches!(row, Row::Activity)).unwrap();
+        assert!(new_activity < restored);
+        assert_eq!(after[restored].key(&thread), "queued-live");
+    }
+
+    #[test]
+    fn anchor_skips_both_synthetic_rows_and_falls_back_from_trailing_activity() {
+        assert_eq!(reading_anchor_row(&[Row::Earlier], 0), None);
+        assert_eq!(reading_anchor_row(&[Row::Activity], 0), None);
+        assert_eq!(reading_anchor_row(&[Row::Earlier, Row::Activity, Row::Message(0)], 0), Some(2));
+        assert_eq!(reading_anchor_row(&[Row::Earlier, Row::Message(0), Row::Activity], 2), Some(1));
+        assert_eq!(reading_anchor_row(&[Row::Message(0), Row::Activity, Row::Message(1)], 0), Some(0));
+    }
+}
+
 impl Chat {
     pub(super) fn reset_transcript(&mut self) {
+        self.invalidate_scroll_preload();
         self.thread = Thread::default();
         self.thinking = None;
+        self.disclosures = Default::default();
+        self.archived_tool_status.retain_prefix(0);
         // This visit is gone. Do not keep the long list's backing allocation
         // while another chat is opening or the phone has been forgotten.
         self.items = Vec::new();
+        *self.markdown.get_mut() = Default::default();
         self.list.reset(0);
+    }
+
+    fn invalidate_scroll_preload(&self) {
+        self.scroll_revision.set(self.scroll_revision.get().wrapping_add(1));
+    }
+
+    pub(super) fn preload_after_scroll(&mut self, revision: u64, w: &mut Window, cx: &mut Context<Self>) {
+        // The list queues this work outside its own borrow. A newer gesture,
+        // transcript reset or explicit jump may have superseded the trigger.
+        if self.scroll_revision.get() == revision {
+            self.pager.scrolled();
+            self.preload(w, cx);
+        }
     }
 
     pub(super) fn preload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -176,8 +421,16 @@ impl Chat {
         }
     }
     pub(super) fn return_to_live(&mut self) {
+        self.invalidate_scroll_preload();
         self.pager.stay_live();
         if self.thread.release_reading() {
+            // Old disclosure clocks can pause following again on the first
+            // frame after this jump. Rebuild settled rows for the new view.
+            self.disclosures = Default::default();
+            let live = self.thread.rows.iter()
+                .filter(|row| matches!(row.role, Role::Assistant))
+                .map(|row| row.text.as_str());
+            self.markdown.get_mut().retain_live(live);
             self.refresh_rows(None, false);
         }
         self.jump_latest();
@@ -192,24 +445,37 @@ impl Chat {
         }
     }
     fn visible_anchor(&self) -> Option<(ListOffset, &Row)> {
-        let at = self.list.logical_scroll_top();
-        let item = self.items.get(at.item_ix)?;
-        // Anchor content, not the movable load-more control. A page may be
-        // several screens high, or it may contain no displayable rows.
-        if matches!(item, Row::Earlier) {
-            let item_ix = at.item_ix + 1;
-            let at = ListOffset { item_ix, offset_in_item: px(0.) };
-            Some((at, self.items.get(item_ix)?))
-        } else {
-            Some((at, item))
+        let mut at = self.list.logical_scroll_top();
+        let item_ix = reading_anchor_row(&self.items, at.item_ix)?;
+        if item_ix != at.item_ix {
+            at = ListOffset { item_ix, offset_in_item: px(0.) };
         }
+        Some((at, self.items.get(item_ix)?))
     }
 
     pub(super) fn anchor(&self) -> Anchor {
         let (at, item) = self.visible_anchor()?;
-        Some((at.item_ix, item.key(&self.thread).to_owned(), at.offset_in_item))
+        Some(SavedAnchor {
+            index: at.item_ix,
+            id: item.key(&self.thread).to_owned(),
+            offset: at.offset_in_item,
+            prepended_raw: None,
+        })
     }
-    pub(super) fn replace(&mut self, state: wire::State, reset: bool, cx: &mut Context<Self>) {
+
+    pub(super) fn anchor_after_prepend(&self, added: usize) -> Anchor {
+        let mut anchor = self.anchor()?;
+        anchor.prepended_raw = self.items.get(anchor.index)?.first_raw().and_then(|raw| raw.checked_add(added));
+        Some(anchor)
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        state: wire::State,
+        reset: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let anchor = (!reset && !self.list.is_following_tail())
             .then(|| self.anchor())
             .flatten();
@@ -220,7 +486,13 @@ impl Chat {
         }
         let before = self.thread.retained_history_rows();
         let had_activity = before > 0 && self.thread.thinking();
-        self.thread.replace(state);
+        if !self.thread.replace(state) {
+            if self.panel == Some(Panel::Request) {
+                self.dismiss(w, cx);
+            }
+            self.request_draft = Draft::default();
+            self.question = 0;
+        }
         // A sliding live window can retire previously live tool rows and
         // clear their watch. Only trust the prefix before both boundaries.
         let stable = before.min(self.thread.retained_history_rows());
@@ -232,9 +504,8 @@ impl Chat {
                 tick: None,
             }));
         }
-        // During a disclosure animation even an unchanged older tool row
-        // can be changing height. Keep the existing full reflow in that case.
-        let stable = if reset || self.disclosures.active() { 0 } else { stable };
+        let stable = if reset { 0 } else { stable };
+        self.archived_tool_status.retain_prefix(stable);
         self.refresh_rows_from(anchor, false, stable, had_activity);
         if reset {
             self.jump_latest();
@@ -243,8 +514,8 @@ impl Chat {
     pub(super) fn replace_tool_detail(&mut self, row: String, detail: wire::ToolDetail) {
         let anchor = self.visible_anchor().map(|(at, _)| at);
         let old = self.thread.detail.as_ref().map(|(id, _)| id.as_str());
-        let [previous, current] = self.thread.find_rows(&self.items, [old, Some(&row)]);
-        self.thread.detail = Some((row, detail));
+        let [previous, current] = self.thread.find_live_tool_rows(&self.items, [old, Some(&row)]);
+        self.thread.detail = Some((row, detail.into()));
 
         // This changes content, not the transcript's rows. Replacing the
         // one stored detail can resize its old and new virtual groups.
@@ -259,29 +530,127 @@ impl Chat {
         }
     }
 
+    pub(super) fn refresh_empty_history_page(&mut self, manual: bool) {
+        // An automatic read can finish after the reader has resumed tail
+        // following. With no added content it must not break that mode.
+        let keep_following = !manual && self.list.is_following_tail();
+        // The validated page only advanced the older cursor. Keep the
+        // measured heights except for rows whose position changes their style.
+        if !matches!(self.items.first(), Some(Row::Earlier))
+            || self.list.item_count() != self.items.len()
+        {
+            let anchor = if keep_following { None } else { self.anchor() };
+            self.refresh_rows(anchor, !keep_following);
+            return;
+        }
+        let anchor = self.visible_anchor().map(|(at, _)| at);
+        let removed = !self.thread.has_earlier_row();
+        if removed {
+            self.items.remove(0);
+            self.list.splice(0..1, 0);
+            self.disclosures.remove_leading_row();
+            if !self.items.is_empty() {
+                // The old second row now gets the first row's larger padding.
+                self.list.remeasure_items(0..1);
+            }
+        } else {
+            self.list.remeasure_items(0..1);
+        }
+        if keep_following {
+            return;
+        }
+        self.list.pause_following_tail();
+        self.list.scroll_to(
+            anchor
+                .map(|mut at| {
+                    at.item_ix -= usize::from(removed);
+                    at
+                })
+                .unwrap_or(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                }),
+        );
+    }
+
+    pub(super) fn reproject_tool_rows(&mut self) {
+        let follows_tail = self.list.is_following_tail();
+        let anchor = (!follows_tail).then(|| self.anchor()).flatten();
+        self.disclosures = Default::default();
+        self.refresh_rows(anchor, false);
+        if follows_tail {
+            self.jump_latest();
+        }
+    }
+
     pub(super) fn refresh_rows(&mut self, anchor: Anchor, prepend: bool) {
+        self.archived_tool_status.retain_prefix(0);
         self.refresh_rows_from(anchor, prepend, 0, false);
     }
 
+    pub(super) fn refresh_prepended_rows(&mut self, anchor: Anchor, added: usize) {
+        self.archived_tool_status.retain_prefix(0);
+        let old_len = self.items.len();
+        let old_control = usize::from(matches!(self.items.first(), Some(Row::Earlier)));
+        if !self.thread.prepend_projected_rows(&mut self.items, added, self.look.compact_tools) {
+            self.refresh_rows(anchor, true);
+            return;
+        }
+        if self.list.item_count() != old_len || self.disclosures.remeasure_from(old_len) != old_len {
+            self.finish_rows_refresh(anchor, true, 0);
+            return;
+        }
+
+        // The projector proved that the complete old content suffix is
+        // unchanged. Insert the new slots at the head, instead
+        // of invalidating every archived item from the beginning again.
+        let inserted = self.items.len() - (old_len - old_control);
+        self.list.splice(0..old_control, inserted);
+        if old_control == 0 && inserted > 0 {
+            // The previous first item loses its extra top padding.
+            self.list.remeasure_items(inserted..inserted + 1);
+        }
+        self.finish_reading_prepend(anchor, 0);
+    }
+
     fn refresh_rows_from(
-        &mut self, anchor: Anchor, prepend: bool, stable: usize, had_activity: bool,
+        &mut self,
+        anchor: Anchor,
+        prepend: bool,
+        stable: usize,
+        had_activity: bool,
     ) {
-        let start = replace_virtual_rows(&self.thread, &mut self.items, stable, had_activity);
+        let start = replace_virtual_rows(
+            &self.thread, &mut self.items, stable, had_activity, self.look.compact_tools,
+        );
+        self.finish_rows_refresh(anchor, prepend, start);
+    }
+
+    fn finish_rows_refresh(&mut self, anchor: Anchor, prepend: bool, start: usize) {
         let size = self.items.len();
         let old = self.list.item_count();
         if old != size {
             let at = size.min(old);
             self.list.splice(at..old, size - at);
         }
-        if start > 0 && matches!(self.items.first(), Some(Row::Earlier)) {
+        // A disclosure can change height without changing row identity.
+        // Preserve the measured history before both invalidation boundaries.
+        let measure_at = self.disclosures.remeasure_from(start);
+        if measure_at > 0 && matches!(self.items.first(), Some(Row::Earlier)) {
             // Its loading/retry label is independent of the message rows.
             self.list.remeasure_items(0..1);
         }
-        self.list.remeasure_items(start..size);
+        self.list.remeasure_items(measure_at..size);
         if prepend {
-            self.list.pause_following_tail();
+            self.finish_reading_prepend(anchor, start);
+        } else {
+            self.restore_anchor(anchor, start);
         }
-        if !self.restore_anchor(anchor, start) && prepend {
+    }
+
+    fn finish_reading_prepend(&self, anchor: Anchor, stable_prefix: usize) {
+        self.list.pause_following_tail();
+        if !self.restore_anchor(anchor, stable_prefix) {
             self.list.scroll_to(ListOffset {
                 item_ix: 0,
                 offset_in_item: px(0.),
@@ -291,11 +660,16 @@ impl Chat {
 
     fn restore_anchor(&self, anchor: Anchor, stable_prefix: usize) -> bool {
         // The verified virtual prefix still maps to the same messages.
-        // Outside it, look up the ID to account for prepends and regrouping.
-        if let Some((index, id, offset)) = anchor
+        // An anchor outside the verified prefix cannot have moved into
+        // that unchanged prefix. Look only at the rows rebuilt below it.
+        if let Some(SavedAnchor { index, id, offset, prepended_raw }) = anchor
             && let Some(n) = (index < stable_prefix)
                 .then_some(index)
-                .or_else(|| self.thread.find_row(&self.items, &id))
+                .or_else(|| prepended_raw.and_then(|raw| self.thread.find_prepended_row(&self.items, raw, &id)))
+                .or_else(|| {
+                    self.thread.find_row(&self.items[stable_prefix..], &id)
+                        .map(|relative| stable_prefix + relative)
+                })
         {
             self.list.scroll_to(ListOffset {
                 item_ix: n,
@@ -306,6 +680,20 @@ impl Chat {
             false
         }
     }
+    fn observe_jump(&mut self, visit: u64, below: bool, cx: &mut Context<Self>) {
+        if self.visit == visit && self.show_jump != below {
+            self.show_jump = below;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn jump_from_rendered_visit(&mut self, visit: u64, cx: &mut Context<Self>) {
+        if self.visit == visit {
+            self.return_to_live();
+            cx.notify();
+        }
+    }
+
     pub(super) fn transcript(&self, cx: &Context<Self>) -> AnyElement {
         let transcript = list(
             self.list.clone(),
@@ -340,6 +728,7 @@ impl Chat {
         let list = self.list.clone();
         let view = cx.weak_entity();
         let shown = self.show_jump;
+        let visit = self.visit;
         col()
             .relative()
             .flex_1()
@@ -357,8 +746,7 @@ impl Chat {
                     let view = view.clone();
                     w.defer(cx, move |_, cx| {
                         let _ = view.update(cx, |chat, cx| {
-                            chat.show_jump = below;
-                            cx.notify();
+                            chat.observe_jump(visit, below, cx);
                         });
                     });
                 }
@@ -373,9 +761,8 @@ impl Chat {
                             .justify_center()
                             .child(icon("arrow-down", 16., INK)),
                     )
-                    .on_click(cx.listener(|chat, _, _, cx| {
-                        chat.return_to_live();
-                        cx.notify();
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        chat.jump_from_rendered_visit(visit, cx);
                     }));
                 body.child(
                     row()
@@ -402,7 +789,7 @@ impl Chat {
                 Row::Earlier => {
                     let mut top = col().items_center();
                     if let Some(cursor) = self.thread.previous() {
-                        let loading = self.pager.loading.is_some();
+                        let loading = self.pager.history_button_loading(cursor);
                         let label = if loading {
                             "Загрузка…"
                         } else if self.pager.failed == Some(cursor) {
@@ -436,9 +823,9 @@ impl Chat {
                 Row::Activity => {
                     return body.children(self.thinking.clone()).into_any_element();
                 }
-                Row::Tools(r) => {
-                    body = body.child(self.tools(i, r.clone(), cx));
-                    r.end - 1
+                Row::Tools(range, status) => {
+                    body = body.child(self.tools(i, range.clone(), status, cx));
+                    range.end - 1
                 }
                 Row::Message(n) => {
                     let m = &self.thread.rows[*n];
@@ -454,12 +841,12 @@ impl Chat {
                                             rgb(INK).into(),
                                             self.corners(),
                                         )
-                                        .child(self.selectable(k, m.text.clone(), vec![], cx)),
+                                        .child(self.selectable(k, m.text.as_str(), vec![], cx)),
                                     ),
                                 )
                             }
                             Role::Assistant => body.child(self.answer(m, cx)),
-                            _ => body.child(small().child(self.selectable(k, m.text.clone(), vec![], cx))),
+                            _ => body.child(small().child(self.selectable(k, m.text.as_str(), vec![], cx))),
                         };
                     *n
                 }
@@ -521,7 +908,7 @@ impl Chat {
         }
         self.list.pause_following_tail();
         if motion::moves(cx) {
-            self.disclosures.toggle(id, open, Instant::now());
+            self.disclosures.toggle(id, open, Instant::now(), index);
         }
         // Reflow only this virtual row. Preserve the reader's absolute offset
         // instead of shifting the whole list proportionally with its height.
@@ -531,7 +918,9 @@ impl Chat {
         cx.notify();
         open
     }
-    fn tools(&self, index: usize, r: Range<usize>, cx: &Context<Self>) -> Div {
+    fn tools(
+        &self, index: usize, r: Range<usize>, status: &OnceCell<ToolStatus>, cx: &Context<Self>,
+    ) -> Div {
         let visit = self.visit;
         let now = Instant::now();
         let rows = self.thread.rows.range(r.clone());
@@ -542,7 +931,8 @@ impl Chat {
             let open = self.thread.open.contains(&id);
             let group = key(&id, 0);
             let progress = self.disclosures.progress(&id, open, now);
-            let (glyph, color) = status(rows.clone());
+            let status = *status.get_or_init(|| self.archived_tool_status.status(&self.thread, r.clone()));
+            let (glyph, color) = status_icon(status);
             let header = line(("chain", group), "Вызовы инструментов")
                 .ml(px(-9.))
                 .child(icon(glyph, 14., color))
@@ -570,7 +960,7 @@ impl Chat {
         };
         let mut contents = col().w_full().min_w_0();
         for m in rows {
-            let (glyph, color) = status(std::iter::once(m));
+            let (glyph, color) = status_icon(ToolStatus::for_message(m));
             let layout = m.tool_layout.as_ref();
             let watch = layout.and_then(|l| l.watch);
             let id = m.id.clone();
@@ -609,14 +999,14 @@ impl Chat {
                 {
                     for (n, text) in [&detail.subject, &detail.output].into_iter().enumerate() {
                         if !text.is_empty() {
-                            details = details.child(self.code(key(&m.id, n), "", text.clone(), cx));
+                            details = details.child(self.code(key(&m.id, n), "", text.into(), cx));
                         }
                     }
                     if detail.truncated {
                         details = details.child(small().child("Вывод сокращён"));
                     }
                 } else {
-                    details = details.child(self.code(k, "", m.text.clone(), cx));
+                    details = details.child(self.code(k, "", m.text.as_str().into(), cx));
                 }
                 tool = tool.child(motion::reveal(("details", k), progress, details));
             }
@@ -671,33 +1061,41 @@ impl Chat {
         }
     }
 
-    fn answer_shell(place: markup::Placement, was_item: bool) -> Div {
+    fn answer_shell(prefix: &str, quote: bool, depth: usize, was_item: bool) -> Div {
         row()
             .items_start()
             .min_w_0()
-            .when(place.quote, |d| {
+            .when(quote, |d| {
                 d.border_l_2()
                     .border_color(rgb(DIM))
                     .pl(px(10.))
                     .text_color(rgb(QUIET))
             })
-            .when(place.depth > 0, |d| {
-                d.pl(px(5. + place.depth.saturating_sub(1).min(4) as f32 * 14.))
+            .when(depth > 0, |d| {
+                d.pl(px(5. + depth.saturating_sub(1).min(4) as f32 * 14.))
                     .when(was_item, |d| d.mt(px(-8.)))
                     .child(
                         div()
                             .flex_none()
                             .min_w(px(17.))
                             .text_color(rgb(QUIET))
-                            .child(place.prefix),
+                            .child(SharedString::from(prefix)),
                     )
             })
     }
 
     fn answer(&self, m: &Message, cx: &Context<Self>) -> Div {
         let mut body = col().gap(px(14.)).min_w_0();
+        let blocks = match self.markdown.borrow_mut().answer(&m.text, m.streaming) {
+            markup::AnswerProjection::Plain(text) => {
+                return body.child(Self::answer_shell("", false, 0, false).child(
+                    self.selectable(key(&m.id, 0), text, vec![], cx).min_w_0().flex_1(),
+                ));
+            }
+            markup::AnswerProjection::Blocks(blocks) => blocks,
+        };
         let mut was_item = false;
-        for (i, block) in markup::blocks(&m.text).into_iter().enumerate() {
+        for (i, block) in blocks.iter().enumerate() {
             let k = key(&m.id, i);
             let (place, content) = match block {
                 Block::Paragraph {
@@ -709,7 +1107,8 @@ impl Chat {
                 } => {
                     let spans = text
                         .spans
-                        .into_iter()
+                        .iter()
+                        .cloned()
                         .map(|(r, s)| {
                             (
                                 r,
@@ -727,26 +1126,19 @@ impl Chat {
                             )
                         })
                         .collect();
-                    let p = Self::answer_shell(
-                        markup::Placement {
-                            prefix,
-                            quote,
-                            depth,
-                        },
-                        was_item,
-                    )
-                    .when(heading > 0, |d| {
+                    let p = Self::answer_shell(prefix, *quote, *depth, was_item)
+                    .when(*heading > 0, |d| {
                         d.font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(if heading == 1 { 21. } else { 18. }))
+                            .text_size(px(if *heading == 1 { 21. } else { 18. }))
                     })
-                    .child(self.selectable(k, text.value, spans, cx).min_w_0().flex_1());
-                    was_item = depth > 0;
+                    .child(self.selectable(k, SharedString::from(&text.value), spans, cx).min_w_0().flex_1());
+                    was_item = *depth > 0;
                     body = body.child(p);
                     continue;
                 }
-                Block::Code(language, text, place) => (place, self.code(k, &language, text, cx)),
-                Block::Table(rows, place) => {
-                    let width = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                Block::Code(language, text, place) => (place, self.code(k, language, SharedString::from(text), cx)),
+                Block::Table(rows, align, place) => {
+                    let width = 1. / align.len().max(1) as f32;
                     (
                         place,
                         col()
@@ -754,19 +1146,23 @@ impl Chat {
                             .rounded(self.corners() * 0.5)
                             .border_1()
                             .border_color(rgb(EDGE))
-                            .children(rows.into_iter().enumerate().map(|(n, cells)| {
+                            .children(rows.iter().enumerate().map(|(n, cells)| {
                                 row()
+                                    .w_full()
                                     .items_start()
                                     .when(n == 0, |d| {
                                         d.bg(rgb(SURFACE)).font_weight(FontWeight::SEMIBOLD)
                                     })
                                     .when(n > 0, |d| d.border_t_1().border_color(rgb(EDGE)))
-                                    .children(cells.into_iter().map(|cell| {
+                                    .children(cells.iter().enumerate().map(|(column, cell)| {
+                                        let alignment = align.get(column);
                                         div()
-                                            .w(relative(1. / width as f32))
+                                            .w(relative(width))
+                                            .when(matches!(alignment, Some(markup::AlignKind::Center)), |d| d.text_center())
+                                            .when(matches!(alignment, Some(markup::AlignKind::Right)), |d| d.text_right())
                                             .p(px(6.))
                                             .text_size(px(14.))
-                                            .child(cell)
+                                            .child(SharedString::from(cell))
                                     }))
                             })),
                     )
@@ -775,7 +1171,7 @@ impl Chat {
             };
             let item = place.depth > 0;
             body = body.child(if item || place.quote {
-                Self::answer_shell(place, was_item).child(content.min_w_0().flex_1())
+                Self::answer_shell(&place.prefix, place.quote, place.depth, was_item).child(content.min_w_0().flex_1())
             } else {
                 content
             });
@@ -787,10 +1183,9 @@ impl Chat {
         &self,
         k: usize,
         language: &str,
-        text: String,
+        rendered: SharedString,
         cx: &Context<Self>,
     ) -> Div {
-        let rendered = SharedString::from(text);
         // The copy button shares the rendered buffer until it is clicked.
         let clipboard = rendered.clone();
         col()
@@ -824,6 +1219,36 @@ impl Chat {
                     .when_some(self.mono.clone(), |d, f| d.font_family(f)),
             )
     }
+    fn set_text_selection(
+        &mut self,
+        visit: u64,
+        target: usize,
+        text: &SharedString,
+        range: Range<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.visit != visit || self.panel.is_some() {
+            return false;
+        }
+        // Long press expands to word boundaries. Several touch samples can
+        // describe the same selection and must not invalidate the whole chat.
+        if !self.selected.as_ref().is_some_and(|s| {
+            s.target == target
+                && s.range == range
+                && (std::ptr::eq::<str>(s.text.as_ref(), text.as_ref()) || s.text == *text)
+        }) {
+            self.root.focus(w, cx);
+            self.selected = Some(Selection {
+                target,
+                range,
+                text: text.clone(),
+            });
+            cx.notify();
+        }
+        true
+    }
+
     fn selectable(
         &self,
         target: usize,
@@ -837,19 +1262,11 @@ impl Chat {
             .as_ref()
             .filter(|s| s.target == target && s.text == text)
             .map(|s| s.range.clone());
-        let styled = StyledText::new(text.clone()).with_highlights(if let Some(r) = range {
-            vec![(
-                r,
-                HighlightStyle {
-                    background_color: Some(rgb(0x435683).into()),
-                    ..Default::default()
-                },
-            )]
-        } else {
-            highlights
-        });
+        let styled = StyledText::new(text.clone())
+            .with_highlights(selection_highlights(highlights, range));
         let layout = styled.layout().clone();
         let chat = cx.weak_entity();
+        let visit = self.visit;
         div()
             .relative()
             .child(styled)
@@ -870,17 +1287,15 @@ impl Chat {
                                 let index = |p| layout.index_for_position(p).unwrap_or_else(|i| i);
                                 let range =
                                     words(&text, index(e.start_position), index(e.position));
-                                let _ = chat.update(cx, |this, cx| {
-                                    this.root.focus(win, cx);
-                                    this.selected = Some(Selection {
-                                        target,
-                                        range,
-                                        text: text.clone(),
-                                    });
-                                    cx.notify();
-                                });
-                                win.prevent_default();
-                                cx.stop_propagation();
+                                if chat
+                                    .update(cx, |this, cx| {
+                                        this.set_text_selection(visit, target, &text, range, win, cx)
+                                    })
+                                    .unwrap_or(false)
+                                {
+                                    win.prevent_default();
+                                    cx.stop_propagation();
+                                }
                             });
                         },
                     )
@@ -890,18 +1305,129 @@ impl Chat {
             })
     }
 }
-fn status<'a>(mut rows: impl Iterator<Item = &'a Message> + Clone) -> (&'static str, u32) {
-    if rows.clone().any(|m| {
-        matches!(
-            m.tool_status.as_deref(),
-            Some("failed" | "denied" | "cancelled")
-        )
-    }) {
-        ("x", RED)
-    } else if rows.any(|m| m.streaming || matches!(m.tool_status.as_deref(), Some("running" | "pending")))
-    {
-        ("loader-circle", BLUE)
-    } else {
-        ("check", GREEN)
+/// Merge the selection background with the sorted, disjoint Markdown runs.
+/// Dropping their font weights/styles while dragging can change hit testing.
+fn selection_highlights(
+    spans: Vec<(Range<usize>, HighlightStyle)>,
+    selected: Option<Range<usize>>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let Some(selected) = selected.filter(|r| !r.is_empty()) else {
+        return spans;
+    };
+    let mark = |style| HighlightStyle {
+        background_color: Some(rgb(0x435683).into()),
+        ..style
+    };
+    if spans.is_empty() {
+        return vec![(selected, mark(HighlightStyle::default()))];
+    }
+    let mut result = Vec::with_capacity(spans.len() + 3);
+    let mut covered = selected.start;
+    for (span, style) in spans {
+        if span.end <= selected.start {
+            result.push((span, style));
+            continue;
+        }
+        let gap_end = span.start.min(selected.end);
+        if covered < gap_end {
+            result.push((covered..gap_end, mark(HighlightStyle::default())));
+            covered = gap_end;
+        }
+        if span.start >= selected.end {
+            result.push((span, style));
+            continue;
+        }
+        let start = span.start.max(selected.start);
+        let end = span.end.min(selected.end);
+        if span.start < start {
+            result.push((span.start..start, style));
+        }
+        result.push((start..end, mark(style)));
+        covered = end;
+        if end < span.end {
+            result.push((end..span.end, style));
+        }
+    }
+    if covered < selected.end {
+        result.push((covered..selected.end, mark(HighlightStyle::default())));
+    }
+    result
+}
+
+fn status_icon(status: ToolStatus) -> (&'static str, u32) {
+    match status {
+        ToolStatus::Failed => ("x", RED),
+        ToolStatus::Running => ("loader-circle", BLUE),
+        ToolStatus::Done => ("check", GREEN),
+    }
+}
+
+#[cfg(test)]
+mod selection_highlight_tests {
+    use super::*;
+
+    #[test]
+    fn dragging_over_styled_text_preserves_shape_and_links() {
+        let plain = HighlightStyle::default();
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..plain
+        };
+        let link = HighlightStyle {
+            color: Some(rgb(BLUE).into()),
+            ..plain
+        };
+        let code = HighlightStyle {
+            background_color: Some(rgb(EDGE).into()),
+            ..plain
+        };
+        let selected = |style| HighlightStyle {
+            background_color: Some(rgb(0x435683).into()),
+            ..style
+        };
+        // Byte ranges over "абcd🦀efgh", splitting both styled and plain text.
+        let runs = selection_highlights(
+            vec![(0..4, bold), (5..10, link), (11..14, code)],
+            Some(2..12),
+        );
+        assert_eq!(
+            runs,
+            [
+                (0..2, bold),
+                (2..4, selected(bold)),
+                (4..5, selected(plain)),
+                (5..10, selected(link)),
+                (10..11, selected(plain)),
+                (11..12, selected(code)),
+                (12..14, code),
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_text_still_uses_one_background_run() {
+        assert_eq!(
+            selection_highlights(Vec::new(), Some(2..5)),
+            vec![(
+                2..5,
+                HighlightStyle {
+                    background_color: Some(rgb(0x435683).into()),
+                    ..Default::default()
+                }
+            )],
+        );
+    }
+
+    #[test]
+    fn empty_selection_leaves_the_original_spans_in_place() {
+        let spans = vec![(
+            2..4,
+            HighlightStyle {
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        )];
+        assert_eq!(selection_highlights(spans.clone(), Some(3..3)), spans);
+        assert_eq!(selection_highlights(spans.clone(), None), spans);
     }
 }

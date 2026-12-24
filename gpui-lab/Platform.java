@@ -63,20 +63,23 @@ final class Platform {
             return new byte[0];
         }finally{Arrays.fill(input,(byte)0);}
     }
-    static void pick(Activity a, int kind, long token) {
-        a.runOnUiThread(() -> {
-            if (a.isFinishing() || a.isDestroyed()) {
-                picked(kind,token,"error",null);
-                return;
-            }
-            try {
-                Intent i=kind==SCAN ? new Intent(MediaStore.ACTION_IMAGE_CAPTURE) :
-                    new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                        .setType(kind==PICK_FILE?"*/*":"image/*");
-                a.startActivityForResult(i,kind);
-            }catch(RuntimeException e){picked(kind,token,"error",null);}
-        });
+    // Called only on the Android UI thread, after reserving a request code.
+    static boolean launchPicker(Activity a, int kind, int requestCode) {
+        try {
+            Intent i=kind==SCAN ? new Intent(MediaStore.ACTION_IMAGE_CAPTURE) :
+                new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType(kind==PICK_FILE?"*/*":"image/*");
+            a.startActivityForResult(i, requestCode);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
+
+    static void pickerRejected(int kind, long token) {
+        picked(kind, token, "error", null);
+    }
+
     static void result(Context ctx,int kind,long token,Intent data) {
         new Thread(() -> {
             try {
@@ -106,15 +109,8 @@ final class Platform {
                 android.net.Uri uri=data.getData();
                 if (uri==null || !"content".equals(uri.getScheme())) throw new IOException();
                 String name="attachment";
-                android.database.Cursor metadata;
-                try {
-                    metadata = ctx.getContentResolver().query(uri,
-                        new String[]{OpenableColumns.DISPLAY_NAME},null,null,null);
-                } catch (UnsupportedOperationException e) {
-                    // A stream-only provider can still supply the attachment.
-                    metadata = null;
-                }
-                try(android.database.Cursor c=metadata){
+                try(android.database.Cursor c=ctx.getContentResolver().query(uri,
+                        new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
                     if (c != null && c.moveToFirst()) {
                         int column = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                         if (column >= 0 && !c.isNull(column)) {
@@ -122,6 +118,10 @@ final class Platform {
                             if (displayName != null && !displayName.isEmpty()) name = displayName;
                         }
                     }
+                } catch (UnsupportedOperationException | IllegalStateException e) {
+                    // A lazy metadata cursor can fail after query() succeeds.
+                    // The name is optional; the stream still has to open
+                    // through the same resolver and URI.
                 }
                 byte[] bytes;
                 try(InputStream in=ctx.getContentResolver().openInputStream(uri)) {
@@ -136,7 +136,21 @@ final class Platform {
     /** Keep backing storage within the attachment limit, even on growth. */
     private static byte[] readDocument(InputStream in) throws IOException {
         final int block = 32 * 1024;
-        byte[] bytes = new byte[block];
+        // For streams backed by an ordinary file, available() often
+        // covers the whole attachment. Other providers may report zero or a
+        // partial amount, so the read loop still enforces the actual limit.
+        int hint = 0;
+        try {
+            hint = in.available();
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // A provider need not support a size hint to supply the file.
+        }
+        // A generic provider may overestimate what it can return in this
+        // stream. Commit at most two blocks up front in that case. Ordinary
+        // file streams keep the one-buffer path for a known available size.
+        int initialLimit = in instanceof FileInputStream ? LIMIT : 2 * block;
+        int initial = hint > block && hint <= LIMIT ? Math.min(hint, initialLimit) : block;
+        byte[] bytes = new byte[initial];
         int size = 0;
         for (;;) {
             int room = bytes.length - size;

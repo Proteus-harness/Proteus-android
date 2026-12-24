@@ -2,6 +2,7 @@
 """Refresh or verify the pinned Desktop resources and shared chat sources needed by a standalone Android checkout."""
 import argparse
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import stat
@@ -47,51 +48,83 @@ def excerpt(path, source, sections):
     return result.encode()
 
 
+def read_blobs(checkout, commit, paths):
+    requests = "".join(f"{commit}:{path}\n" for path in paths).encode("utf-8")
+    response = BytesIO(subprocess.check_output(
+        ["git", "-C", checkout, "cat-file", "--batch"], input=requests
+    ))
+    blobs = {}
+    for path in paths:
+        header = response.readline().split()
+        if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+            raise ValueError(f"Desktop revision has no readable blob for {path}")
+        size = int(header[2])
+        data = response.read(size)
+        if len(data) != size or response.read(1) != b"\n":
+            raise ValueError(f"Incomplete Desktop blob for {path}")
+        blobs[path] = data
+    if response.read(1):
+        raise ValueError("Unexpected trailing data in Desktop blob response")
+    return blobs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--from-desktop", type=Path, metavar="PATH", help="update from the specified local Desktop checkout")
-    parser.add_argument("--revision", default="HEAD")
+    parser.add_argument("--revision", help="Desktop ref when importing (default: HEAD), or exact commit when verifying")
     args = parser.parse_args()
     if args.from_desktop:
         def git(*argv):
             return subprocess.check_output(["git", "-C", args.from_desktop, *argv])
 
-        commit = git("rev-parse", "--verify", args.revision + "^{commit}").decode().strip()
-        blobs = {name: git("show", f"{commit}:{name}") for name in SOURCES}
+        commit = git("rev-parse", "--verify", (args.revision if args.revision is not None else "HEAD") + "^{commit}").decode().strip()
+        paths = tuple(dict.fromkeys((*SOURCES, *(path for path, _ in PARTS.values()))))
+        source_blobs = read_blobs(args.from_desktop, commit, paths)
+        blobs = {name: source_blobs[name] for name in SOURCES}
         for name, (path, sections) in PARTS.items():
-            blobs[name] = excerpt(path, git("show", f"{commit}:{path}"), sections)
+            blobs[name] = excerpt(path, source_blobs[path], sections)
         OUTPUT.mkdir(exist_ok=True)
         manifest = {
             "repository": "https://github.com/Proteus-harness/Proteus-desktop",
             "commit": commit,
             "sha256": {name: hashlib.sha256(blob).hexdigest() for name, blob in blobs.items()},
         }
-        # Finish all writes before changing the working snapshot. Publish the
-        # new manifest last, so an interrupted promotion still fails closed.
-        with TemporaryDirectory(prefix=".desktop.", dir=OUTPUT) as directory:
-            staging = Path(directory)
-            files = {Path(name).name: blob for name, blob in blobs.items()}
-            files[LOCK.name] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
-            for name, blob in files.items():
-                path = staging / name
-                path.write_bytes(blob)
-                try:
-                    mode = (OUTPUT / name).stat().st_mode
-                except FileNotFoundError:
-                    continue
-                path.chmod(stat.S_IMODE(mode))
-            # A directory cannot be replaced by a staged regular file.
-            # Refuse known collisions before publishing any part of the snapshot.
-            for name in files:
-                destination = OUTPUT / name
-                try:
-                    if stat.S_ISDIR(destination.lstat().st_mode):
-                        raise IsADirectoryError(f"Desktop snapshot destination is a directory: {destination}")
-                except FileNotFoundError:
-                    pass
-            for name in files:
-                (staging / name).replace(OUTPUT / name)
+        files = {Path(name).name: blob for name, blob in blobs.items()}
+        files[LOCK.name] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+        changed = {}
+        for name, blob in files.items():
+            destination = OUTPUT / name
+            try:
+                mode = destination.lstat().st_mode
+            except FileNotFoundError:
+                changed[name] = (blob, None)
+                continue
+            if stat.S_ISDIR(mode):
+                raise IsADirectoryError(f"Desktop snapshot destination is a directory: {destination}")
+            # Preserve source mtimes for Cargo when a refresh changes only
+            # the pinned Desktop revision or is a complete no-op.
+            if stat.S_ISREG(mode) and destination.read_bytes() == blob:
+                continue
+            try:
+                mode = destination.stat().st_mode
+            except FileNotFoundError:
+                mode = None
+            changed[name] = (blob, mode)
+        if changed:
+            # Finish every staged write before promoting files. The manifest
+            # stays last, so an interrupted promotion still fails closed.
+            with TemporaryDirectory(prefix=".desktop.", dir=OUTPUT) as directory:
+                staging = Path(directory)
+                for name, (blob, mode) in changed.items():
+                    path = staging / name
+                    path.write_bytes(blob)
+                    if mode is not None:
+                        path.chmod(stat.S_IMODE(mode))
+                for name in changed:
+                    (staging / name).replace(OUTPUT / name)
     pinned = json.loads(LOCK.read_text(encoding="utf-8"))
+    if not args.from_desktop and args.revision is not None and pinned["commit"] != args.revision:
+        raise SystemExit(f"Desktop snapshot revision differs: expected {args.revision}, found {pinned['commit']}")
     for name in (*SOURCES, *PARTS):
         actual = hashlib.sha256((OUTPUT / Path(name).name).read_bytes()).hexdigest()
         if actual != pinned["sha256"][name]:

@@ -12,8 +12,11 @@ forge=${PROTEUS_FORGE_BINARY:-}
 pilot_selected=false
 if [[ -z ${FORGE_HOME:-} && -x $pilot/bin/forge ]]; then
     if [[ -n $forge ]]; then
-        # Preserve the default resource home of an explicitly selected binary.
-        FORGE_HOME=$pilot
+        # Only the pilot binary owns the sibling pilot resource home.
+        # An unrelated override keeps the same default as a standalone checkout.
+        if [[ $forge -ef $pilot/bin/forge ]]; then
+            FORGE_HOME=$pilot
+        fi
     elif FORGE_HOME=$pilot supports_forge "$pilot/bin/forge"; then
         FORGE_HOME=$pilot
         forge=$pilot/bin/forge

@@ -12,9 +12,29 @@ esac
 cargo_inputs=$(sha256sum -- Cargo.toml Cargo.lock)
 apk_sources=(LabActivity.java Platform.java AndroidManifest.xml)
 apk_inputs=$(sha256sum -- "${apk_sources[@]}")
+resource_inputs() {
+    find res -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --
+}
+verify_apk_helpers() {
+    local helpers
+    if ! helpers=$(sha256sum -- native.sh notices.py) || [[ $helpers != "$apk_helpers" ]]; then
+        echo "APK helper inputs changed or became unreadable during Android packaging; rerun the build" >&2
+        exit 1
+    fi
+}
 verify_apk_inputs() {
+    verify_apk_helpers
+    if [[ $(sha256sum -- Cargo.toml Cargo.lock) != "$cargo_inputs" ]]; then
+        echo "Cargo inputs changed during Android packaging; rerun the build" >&2
+        exit 1
+    fi
     if [[ $(sha256sum -- "${apk_sources[@]}") != "$apk_inputs" ]]; then
         echo "Activity or manifest inputs changed during Android packaging; rerun the build" >&2
+        exit 1
+    fi
+    local resources
+    if ! resources=$(resource_inputs) || [[ $resources != "$apk_resources" ]]; then
+        echo "Resource inputs changed or became unreadable during Android packaging; rerun the build" >&2
         exit 1
     fi
 }
@@ -31,6 +51,12 @@ for tool in d8 aapt2 zipalign apksigner; do
         exit 1
     fi
 done
+# Java sources are compiled after the native build. Check the compiler now
+# so a JRE-only setup fails before fetching dependencies or compiling Rust.
+if ! command -v javac >/dev/null 2>&1; then
+    echo "Java compiler (javac) not found; install a JDK and add it to PATH" >&2
+    exit 1
+fi
 out=$PWD/build
 mkdir -p -- "$out"
 work=$(mktemp -d "$out/apk.XXXXXX")
@@ -62,14 +88,14 @@ if ! valid_zxing "$jar"; then
     valid_zxing "$work/zxing.jar" || { echo "Downloaded ZXing jar has the wrong checksum" >&2; exit 1; }
     mv -fT -- "$work/zxing.jar" "$jar"
 fi
+apk_resources=$(resource_inputs)
+apk_helpers=$(sha256sum -- native.sh notices.py)
 ./native.sh "$abi" "$work/metadata.json" "$work/libproteus_lab.so"
+# A checkout update during the native build must not run a newer helper
+# against the earlier Cargo metadata and native library.
+verify_apk_helpers
 # Use the IME and clipboard bridges from the exact Cargo.lock checkout.
 gp=$(python3 -X utf8 notices.py "$abi" "$work/NOTICES.txt" "$work/metadata.json")
-current_inputs=$(sha256sum -- Cargo.toml Cargo.lock)
-if [[ $current_inputs != "$cargo_inputs" ]]; then
-    echo "Cargo inputs changed during Android packaging; rerun the build" >&2
-    exit 1
-fi
 verify_apk_inputs
 mkdir -p "$work/classes" "$work/dex"
 # Keep the locked IME bridge, but use gpui-mobile's process-lived host. A
@@ -93,10 +119,17 @@ javac -encoding UTF-8 --release 11 -classpath "$android:$jar" -d "$work/classes"
 python3 -X utf8 - "$work" "$abi" <<'PY'
 from pathlib import Path
 import sys,zipfile
+from re import fullmatch
 work, abi = sys.argv[1:]
 p = Path(work)
 with zipfile.ZipFile(p/'base.apk','a',zipfile.ZIP_DEFLATED) as z:
-    z.write(p/'dex/classes.dex','classes.dex')
+    dex = p/'dex'
+    z.write(dex/'classes.dex', 'classes.dex')
+    # D8 can split the application into multiple dex files. Android 29+
+    # loads these by their canonical classesN.dex entry names.
+    for path in sorted(dex.glob('classes*.dex')):
+        if fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)\.dex', path.name):
+            z.write(path, path.name)
     z.write(p/'libproteus_lab.so',f'lib/{abi}/libproteus_lab.so')
     z.write(p/'NOTICES.txt','assets/licenses/NOTICES.txt')
 PY
@@ -127,6 +160,8 @@ fi
 # Serialize final publication for cooperating builds of the same APK.
 exec 8>>"$apk.publish.lock"
 flock -x 8
+# Signing or waiting for the publication lock can outlive a checkout update.
+verify_apk_inputs
 
 # Keep the last usable APK until both checks pass. The optional v4 sidecar
 # must never be paired with a different APK, even briefly during promotion.

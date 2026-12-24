@@ -84,28 +84,100 @@ pub struct Pager {
     pub failed: Option<HistoryCursor>,
     pub stale: bool,
     burst: u8,
+    burst_view: Option<HistoryCursor>,
     ignore_loading: bool,
+    queued_manual: Option<HistoryCursor>,
+    manual_loading: bool,
 }
 impl Pager {
     pub fn scrolled(&mut self) {
         self.burst = 0;
     }
     pub fn automatic(&self, cursor: HistoryCursor) -> bool {
-        self.loading.is_none() && self.failed != Some(cursor) && self.burst < AUTO_PAGE_BURST
+        self.loading.is_none()
+            && self.failed != Some(cursor)
+            && (self.burst < AUTO_PAGE_BURST || self.replaced_view(cursor))
     }
+
+    fn replaced_view(&self, cursor: HistoryCursor) -> bool {
+        self.burst_view
+            .is_some_and(|previous| !same_view(previous, cursor))
+    }
+    pub(crate) fn note_manual_read(&mut self, cursor: HistoryCursor) {
+        if self.loading == Some(cursor) {
+            self.manual_loading = true;
+        }
+    }
+
+    pub(crate) fn should_follow_send(
+        &self,
+        submitted_scroll: u64,
+        current_scroll: u64,
+        follows_tail: bool,
+        selecting: bool,
+    ) -> bool {
+        !selecting && !self.manual_loading && self.queued_manual.is_none()
+            && (submitted_scroll == current_scroll || follows_tail)
+    }
+
+    /// A canceled or superseded page still owns the single RPC slot.
+    /// Remember only the latest explicit tap for the displayed cursor.
+    pub(crate) fn queue_manual_after_retired(&mut self, cursor: HistoryCursor) -> bool {
+        if self.loading.is_some_and(|loading| self.ignore_loading || loading != cursor)
+            && self.queued_manual != Some(cursor)
+        {
+            // The old cursor may reappear before the reply. It still must
+            // not supersede the reading intent the user just expressed.
+            self.ignore_loading = true;
+            self.queued_manual = Some(cursor);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn take_manual_after_retired(
+        &mut self, current: Option<HistoryCursor>,
+    ) -> Option<HistoryCursor> {
+        if self.loading.is_some() {
+            return None;
+        }
+        self.queued_manual.take().filter(|&cursor| current == Some(cursor))
+    }
+
+    pub(crate) fn history_button_loading(&self, cursor: HistoryCursor) -> bool {
+        self.queued_manual == Some(cursor)
+            || (!self.ignore_loading && self.loading == Some(cursor))
+    }
+
     pub fn stay_live(&mut self) {
+        self.queued_manual = None;
+        self.manual_loading = false;
         // Keep owning the existing RPC until it finishes, even if a new
         // scroll addresses the same cursor. Its old view cannot refill us.
         self.ignore_loading = self.loading.is_some();
         self.burst = AUTO_PAGE_BURST;
+        // Unlike an exhausted per-view burst, a jump to live remains
+        // deliberate even if a later snapshot replaces the history view.
+        self.burst_view = None;
     }
     pub fn begin(&mut self, cursor: HistoryCursor) {
+        self.queued_manual = None;
         self.ignore_loading = false;
+        self.manual_loading = false;
         self.loading = Some(cursor);
         self.stale = false;
         self.failed = None;
+        if self.replaced_view(cursor) {
+            self.burst = 0;
+        }
+        self.burst_view = Some(cursor);
         self.burst = self.burst.saturating_add(1);
     }
+    pub(crate) fn is_manual_read(&self, cursor: HistoryCursor) -> bool {
+        self.manual_loading && self.loading == Some(cursor)
+    }
+
     /// Only a response for the outstanding cursor of this visit may affect
     /// the history control. A newer tail can supersede an in-flight read.
     pub fn finish(&mut self, cursor: HistoryCursor, current: Option<HistoryCursor>) -> bool {
@@ -113,6 +185,7 @@ impl Pager {
             return false;
         }
         self.loading = None;
+        self.manual_loading = false;
         !std::mem::take(&mut self.ignore_loading) && current == Some(cursor)
     }
 }
@@ -128,6 +201,76 @@ mod tests {
             epoch: Uuid::from_u128(2),
             before,
             text_end: None,
+        }
+    }
+
+    #[test]
+    fn send_acknowledgement_does_not_override_selection_or_an_earlier_page_tap() {
+        let c = cursor(101);
+        let mut pager = Pager::default();
+        assert!(!pager.should_follow_send(7, 7, true, true));
+        assert!(pager.should_follow_send(7, 7, true, false));
+
+        // An automatic read alone does not change the default send jump.
+        pager.begin(c);
+        assert!(pager.should_follow_send(7, 7, true, false));
+        pager.note_manual_read(c);
+        assert!(!pager.should_follow_send(7, 7, true, false));
+        assert!(!pager.finish(cursor(201), Some(c)));
+        assert!(!pager.should_follow_send(7, 7, true, false));
+        assert!(pager.finish(c, Some(c)));
+        // Dispatch increments scroll revision and pauses following so the
+        // late acknowledgement cannot undo history already shown.
+        assert!(!pager.should_follow_send(7, 8, false, false));
+        assert!(pager.should_follow_send(7, 8, true, false));
+
+        pager.begin(c);
+        pager.note_manual_read(c);
+        pager.stay_live();
+        assert!(!pager.finish(c, Some(c)));
+        assert!(pager.should_follow_send(7, 8, true, false));
+    }
+
+    #[test]
+    fn tap_after_live_jump_waits_for_retired_page_then_loads_once() {
+        let old = cursor(201);
+        let next = cursor(101);
+        let mut pager = Pager::default();
+        pager.begin(old);
+        assert!(pager.history_button_loading(old));
+        assert!(!pager.queue_manual_after_retired(old));
+        pager.stay_live();
+        assert!(!pager.history_button_loading(next), "a retired read still disables the new tap");
+        assert!(pager.queue_manual_after_retired(next));
+        assert!(pager.history_button_loading(next));
+        assert!(!pager.queue_manual_after_retired(next));
+        assert!(!pager.should_follow_send(7, 7, true, false));
+        assert_eq!(pager.take_manual_after_retired(Some(next)), None);
+        assert!(!pager.finish(next, Some(next)), "wrong completion must not free the slot");
+        assert_eq!(pager.take_manual_after_retired(Some(next)), None);
+        assert!(!pager.finish(old, Some(next)));
+        assert_eq!(pager.take_manual_after_retired(Some(next)), Some(next));
+        assert_eq!(pager.take_manual_after_retired(Some(next)), None);
+        pager.begin(next);
+        assert!(pager.finish(next, Some(next)));
+    }
+
+    #[test]
+    fn a_queued_history_tap_is_retired_by_a_new_jump_or_a_changed_cursor() {
+        for jump_again in [false, true] {
+            let mut pager = Pager::default();
+            let old = cursor(201);
+            let next = cursor(101);
+            pager.begin(old);
+            pager.stay_live();
+            assert!(pager.queue_manual_after_retired(next));
+            if jump_again {
+                pager.stay_live();
+            }
+            let current = Some(if jump_again { next } else { cursor(99) });
+            assert!(!pager.finish(old, current));
+            assert_eq!(pager.take_manual_after_retired(current), None);
+            assert!(!pager.history_button_loading(next));
         }
     }
 
@@ -193,6 +336,35 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_history_view_gets_its_own_burst_without_leaving_live_mode() {
+        let mut pager = Pager::default();
+        for before in (2..=4).rev() {
+            let cursor = cursor(before);
+            assert!(pager.automatic(cursor));
+            pager.begin(cursor);
+            assert!(pager.finish(cursor, Some(cursor)));
+        }
+        assert!(!pager.automatic(cursor(1)));
+        let new_view = HistoryCursor {
+            epoch: Uuid::from_u128(3),
+            ..cursor(4)
+        };
+        assert!(pager.automatic(new_view));
+        pager.begin(new_view);
+        assert!(!pager.automatic(cursor(4)));
+        assert!(pager.finish(new_view, Some(new_view)));
+        assert!(pager.automatic(HistoryCursor { before: 3, ..new_view }));
+        pager.stay_live();
+        let newer_view = HistoryCursor {
+            epoch: Uuid::from_u128(4),
+            ..new_view
+        };
+        assert!(!pager.automatic(newer_view));
+        pager.scrolled();
+        assert!(pager.automatic(newer_view));
+    }
+
+    #[test]
     fn returning_to_live_fences_the_pending_page_without_retrying_a_failure() {
         let mut pager = Pager::default();
         let c = cursor(50);
@@ -210,5 +382,39 @@ mod tests {
         pager.stay_live();
         pager.scrolled();
         assert!(!pager.automatic(c));
+    }
+
+    #[test]
+    fn sliding_tail_allows_one_explicit_tap_for_the_current_cursor() {
+        let (old, next, newer) = (cursor(101), cursor(102), cursor(103));
+        let mut pager = Pager::default();
+        pager.begin(old);
+        assert!(pager.history_button_loading(old));
+        assert!(!pager.history_button_loading(next));
+        assert!(!pager.automatic(next), "the old operation still owns the only slot");
+        assert!(pager.queue_manual_after_retired(next));
+        assert!(pager.history_button_loading(next));
+        assert!(!pager.queue_manual_after_retired(next));
+        assert!(!pager.history_button_loading(newer));
+        assert!(pager.queue_manual_after_retired(newer));
+        assert!(pager.history_button_loading(newer));
+        assert!(!pager.history_button_loading(next));
+        assert_eq!(pager.take_manual_after_retired(Some(newer)), None);
+        assert!(!pager.finish(old, Some(newer)));
+        assert_eq!(pager.take_manual_after_retired(Some(newer)), Some(newer));
+        assert_eq!(pager.take_manual_after_retired(Some(newer)), None);
+        pager.begin(newer);
+        assert!(pager.finish(newer, Some(newer)));
+    }
+
+    #[test]
+    fn returning_to_an_old_cursor_does_not_revive_its_retired_reply() {
+        let (old, next) = (cursor(101), cursor(102));
+        let mut pager = Pager::default();
+        pager.begin(old);
+        assert!(pager.queue_manual_after_retired(next));
+        assert!(!pager.finish(old, Some(old)));
+        assert_eq!(pager.take_manual_after_retired(Some(old)), None);
+        assert!(!pager.history_button_loading(old));
     }
 }

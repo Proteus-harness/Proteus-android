@@ -15,13 +15,15 @@ struct System;
 
 fn addresses<T: Send + 'static>(name: String, family: fn(IpAddr) -> Option<T>) -> Lookup<T> {
     Box::pin(async move {
-        let resolved = tokio::net::lookup_host((name.as_str(), 0)).await;
-        let hosts: Vec<T> = resolved
-            .into_iter()
-            .flatten()
-            .filter_map(|addr| family(addr.ip()))
-            .collect();
-        let iter: BoxIter<T> = Box::new(hosts.into_iter());
+        let resolved = tokio::net::lookup_host((name, 0)).await;
+        // Tokio already owns the resolved socket addresses. Project the
+        // requested family as iroh reads it instead of collecting again.
+        let iter: BoxIter<T> = Box::new(
+            resolved
+                .into_iter()
+                .flatten()
+                .filter_map(move |addr| family(addr.ip())),
+        );
         Ok(iter)
     })
 }

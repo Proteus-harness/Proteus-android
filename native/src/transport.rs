@@ -136,14 +136,24 @@ pub struct Stream {
 
 impl Stream {
     pub fn send(&self, data: &[u8]) -> Result<()> {
+        self.send_with_payload(data, &[])
+    }
+
+    /// Send one request as two consecutive byte slices on the same stream.
+    /// The caller owns any framing between the header and payload.
+    pub fn send_with_payload(&self, header: &[u8], payload: &[u8]) -> Result<()> {
         let mut reader = self.reader.try_lock().map_err(|_| "stream in use")?;
-        if reader.is_some() || data.is_empty() || data.len() > MAX_REQUEST {
+        let size = header.len().saturating_add(payload.len());
+        if reader.is_some() || header.is_empty() || size > MAX_REQUEST {
             return Err("invalid request".into());
         }
-        let deadline = if data.len() > HEADER_LIMIT { 120 } else { 15 };
+        let deadline = if size > HEADER_LIMIT { 120 } else { 15 };
         *reader = Some(wait(&self.stop, deadline, async {
             let (mut send, recv) = self.connection.open_bi().await?;
-            send.write_all(data).await?;
+            send.write_all(header).await?;
+            if !payload.is_empty() {
+                send.write_all(payload).await?;
+            }
             send.finish()?;
             Ok(recv)
         })?);

@@ -61,6 +61,18 @@ impl Chat {
             // chat may be listed for the first time. Always overlay the watch.
             apply_watch_summary(&mut chats, &self.thread.tail, None);
         }
+        // The drawer groups are lists of positions keyed only by project.
+        // New titles and activity badges can reuse that layout, even if a
+        // different session now occupies a position in the same project.
+        if self.session_groups.get().is_some()
+            && !self
+                .sessions
+                .iter()
+                .map(|chat| chat.project)
+                .eq(chats.iter().map(|chat| chat.project))
+        {
+            self.session_groups.take();
+        }
         self.sessions = chats;
         self.folders_supported = folders;
     }
@@ -183,8 +195,7 @@ impl Chat {
                         };
                         chat.link = Some(link);
                         chat.replace_session_catalog(chats, folders);
-                        chat.retry = 0;
-                        chat.reconnecting = None;
+                        chat.stop_retry();
                         // Only restore an existing visit on reconnect. A different
                         // session must never inherit an unconfirmed draft.
                         if let Some(id) = chat
@@ -217,11 +228,24 @@ impl Chat {
         cx.notify();
     }
     pub(super) fn may_retry(&self, window_active: bool) -> bool {
+        self.may_retry_at(window_active, Instant::now())
+    }
+
+    fn may_retry_at(&self, window_active: bool, now: Instant) -> bool {
         window_active && self.paired && !self.connecting && self.link.is_none() && self.retry > 0
+            && self.retry_deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    fn advance_retry_after(&mut self, now: Instant) -> Duration {
+        self.retry = (self.retry + 1).min(5);
+        let delay = Duration::from_secs(1u64 << self.retry);
+        self.retry_deadline = Some(now + delay);
+        delay
     }
 
     fn stop_retry(&mut self) {
         self.retry = 0;
+        self.retry_deadline = None;
         self.reconnecting = None;
     }
 
@@ -238,11 +262,10 @@ impl Chat {
 
     fn schedule_retry(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let visit = self.visit;
-        self.retry = (self.retry + 1).min(5);
-        let seconds = 1u64 << self.retry;
+        let delay = self.advance_retry_after(Instant::now());
         self.reconnecting = Some(cx.spawn_in(w, async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_secs(seconds))
+                .timer(delay)
                 .await;
             let _ = this.update_in(cx, |chat, w, cx| {
                 if chat.visit == visit && chat.may_retry(w.is_window_active()) {
@@ -257,6 +280,7 @@ impl Chat {
         }
         self.stop_link();
         self.sessions.clear();
+        self.session_groups.take();
         self.active = None;
         self.reset_transcript();
         self.request_draft = Draft::default();
@@ -305,6 +329,7 @@ impl Chat {
         self.thread.cancel_tool_detail();
         self.watching = None;
         self.picking = false;
+        self.retry_deadline = None;
         self.reconnecting = None;
         self.queued_catalog = None;
     }
@@ -316,9 +341,9 @@ impl Chat {
     }
 
     fn watch_failed(&mut self, error: Failure, w: &mut Window, cx: &mut Context<Self>) {
-        if error == Failure::Stale && !self.ready {
-            // This subscription was refused for the selected chat, not for
-            // the device. Keep the authenticated link and the scoped draft.
+        if matches!(error, Failure::Stale | Failure::CoreUnavailable | Failure::Busy) {
+            // A refused subscription or a restarted Core is not a failed
+            // Desktop link. Retire this watch, not the device connection.
             self.stop_visit();
             self.open(Panel::Sessions, w, cx);
             self.query(Query::List, w, cx);
@@ -419,16 +444,9 @@ impl Chat {
                         match event {
                             Ok(state) => {
                                 let reset = !chat.ready;
-                                if !chat.thread.request_matches(state.requests.first()) {
-                                    if chat.panel == Some(Panel::Request) {
-                                        chat.dismiss(w, cx)
-                                    }
-                                    chat.request_draft = Draft::default();
-                                    chat.question = 0;
-                                }
                                 let previous = (!reset).then_some(&chat.thread.tail);
                                 apply_watch_summary(&mut chat.sessions, &state, previous);
-                                chat.replace(state, reset, cx);
+                                chat.replace(state, reset, w, cx);
                                 chat.ready = true;
                                 chat.retry = 0;
                                 chat.apply_deferred(w, cx);
@@ -464,6 +482,24 @@ impl Chat {
         self.queued_folder = true;
         self.apply_folder_navigation(w, cx);
         cx.notify();
+    }
+
+    pub(super) fn browse_rendered_folder(
+        &mut self,
+        revision: u64,
+        parent: Option<uuid::Uuid>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if revision != self.folder_revision
+            || !self.folders.as_ref().is_some_and(|page| match parent {
+                Some(id) => page.folders.iter().any(|folder| folder.id == id),
+                None => page.current.is_some(),
+            })
+        {
+            return;
+        }
+        self.browse_folder(parent, w, cx);
     }
 
     pub(super) fn recover_folder_navigation(
@@ -534,7 +570,7 @@ impl Chat {
         };
         let request = match (refresh, self.panel) {
             (CatalogRefresh::Sessions, Some(Panel::Sessions)) => Query::List,
-            (CatalogRefresh::Models, Some(Panel::Models))
+            (CatalogRefresh::Models, Some(Panel::Models | Panel::ModelList))
                 if !self.demo && self.active.is_some() => Query::Options,
             _ => {
                 self.queued_catalog = None;
@@ -552,6 +588,12 @@ impl Chat {
             self.notice = notice;
         }
     }
+    fn note_manual_history_intent(&mut self) {
+        self.pager.scrolled();
+        self.scroll_revision.set(self.scroll_revision.get().wrapping_add(1));
+        self.list.pause_following_tail();
+    }
+
     pub(super) fn load_earlier(
         &mut self,
         cursor: wire::HistoryCursor,
@@ -562,8 +604,14 @@ impl Chat {
         if !self.ready
             || self.link.is_none()
             || self.thread.previous() != Some(cursor)
-            || self.pager.loading.is_some()
         {
+            return;
+        }
+        if self.pager.loading.is_some() {
+            if origin == HistoryLoad::Tap && self.pager.queue_manual_after_retired(cursor) {
+                self.note_manual_history_intent();
+                cx.notify();
+            }
             return;
         }
         if self.pager.failed == Some(cursor) && self.pager.stale {
@@ -579,18 +627,18 @@ impl Chat {
             }
         } else {
             if origin == HistoryLoad::Tap {
-                // Only an admitted tap earns a fresh automatic page budget.
-                self.pager.scrolled();
+                // An explicit reading action must beat an outstanding send's
+                // default scroll, even before the history result arrives.
+                self.note_manual_history_intent();
             }
             self.query(Query::History(cursor), w, cx);
+            if origin == HistoryLoad::Tap {
+                self.pager.note_manual_read(cursor);
+            }
         }
     }
     fn open_tool_detail_is_live(&self, watch: uuid::Uuid, row: &str) -> bool {
-        self.ready
-            && self.thread.open.contains(row)
-            && self.thread.rows.iter().rev().any(|m| {
-                m.id == row && m.tool_layout.as_ref().and_then(|l| l.watch) == Some(watch)
-            })
+        self.ready && self.thread.open_live_tool_detail(watch, row)
     }
 
     pub(super) fn request_tool_detail(
@@ -619,6 +667,14 @@ impl Chat {
     pub(super) fn query(&mut self, q: Query, w: &mut Window, cx: &mut Context<Self>) {
         let Some(link) = self.link.clone() else {
             return;
+        };
+        let input_revision = if let Query::Do(Action::Answer(request, _)) = &q {
+            let Some(revision) = self.thread.pending_input_revision(request) else {
+                return;
+            };
+            Some(revision)
+        } else {
+            None
         };
         let write = matches!(q, Query::Do(_));
         // A speculative page owns a single independent read slot. It must
@@ -676,11 +732,18 @@ impl Chat {
                     return;
                 }
                 let detail_current = match &q {
-                    Query::Detail(watch, row) => chat.thread.finish_tool_detail(*watch, row),
+                    Query::Detail(watch, row) => {
+                        chat.thread.finish_tool_detail(*watch, row, chat.queued_detail.as_ref())
+                    }
                     _ => false,
                 };
+                let manual_history = history.is_some_and(|cursor| chat.pager.is_manual_read(cursor));
                 if let Some(cursor) = history {
-                    if !chat.pager.finish(cursor, chat.thread.previous()) {
+                    let current = chat.thread.previous();
+                    if !chat.pager.finish(cursor, current) {
+                        if let Some(next) = chat.pager.take_manual_after_retired(current) {
+                            chat.load_earlier(next, HistoryLoad::Tap, w, cx);
+                        }
                         cx.notify();
                         return;
                     }
@@ -711,9 +774,14 @@ impl Chat {
                         }
                     }
                     Ok(Reply::History { cursor, page, .. }) => {
-                        let anchor = chat.anchor();
+                        let added = page.messages.len();
+                        let anchor = (added != 0).then(|| chat.anchor_after_prepend(added)).flatten();
                         if chat.thread.prepend(cursor, page) {
-                            chat.refresh_rows(anchor, true);
+                            if added == 0 {
+                                chat.refresh_empty_history_page(manual_history);
+                            } else {
+                                chat.refresh_prepended_rows(anchor, added);
+                            }
                         } else {
                             chat.pager.failed = Some(cursor);
                             chat.pager.stale = true;
@@ -736,6 +804,11 @@ impl Chat {
                     }
                     Ok(Reply::Ok) => match q {
                         Query::Do(Action::Forget) => chat.forget_local(w, cx),
+                        Query::Do(Action::Answer(..)) => {
+                            if let Some(revision) = input_revision {
+                                chat.thread.acknowledge_input_answer(revision);
+                            }
+                        }
                         Query::Do(Action::Send(text, _)) => {
                             // An edit-and-retype can have the same text as the
                             // send, but it no longer owns the submitted draft.
@@ -749,15 +822,24 @@ impl Chat {
                             chat.unconfirmed = false;
                             // A newer reading gesture wins over the send's
                             // default jump. The ACK still clears the composer.
-                            if scroll_revision == chat.scroll_revision.get()
-                                || chat.list.is_following_tail()
-                            {
+                            if chat.pager.should_follow_send(
+                                scroll_revision,
+                                chat.scroll_revision.get(),
+                                chat.list.is_following_tail(),
+                                chat.selected.is_some(),
+                            ) {
                                 chat.return_to_live();
                             }
                         }
                         _ => {}
                     },
                     Err(e) if !folder_current && !matches!(e, Failure::Link | Failure::Denied) => {}
+                    // A retired or closed preview no longer owns an error
+                    // notice. Link and access failures still go to lost().
+                    Err(e)
+                        if !matches!(e, Failure::Link | Failure::Denied)
+                            && matches!(&q, Query::Detail(watch, row)
+                                if !detail_current || !chat.open_tool_detail_is_live(*watch, row)) => {}
                     Err(e) => {
                         let sending = matches!(q, Query::Do(Action::Send(..)));
                         if sending && e.send_delivery_uncertain() {

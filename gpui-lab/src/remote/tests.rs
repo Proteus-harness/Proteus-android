@@ -1,6 +1,95 @@
 use super::*;
 use crate::remote::Action::*;
 #[test]
+fn unary_replies_read_in_place_and_still_require_eof() {
+    const JSON: &[u8] = b"{\"type\":\"ok\"}\n";
+    let mut first = None;
+    let mut calls = 0;
+    let bytes = read_rpc_bytes(|buffer| {
+        calls += 1;
+        if first.is_none() {
+            first = Some(buffer.as_ptr());
+            buffer[..JSON.len()].copy_from_slice(JSON);
+            Ok(JSON.len())
+        } else {
+            Ok(0)
+        }
+    }).unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(bytes, JSON);
+    assert_eq!(first, Some(bytes.as_ptr()));
+}
+
+#[test]
+fn exact_large_unary_reply_does_not_double_storage_just_to_check_eof() {
+    let size = 2 * 1024 * 1024;
+    let mut position = 0;
+    let bytes = read_rpc_bytes(|buffer| {
+        let count = buffer.len().min(READ_BUFFER_BYTES).min(size - position);
+        for (offset, byte) in buffer[..count].iter_mut().enumerate() {
+            *byte = (position + offset) as u8;
+        }
+        position += count;
+        Ok(count)
+    }).unwrap();
+    assert_eq!(bytes.len(), size);
+    assert!(bytes.iter().enumerate().all(|(position, &byte)| byte == position as u8));
+    assert_eq!(bytes.capacity(), size, "EOF probe grew an already complete response");
+}
+
+#[test]
+fn unary_reply_limit_counts_all_chunks_and_preserves_io_failures() {
+    for size in [0, READ_BUFFER_BYTES + 23, 2 * 1024 * 1024 + 1, MAX_FRAME, MAX_FRAME + 1] {
+        let mut remaining = size;
+        let received = read_rpc_bytes(|buffer| {
+            let count = buffer.len().min(remaining).min(32749);
+            buffer[..count].fill(b'x');
+            remaining -= count;
+            Ok(count)
+        });
+        if size > MAX_FRAME {
+            assert_eq!(received, Err(Failure::TooLarge));
+        } else {
+            let bytes = received.unwrap();
+            assert_eq!(bytes.len(), size);
+            assert!(bytes.iter().all(|&b| b == b'x'));
+        }
+        assert_eq!(remaining, 0);
+    }
+    assert_eq!(read_rpc_bytes(|_| Err(Failure::Link)), Err(Failure::Link));
+}
+
+#[test]
+fn watch_row_checks_accept_any_order_and_reject_duplicate_or_invalid_rows() {
+    let state: State = serde_json::from_value(serde_json::json!({
+        "chat": "a", "title": "Example", "messages": [
+            {"id":"z", "role":"assistant", "text":"latest", "streaming":false},
+            {"id":"α", "role":"user", "text":"earliest", "streaming":false},
+            {"id":"middle", "role":"assistant", "text":"middle", "streaming":false}
+        ],
+        "requests": [], "truncated": false
+    })).unwrap();
+    let mut rows = state.messages;
+    assert!(valid_rows(&rows));
+    assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["z", "α", "middle"]);
+    rows[2].id = "z".into();
+    assert!(!valid_rows(&rows));
+    rows[2].id = String::new();
+    assert!(!valid_rows(&rows));
+    rows[2].id = "x".repeat(513);
+    assert!(!valid_rows(&rows));
+    rows[2].id = "again".into();
+    rows[2].turn = Some(TurnInfo {
+        model: "test".into(), tps: Some(-0.5), input_tokens: None,
+        output_tokens: None, cached_input_tokens: None,
+    });
+    assert!(!valid_rows(&rows));
+    rows[2].turn.as_mut().unwrap().tps = Some(0.0);
+    assert!(valid_rows(&rows));
+    assert!(!valid_rows(&vec![rows.remove(0); 101]));
+}
+
+#[test]
 fn ambiguous_core_send_is_neither_a_phone_disconnect_nor_a_definite_refusal() {
     let core = match parse(br#"{"type":"error","code":"unavailable","message":"opaque"}"#) {
         Err(error) => error,
@@ -65,15 +154,42 @@ fn controls_and_files_have_separate_budgets() {
         name: "test.txt".into(),
         bytes: vec![0, 10, 5],
     });
-    let bytes = Query::Do(Send("a\nb".into(), Some(upload)))
-        .encode("chat")
-        .unwrap();
-    assert!(bytes.ends_with(&[10, 0, 10, 5]));
+    let query = Query::Do(Send("a\nb".into(), Some(upload)));
+    let bytes = query.encode("chat").unwrap();
+    assert!(bytes.header.ends_with(&[10]));
+    assert_eq!(bytes.payload, &[0, 10, 5]);
     assert!(
         Query::Do(Set("permission_mode".into(), "any".into()))
             .encode("chat")
             .is_err()
     );
+}
+#[test]
+fn max_attachment_reuses_the_upload_and_keeps_wire_framing() {
+    const SIZE: usize = 5 * 1024 * 1024;
+    let upload = Arc::new(Upload {
+        name: "запись.bin".into(),
+        bytes: vec![b'\n'; SIZE],
+    });
+    let query = Query::Do(Send("a\nb".into(), Some(upload.clone())));
+    let request = query.encode("chat").unwrap();
+    assert!(request.header.capacity() < 4096, "request copied an attachment");
+    assert_eq!(request.payload.as_ptr(), upload.bytes.as_ptr());
+    assert_eq!(request.payload.len(), SIZE);
+
+    let header: serde_json::Value =
+        serde_json::from_slice(request.header.strip_suffix(b"\n").unwrap()).unwrap();
+    assert_eq!(header["op"], "send_files");
+    assert_eq!(header["chat"], "chat");
+    assert_eq!(header["text"], "a\nb");
+    assert_eq!(header["files"][0]["name"], "запись.bin");
+    assert_eq!(header["files"][0]["size"], SIZE);
+    assert!(Uuid::parse_str(header["id"].as_str().unwrap()).is_ok());
+
+    let list = Query::List;
+    let request = list.encode("chat").unwrap();
+    assert_eq!(&request.header[..], br#"{"op":"list"}"#);
+    assert!(request.payload.is_empty());
 }
 #[test]
 fn split_and_coalesced_frames_are_checked_against_the_current_chat() {
@@ -96,13 +212,62 @@ fn split_and_coalesced_frames_are_checked_against_the_current_chat() {
     );
 }
 #[test]
+fn medium_watch_frames_release_only_sustained_oversized_scratch() {
+    fn state(text_len: usize) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "type": "state", "chat": "a", "title": "Test", "requests": [], "truncated": false,
+            "messages": [{"id":"row", "role":"assistant", "text":"x".repeat(text_len), "streaming":false}],
+        })).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    fn feed(frame: &mut Frames, bytes: &[u8], text_len: usize) {
+        let mut seen = 0;
+        for chunk in bytes.chunks(READ_BUFFER_BYTES - 7) {
+            frame.feed(chunk, "a", |s| {
+                seen += 1;
+                assert_eq!(s.messages[0].text.len(), text_len);
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(seen, 1);
+    }
+
+    let large_len = 2 * 1024 * 1024;
+    let medium_len = 180 * 1024;
+    let mut frame = Frames::default();
+    let big = state(large_len);
+    let medium = state(medium_len);
+    feed(&mut frame, &big, large_len);
+    let before = frame.bytes.capacity();
+    assert!(before >= large_len);
+    for _ in 0..2 {
+        feed(&mut frame, &medium, medium_len);
+        assert_eq!(frame.bytes.capacity(), before);
+    }
+    feed(&mut frame, &big, large_len);
+    let before = frame.bytes.capacity();
+    for _ in 0..2 {
+        feed(&mut frame, &medium, medium_len);
+        assert_eq!(frame.bytes.capacity(), before);
+    }
+    feed(&mut frame, &medium, medium_len);
+    let steady = frame.bytes.capacity();
+    eprintln!("medium watch scratch capacity {before} → {steady}");
+    assert!(steady >= medium.len() && steady <= 256 * 1024);
+    feed(&mut frame, &medium, medium_len);
+    assert_eq!(frame.bytes.capacity(), steady);
+}
+
+#[test]
 fn watch_releases_outlier_frame_scratch_only_after_small_frames_return() {
     const PING: &[u8] = b"{\"type\":\"ping\"}\n";
     let mut f = Frames::default();
 
     // A complete small line is borrowed from the current read.
     f.feed(PING, "a", |_| panic!("ping is not a state")).unwrap();
-    assert_eq!(f.0.capacity(), 0);
+    assert_eq!(f.bytes.capacity(), 0);
 
     let text = "д".repeat(45_000);
     let messages: Vec<_> = (0..10)
@@ -129,19 +294,73 @@ fn watch_releases_outlier_frame_scratch_only_after_small_frames_return() {
             .unwrap();
         }
         assert_eq!(seen, 1);
-        assert!(f.0.is_empty());
-        assert!(f.0.capacity() >= data.len() - 1);
+        assert!(f.bytes.is_empty());
+        assert!(f.bytes.capacity() >= data.len() - 1);
     }
 
-    // A normal heartbeat after an outlier releases scratch but not the watch.
+    // Interleaved heartbeats must not force the watch to regrow the
+    // same reassembly buffer. Idle heartbeats still release it.
+    let capacity = f.bytes.capacity();
+    for _ in 0..3 {
+        f.feed(PING, "a", |_| panic!("ping is not a state")).unwrap();
+        eprintln!("scratch after interleaved heartbeat: {}", f.bytes.capacity());
+        assert_eq!(f.bytes.capacity(), capacity);
+        let mut seen = 0;
+        for chunk in data.chunks(64 * 1024 - 1) {
+            f.feed(chunk, "a", |s| {
+                assert_eq!(s.messages.len(), 10);
+                seen += 1;
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(seen, 1);
+        assert_eq!(f.bytes.capacity(), capacity);
+    }
+    for _ in 0..2 {
+        f.feed(PING, "a", |_| panic!("ping is not a state")).unwrap();
+        assert_eq!(f.bytes.capacity(), capacity);
+    }
     f.feed(PING, "a", |_| panic!("ping is not a state")).unwrap();
-    assert_eq!(f.0.capacity(), 0);
+    assert_eq!(f.bytes.capacity(), 0);
     for byte in PING {
         f.feed(&[*byte], "a", |_| panic!("ping is not a state"))
             .unwrap();
     }
-    assert!(f.0.capacity() > 0);
-    assert!(f.0.is_empty());
+    assert!(f.bytes.capacity() > 0);
+    assert!(f.bytes.is_empty());
+}
+
+
+#[test]
+fn legal_near_limit_watch_snapshot_does_not_double_its_scratch_buffer() {
+    let mut state = serde_json::json!({
+        "type":"state", "chat":"a", "title":"Test", "requests":[], "truncated":false,
+        "messages": (0..50).map(|i| serde_json::json!({
+            "id": format!("row-{i}"), "role":"assistant", "text":"x".repeat(83_700),
+            "streaming":false
+        })).collect::<Vec<_>>(),
+    });
+    let original = serde_json::to_vec(&state).unwrap().len();
+    let padding = MAX_FRAME - 1 - original;
+    state["messages"][49]["text"] = "x".repeat(83_700 + padding).into();
+    let mut frame = serde_json::to_vec(&state).unwrap();
+    frame.push(b'\n');
+    assert_eq!(frame.len(), MAX_FRAME);
+
+    let mut parser = Frames::default();
+    let mut snapshots = 0;
+    for chunk in frame.chunks(READ_BUFFER_BYTES - 7) {
+        parser.feed(chunk, "a", |state| {
+            snapshots += 1;
+            assert_eq!(state.messages.len(), 50);
+            assert_eq!(state.messages[49].text.len(), 83_700 + padding);
+            Ok(())
+        }).unwrap();
+    }
+    assert_eq!(snapshots, 1);
+    assert!(parser.bytes.is_empty());
+    eprintln!("scratch capacity after a legal near-limit snapshot: {}", parser.bytes.capacity());
+    assert!(parser.bytes.capacity() <= MAX_FRAME);
 }
 
 #[test]
@@ -233,4 +452,54 @@ fn desktop_interop() {
     stream.cancel();
     drop(stream);
     act(Forget);
+}
+
+#[test]
+fn encodes_unicode_messages_and_answers_without_changing_wire_shape() {
+    let responses = [
+        ("choice".into(), vec!["альфа".into(), "🦀".into()]),
+        ("空".into(), vec!["\nhello\t".into()]),
+    ]
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+    fn check(query: Query, mut expected: serde_json::Value) {
+        let encoded = query.encode("chat").unwrap();
+        assert!(encoded.payload.is_empty());
+        assert!(!encoded.header.ends_with(b"\n"));
+        let mut actual: serde_json::Value = serde_json::from_slice(&encoded.header).unwrap();
+        assert!(Uuid::parse_str(actual["id"].as_str().unwrap()).is_ok());
+        actual.as_object_mut().unwrap().remove("id");
+        assert_eq!(actual, expected.take());
+    }
+    check(
+        Query::Do(Action::Send("Ё日\n\"".into(), None)),
+        json!({"op":"send", "chat":"chat", "text":"Ё日\n\""}),
+    );
+    check(
+        Query::Do(Action::Answer("prompt".into(), responses.clone())),
+        json!({"op":"answer", "chat":"chat", "request_id":"prompt", "answers":responses}),
+    );
+}
+
+#[test]
+fn rejects_json_escape_expansion_and_preserves_the_exact_header_limit() {
+    let answers = |len| {
+        Query::Do(Action::Answer(
+            "prompt".into(),
+            [("choice".into(), vec!["x".repeat(len)])]
+                .into_iter()
+                .collect(),
+        ))
+    };
+    let overhead = answers(0).encode("chat").unwrap().header.len();
+    let exact = answers(65536 - overhead);
+    assert_eq!(exact.encode("chat").unwrap().header.len(), 65536);
+    assert!(matches!(
+        answers(65537 - overhead).encode("chat"),
+        Err(Failure::TooLarge)
+    ));
+    assert!(matches!(
+        Query::Do(Action::Send("\u{0}".repeat(11_000), None)).encode("chat"),
+        Err(Failure::TooLarge)
+    ));
 }

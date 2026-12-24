@@ -1,3 +1,4 @@
+use super::panels::InputQuestionView;
 use super::*;
 use crate::remote::validate_send_size;
 use std::sync::Weak;
@@ -20,8 +21,18 @@ impl Chat {
         }
     }
 
-    fn owns_editor(&self, visit: u64, target: InputTarget) -> bool {
-        self.visit == visit && target == self.input_target()
+    fn owns_editor(
+        &self,
+        visit: u64,
+        target: InputTarget,
+        question: Option<&InputQuestionView>,
+    ) -> bool {
+        self.visit == visit
+            && target == self.input_target()
+            && (target != InputTarget::Request
+                || question
+                    .and_then(|view| self.current_question(view))
+                    .is_some_and(|q| q.is_other || q.options.is_empty()))
     }
 
     pub(super) fn input(&self) -> &Draft {
@@ -94,7 +105,49 @@ impl Chat {
         }
         cx.notify();
     }
+    fn apply_ime_edit(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        composing: bool,
+        selection: Option<Range<usize>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.input_mut();
+        let (revision, caret, marked) =
+            (input.text_revision(), input.selection.clone(), input.marked.clone());
+        input.edit(range, text, composing, selection);
+        if revision == input.text_revision() && caret == input.selection && marked == input.marked {
+            // The platform still receives its normal input notification.
+            // An identical IME update need not redraw or follow the caret.
+            w.notify_text_input_changed(&self.focus);
+        } else {
+            self.changed(w, cx);
+        }
+    }
+
     pub(super) fn field(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
+        self.render_field(w, cx, None)
+    }
+
+    pub(super) fn request_field(
+        &self,
+        w: &Window,
+        cx: &Context<Self>,
+        question: InputQuestionView,
+    ) -> AnyElement {
+        self.render_field(w, cx, Some(question))
+    }
+
+    fn render_field(
+        &self,
+        w: &Window,
+        cx: &Context<Self>,
+        question: Option<InputQuestionView>,
+    ) -> AnyElement {
+        let click_question = question.clone();
+        let key_question = question;
         let focused = self.focus.is_focused(w);
         let target = self.input_target();
         let visit = self.visit;
@@ -156,7 +209,7 @@ impl Chat {
                     .child(editor),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
-                if !this.owns_editor(visit, target) {
+                if !this.owns_editor(visit, target, click_question.as_ref()) {
                     return;
                 }
                 let index = hit
@@ -180,12 +233,25 @@ impl Chat {
                 cx.notify();
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
-                if !this.owns_editor(visit, target) {
+                if !this.owns_editor(visit, target, key_question.as_ref()) {
                     return;
                 }
                 let key = &event.keystroke;
+                let unmodified = !key.modifiers.shift
+                    && !key.modifiers.control
+                    && !key.modifiers.alt
+                    && !key.modifiers.platform
+                    && !key.modifiers.function;
                 match key.key.as_str() {
                     "backspace" => this.input_mut().backspace(),
+                    "delete" if unmodified => this.input_mut().delete_forward(),
+                    "left" | "right" if unmodified => {
+                        this.input_mut().move_caret(key.key == "right");
+                        w.notify_text_selection_changed(&this.focus);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     "enter" if this.show_search => {
                         // Search is single-line. Keep the filter and retire its
                         // composition before hiding the keyboard.
@@ -227,6 +293,9 @@ impl Chat {
         let action = if let Some(question) = question {
             let caption = match question {
                 wire::Prompt::Approval { .. } => "Подтвердите действие",
+                wire::Prompt::Input { .. } if self.thread.input_answer_accepted() => {
+                    "Ответ отправлен"
+                }
                 wire::Prompt::Input { .. } => "Ответьте на вопрос",
                 wire::Prompt::Desktop { .. } => "Продолжите на ПК",
             };
@@ -407,9 +476,14 @@ impl EntityInputHandler for Chat {
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        self.input_mut().selection = self.input().bytes(r);
+        let input = self.input_mut();
+        let selection = input.bytes(r);
+        let changed = selection != input.selection;
+        input.selection = selection;
         w.notify_text_selection_changed(&self.focus);
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         self.input().marked.clone().map(|r| self.input().utf16(r))
@@ -426,8 +500,7 @@ impl EntityInputHandler for Chat {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.input_mut().edit(r, s, false, None);
-        self.changed(w, cx);
+        self.apply_ime_edit(r, s, false, None, w, cx);
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -437,8 +510,7 @@ impl EntityInputHandler for Chat {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.input_mut().edit(r, s, true, sel);
-        self.changed(w, cx);
+        self.apply_ime_edit(r, s, true, sel, w, cx);
     }
     fn bounds_for_range(
         &mut self,

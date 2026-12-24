@@ -44,9 +44,48 @@ pub(super) enum Control {
     Effort,
 }
 
+#[derive(Clone, Copy)]
+enum TranscriptFlag {
+    CompactTools,
+    AutoScroll,
+}
+
 enum WidgetSetting {
     Pinned,
     Visible,
+}
+
+fn fit_motion_menu(
+    anchor: Bounds<Pixels>,
+    size: Size<Pixels>,
+    safe: Edges<Pixels>,
+) -> (Pixels, Pixels, Pixels, Pixels, bool) {
+    let left_edge = (safe.left + px(8.)).min(size.width);
+    let right_edge = (size.width - safe.right - px(8.)).max(left_edge);
+    let width = (right_edge - left_edge).min(px(172.));
+    let left = (anchor.right() - width)
+        .min(right_edge - width)
+        .max(left_edge);
+
+    let top = (safe.top + px(4.)).min(size.height);
+    let bottom = (size.height - safe.bottom - px(4.)).max(top);
+    let above_end = (anchor.top() - px(4.)).min(bottom).max(top);
+    let below_start = (anchor.bottom() + px(4.)).min(bottom).max(top);
+    let above = above_end - top;
+    let below = bottom - below_start;
+    let up = below < px(138.) && above > below;
+
+    // Keep the anchor relationship where it fits. In a very short window
+    // overlap the anchor if necessary, rather than hiding the menu offscreen.
+    let height = (if up { above } else { below })
+        .max(px(44.))
+        .min(bottom - top);
+    let offset = if up {
+        size.height - above_end.max(top + height)
+    } else {
+        below_start.min(bottom - height)
+    };
+    (width, left, height, offset, up)
 }
 
 fn section(name: &'static str) -> Div {
@@ -86,33 +125,78 @@ impl Chat {
     fn card(&self) -> Div {
         shared::card(self.corners()).bg(rgb(GROUP)).flex_none()
     }
-    fn flag(
-        &self,
-        name: &'static str,
-        on: bool,
-        update: fn(&mut Appearance),
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    fn toggle_transcript_flag(&mut self, flag: TranscriptFlag, cx: &mut Context<Self>) {
+        match flag {
+            TranscriptFlag::CompactTools => self.look.compact_tools = !self.look.compact_tools,
+            TranscriptFlag::AutoScroll => {
+                self.look.autoscroll = !self.look.autoscroll;
+                self.list.set_follow_mode(if self.look.autoscroll {
+                    FollowMode::Tail
+                } else {
+                    FollowMode::Normal
+                });
+            }
+        }
+        self.persist();
+        if matches!(flag, TranscriptFlag::CompactTools) {
+            self.reproject_tool_rows();
+        }
+        cx.notify();
+    }
+
+    fn flag(&self, flag: TranscriptFlag, cx: &Context<Self>) -> Stateful<Div> {
+        let (name, on) = match flag {
+            TranscriptFlag::CompactTools => (
+                "Компактные цепочки инструментов",
+                self.look.compact_tools,
+            ),
+            TranscriptFlag::AutoScroll => ("Автопрокрутка", self.look.autoscroll),
+        };
         setting(name)
             .id(name)
             .aria_label(name)
             .active(|d| d.bg(rgb(HOVER)))
             .child(toggle(on, self.corners(), cx))
             .on_click(cx.listener(move |chat, _, _, cx| {
-                let follow = chat.look.autoscroll;
-                update(&mut chat.look);
-                if chat.look.autoscroll != follow {
-                    chat.list.set_follow_mode(if chat.look.autoscroll {
-                        FollowMode::Tail
-                    } else {
-                        FollowMode::Normal
-                    });
-                }
-                chat.persist();
-                chat.list.remeasure();
-                cx.notify();
+                chat.toggle_transcript_flag(flag, cx);
             }))
     }
+    fn update_caption_reorder(
+        &mut self,
+        phase: TouchPhase,
+        start: usize,
+        at: usize,
+        inside: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.panel != Some(Panel::Appearance) || self.page != Page::Chat {
+            return false;
+        }
+        match phase {
+            TouchPhase::Started => self.reorder = Some((start, at)),
+            TouchPhase::Moved => {
+                // Layout can shift between animation/scroll frames. Preserve
+                // the source row from the captured start, not today's bounds.
+                let Some((_, target)) = self.reorder.as_mut() else {
+                    return false;
+                };
+                *target = at;
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let Some((from, _)) = self.reorder.take() else {
+                    return false;
+                };
+                if phase == TouchPhase::Ended && inside && from != at {
+                    self.look.move_field(from, at);
+                    self.persist();
+                    self.list.remeasure();
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+
     fn chat_options(&self, cx: &Context<Self>) -> Div {
         let mut fields = self.card().relative();
         let mut order = self.look.clone();
@@ -154,36 +238,29 @@ impl Chat {
                         {
                             return;
                         }
-                        if event.phase == TouchPhase::Started {
-                            win.capture_long_press(&entity);
-                        }
-                        if !win.has_long_press_capture(&entity) {
+                        let starts = event.phase == TouchPhase::Started;
+                        if !starts && !win.has_long_press_capture(&entity) {
                             return;
                         }
                         let index = |p: Point<Pixels>| {
                             ((p.y - bounds.top()) / px(44.)).floor().clamp(0., 5.) as usize
                         };
-                        entity.update(cx, |chat, cx| {
-                            match event.phase {
-                                TouchPhase::Started | TouchPhase::Moved => {
-                                    chat.reorder =
-                                        Some((index(event.start_position), index(event.position)))
-                                }
-                                TouchPhase::Ended => {
-                                    if let Some((from, _)) = chat.reorder.take() {
-                                        if bounds.contains(&event.position) {
-                                            chat.look.move_field(from, index(event.position));
-                                            chat.persist();
-                                            chat.list.remeasure();
-                                        }
-                                    }
-                                }
-                                TouchPhase::Cancelled => chat.reorder = None,
-                            }
-                            cx.notify();
+                        let claimed = entity.update(cx, |chat, cx| {
+                            chat.update_caption_reorder(
+                                event.phase,
+                                index(event.start_position),
+                                index(event.position),
+                                bounds.contains(&event.position) && clip.contains(&event.position),
+                                cx,
+                            )
                         });
-                        win.prevent_default();
-                        cx.stop_propagation();
+                        if claimed {
+                            if starts {
+                                win.capture_long_press(&entity);
+                            }
+                            win.prevent_default();
+                            cx.stop_propagation();
+                        }
                     });
                 },
             )
@@ -204,18 +281,8 @@ impl Chat {
                             "px",
                             cx,
                         ))
-                        .child(self.flag(
-                            "Компактные цепочки инструментов",
-                            self.look.compact_tools,
-                            |v| v.compact_tools = !v.compact_tools,
-                            cx,
-                        ))
-                        .child(self.flag(
-                            "Автопрокрутка",
-                            self.look.autoscroll,
-                            |v| v.autoscroll = !v.autoscroll,
-                            cx,
-                        )),
+                        .child(self.flag(TranscriptFlag::CompactTools, cx))
+                        .child(self.flag(TranscriptFlag::AutoScroll, cx)),
                 ),
             )
             .child(
@@ -270,17 +337,19 @@ impl Chat {
     ) -> Div {
         let safe = safe_area(w);
         let size = w.viewport_size();
-        let width = px(172.).min(size.width - safe.left - safe.right - px(16.));
-        let left = (anchor.right() - width)
-            .min(size.width - safe.right - width - px(8.))
-            .max(safe.left + px(8.));
-        let below = size.height - safe.bottom - anchor.bottom() - px(8.);
-        let above = anchor.top() - safe.top - px(8.);
-        let up = below < px(138.) && above > below;
-        let height = (if up { above } else { below }).max(px(44.));
+        let (width, left, height, offset, up) = fit_motion_menu(anchor, size, safe);
+        let travel = if size.height - safe.top - safe.bottom - height < px(12.) {
+            0.
+        } else if up {
+            -6.
+        } else {
+            6.
+        };
         let menu = col()
             .id("motion-options")
             .w(width)
+            .min_h_0()
+            .min_w_0()
             .max_h(height)
             .overflow_y_scroll()
             .rounded(self.corners())
@@ -313,10 +382,8 @@ impl Chat {
             .absolute()
             .inset_0()
             .pl(left)
-            .when(up, |d| {
-                d.justify_end().pb(size.height - anchor.top() + px(4.))
-            })
-            .when(!up, |d| d.pt(anchor.bottom() + px(4.)))
+            .when(up, |d| d.justify_end().pb(offset))
+            .when(!up, |d| d.pt(offset))
             .child(
                 div()
                     .absolute()
@@ -325,12 +392,9 @@ impl Chat {
                     .occlude()
                     .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
             )
-            .child(motion::enter(
-                "motion-popup",
-                menu,
-                if up { -6. } else { 6. },
-                cx,
-            ))
+            .when(width > px(0.) && height > px(0.), |d| {
+                d.child(motion::enter("motion-popup", menu, travel, cx))
+            })
     }
     fn interface_options(&self, cx: &Context<Self>) -> Div {
         col()
@@ -654,17 +718,34 @@ impl Chat {
             TouchPhase::Moved | TouchPhase::Started => self.slider = Some((key, n, view)),
             TouchPhase::Ended => {
                 self.slider = None;
-                match key {
-                    Control::Radius => self.look.corners = n as f32,
-                    Control::Scale => self.look.scale = (n + 80) as f32 / 100.,
-                    Control::Font => self.look.text_size = (n + 12) as u8,
+                let changed = match key {
+                    Control::Radius => {
+                        let value = n as f32;
+                        std::mem::replace(&mut self.look.corners, value) != value
+                    }
+                    Control::Scale => {
+                        let value = (n + 80) as f32 / 100.;
+                        std::mem::replace(&mut self.look.scale, value) != value
+                    }
+                    Control::Font => {
+                        let value = (n + 12) as u8;
+                        std::mem::replace(&mut self.look.text_size, value) != value
+                    }
                     Control::Effort => {
                         self.choose_option(view, "reasoning_effort", n, w, cx);
                         return true;
                     }
+                };
+                // Tapping the current tick or dragging away and back still
+                // clears the preview, but does not change the transcript.
+                if changed {
+                    self.persist();
+                    // Radius changes paint/clip shape only. Keep measurements
+                    // for all archived rows; the regular notify repaints them.
+                    if key != Control::Radius {
+                        self.list.remeasure();
+                    }
                 }
-                self.persist();
-                self.list.remeasure();
             }
         }
         cx.notify();
@@ -758,5 +839,62 @@ impl Chat {
                 .absolute()
                 .inset_0(),
             )
+    }
+}
+
+#[cfg(test)]
+mod motion_geometry_tests {
+    use super::*;
+
+    fn fit(
+        w: f32,
+        h: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        left: f32,
+        anchor: Bounds<Pixels>,
+    ) -> (Pixels, Pixels, Pixels, Pixels, bool) {
+        fit_motion_menu(
+            anchor,
+            size(px(w), px(h)),
+            Edges {
+                top: px(top),
+                right: px(right),
+                bottom: px(bottom),
+                left: px(left),
+            },
+        )
+    }
+
+    #[test]
+    fn normal_motion_menu_remains_anchored() {
+        let anchor = Bounds::new(point(px(160.), px(180.)), size(px(80.), px(40.)));
+        assert_eq!(
+            fit(350., 700., 20., 0., 20., 0., anchor),
+            (px(172.), px(68.), px(452.), px(224.), false)
+        );
+    }
+
+    #[test]
+    fn stale_anchor_after_rotation_keeps_menu_on_screen() {
+        let anchor = Bounds::new(point(px(500.), px(320.)), size(px(80.), px(40.)));
+        let (width, left, height, offset, up) = fit(180., 110., 20., 15., 11., 9., anchor);
+        assert!(up);
+        assert_eq!(height, px(71.));
+        assert_eq!(px(110.) - offset, px(95.));
+        assert_eq!(left + width, px(157.));
+        assert_eq!(left, px(17.));
+    }
+
+    #[test]
+    fn narrow_insets_and_short_room_never_create_negative_or_offscreen_geometry() {
+        let anchor = Bounds::new(point(px(12.), px(24.)), size(px(16.), px(35.)));
+        let (width, left, height, offset, up) = fit(28., 70., 20., 12., 18., 12., anchor);
+        assert!(!up);
+        assert_eq!(width, px(0.));
+        assert_eq!(left, px(20.));
+        assert_eq!(height, px(24.));
+        assert_eq!(offset, px(24.));
     }
 }

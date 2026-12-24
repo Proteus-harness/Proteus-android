@@ -1,10 +1,12 @@
 //! One native bottom sheet, one text input at a time. Never use a display
 //! title as a session, folder, setting, or request key.
 use super::*;
+use std::collections::HashSet;
 
 #[derive(Clone)]
-struct InputQuestionView {
+pub(super) struct InputQuestionView {
     visit: u64,
+    revision: u64,
     request: Arc<str>,
     field: Arc<str>,
     index: usize,
@@ -52,8 +54,11 @@ impl Chat {
             return content.child(small().px(px(10.)).child(label));
         }
         let visit = self.visit;
-        for group in session_groups(&self.sessions) {
-            let first = group[0].1;
+        // The watch changes badge/title data, not project membership or
+        // row positions. Reuse the grouping until the catalog is replaced.
+        let groups = self.session_groups.get_or_init(|| session_groups(&self.sessions));
+        for group in groups {
+            let first = &self.sessions[group[0]];
             content = content.child(
                 row()
                     .gap(px(8.))
@@ -62,7 +67,8 @@ impl Chat {
                     .child(icon("folder", 15., QUIET))
                     .child(small().truncate().child(first.workspace.clone())),
             );
-            for (i, s) in group {
+            for &i in group {
+                let s = &self.sessions[i];
                 let id = s.id.clone();
                 let title = if s.title.is_empty() {
                     "Новая сессия"
@@ -126,17 +132,17 @@ impl Chat {
                     )))
                 });
         };
+        let revision = self.folder_revision;
         if let Some(here) = &page.current {
             let id = here.id;
-            let revision = self.folder_revision;
             content = content
                 .child(
                     line("root", "Проекты")
                         .child(icon("chevron-left", 16., INK))
                         .child("Проекты")
-                        .on_click(
-                            cx.listener(|chat, _, w, cx| chat.browse_folder(None, w, cx)),
-                        ),
+                        .on_click(cx.listener(move |chat, _, w, cx| {
+                            chat.browse_rendered_folder(revision, None, w, cx)
+                        })),
                 )
                 .child(div().pl(px(10.)).child(here.name.clone()))
                 .child(primary("start", "Создать чат здесь").on_click(cx.listener(
@@ -161,7 +167,7 @@ impl Chat {
                     )
                     .child(icon("chevron-right", 15., DIM))
                     .on_click(cx.listener(move |chat, _, w, cx| {
-                        chat.browse_folder(Some(id), w, cx)
+                        chat.browse_rendered_folder(revision, Some(id), w, cx)
                     })),
             );
         }
@@ -173,16 +179,19 @@ impl Chat {
         }
         content
     }
-    fn current_question(&self, view: &InputQuestionView) -> Option<&wire::Question> {
-        // A previously painted input listener cannot own the new question.
-        if self.visit != view.visit || self.panel != Some(Panel::Request) {
+    pub(super) fn current_question(&self, view: &InputQuestionView) -> Option<&wire::Question> {
+        // A previously painted action cannot own an updated form, even
+        // if the host kept its request ID and all field IDs unchanged.
+        if self.visit != view.visit
+            || self.panel != Some(Panel::Request)
+            || self.thread.pending_input_revision(view.request.as_ref()) != Some(view.revision)
+        {
             return None;
         }
-        let wire::Prompt::Input { id, questions, .. } = self.thread.tail.requests.first()? else {
+        let wire::Prompt::Input { questions, .. } = self.thread.tail.requests.first()? else {
             return None;
         };
-        if id != view.request.as_ref()
-            || questions.len() != view.count
+        if questions.len() != view.count
             || self.question.min(questions.len().saturating_sub(1)) != view.index
         {
             return None;
@@ -194,6 +203,9 @@ impl Chat {
 
     fn request(&self, w: &Window, cx: &Context<Self>) -> Div {
         let mut content = col().gap(px(9.));
+        if self.thread.input_answer_accepted() {
+            return content.child(small().child("Ответ принят. Жду обновления чата…"));
+        }
         match self.thread.tail.requests.first() {
             Some(wire::Prompt::Desktop { title, .. }) => content
                 .child(title.clone())
@@ -236,8 +248,12 @@ impl Chat {
                 let Some(q) = questions.get(index) else {
                     return content.child("Продолжите на компьютере");
                 };
+                let Some(revision) = self.thread.pending_input_revision(id) else {
+                    return content;
+                };
                 let view = InputQuestionView {
                     visit: self.visit,
+                    revision,
                     request: Arc::from(id.as_str()),
                     field: Arc::from(q.id.as_str()),
                     index,
@@ -253,12 +269,17 @@ impl Chat {
                         )
                     })
                     .child(q.question.clone());
+                let selected = self.thread.answers.get(&q.id)
+                    .map_or(&[][..], Vec::as_slice);
+                // Avoid scanning every selected label for every row of a
+                // large multi-choice form. Small forms need no allocation.
+                let selected_index = (q.options.len() >= 16 && selected.len() >= 16)
+                    .then(|| selected.iter().map(String::as_str).collect::<HashSet<_>>());
                 for (i, option) in q.options.iter().enumerate() {
-                    let picked = self
-                        .thread
-                        .answers
-                        .get(&q.id)
-                        .is_some_and(|a| a.contains(&option.label));
+                    let picked = selected_index.as_ref().map_or_else(
+                        || selected.iter().any(|answer| answer == &option.label),
+                        |index| index.contains(option.label.as_str()),
+                    );
                     let label = option.label.clone();
                     let view = view.clone();
                     content = content.child(
@@ -303,7 +324,7 @@ impl Chat {
                 if free {
                     content = content.child(
                         shared::writing_surface(rgb(FIELD).into(), self.corners())
-                            .child(self.field(w, cx)),
+                            .child(self.request_field(w, cx, view.clone())),
                     );
                 }
                 let last = index + 1 == questions.len();
@@ -346,9 +367,16 @@ impl Chat {
                         return;
                     }
                     if last {
-                        // A failed send leaves both the chosen options and the
-                        // editor intact. Build each payload from their live state.
-                        let mut answers = chat.thread.answers.clone();
+                        // Leave the editor and selected options intact on a
+                        // failed send. The current answer is already prepared;
+                        // copy only the other fields into this payload.
+                        let mut answers: std::collections::BTreeMap<_, _> = chat
+                            .thread
+                            .answers
+                            .iter()
+                            .filter(|(key, _)| key.as_str() != field)
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect();
                         answers.insert(field, answer);
                         chat.query(
                             Query::Do(Action::Answer(view.request.to_string(), answers)),
@@ -396,7 +424,7 @@ impl Chat {
         if self.notice == Some(NO_CLIPBOARD_TEXT) {
             self.notice = None;
         }
-        self.editor.edit(None, &text, false, None);
+        self.editor.paste(text);
         self.changed(w, cx);
         self.dismiss(w, cx);
     }
@@ -435,10 +463,13 @@ impl Chat {
         } else {
             safe.bottom
         };
+        let (inset, sheet_height) = fit_sheet(window.viewport_size().height, safe.top, inset);
         let sheet = col()
             .w_full()
+            .min_h_0()
             .max_w(px(530.))
-            .max_h((window.viewport_size().height - safe.top - inset - px(12.)).max(px(120.)))
+            .max_h(sheet_height)
+            .overflow_hidden()
             .px(px(14.))
             .pt(px(6.))
             .pb(px(12.))
@@ -495,8 +526,17 @@ impl Chat {
     }
 }
 
+fn fit_sheet(height: Pixels, safe_top: Pixels, inset: Pixels) -> (Pixels, Pixels) {
+    let inset = inset.min(height);
+    let room = (height - safe_top - inset).max(px(0.));
+    // A tall IME can leave less than our preferred sheet height. Use
+    // the whole room instead of moving the header under the system bar.
+    let body = (room - px(12.)).max(px(120.)).min(room);
+    (inset, body)
+}
+
 // The first appearance of a project determines its header and group order.
-fn session_groups(chats: &[wire::Chat]) -> Vec<Vec<(usize, &wire::Chat)>> {
+fn session_groups(chats: &[wire::Chat]) -> Vec<Vec<usize>> {
     let mut positions = HashMap::new();
     let mut groups: Vec<Vec<_>> = Vec::new();
     for (index, chat) in chats.iter().enumerate() {
@@ -504,7 +544,49 @@ fn session_groups(chats: &[wire::Chat]) -> Vec<Vec<(usize, &wire::Chat)>> {
             groups.push(Vec::new());
             groups.len() - 1
         });
-        groups[group].push((index, chat));
+        groups[group].push(index);
     }
     groups
+}
+
+#[cfg(test)]
+mod session_group_tests {
+    use super::session_groups;
+    use crate::wire;
+
+    #[test]
+    fn groups_use_project_identity_and_preserve_original_indexes() {
+        let chats = [2u128, 1, 2, 3, 1].into_iter().enumerate().map(|(i, project)| {
+            wire::Chat {
+                id: format!("chat-{i}"),
+                title: format!("Title {i}"),
+                workspace: "same project title".into(),
+                project: uuid::Uuid::from_u128(project),
+                running: false,
+                pending: 0,
+                updated_at_ms: 0,
+            }
+        }).collect::<Vec<_>>();
+        assert_eq!(session_groups(&chats), [vec![0, 2], vec![1, 4], vec![3]]);
+    }
+}
+
+#[cfg(test)]
+mod sheet_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn sheet_above_landscape_keyboard_keeps_its_header_below_the_safe_top() {
+        let (inset, height) = fit_sheet(px(320.), px(24.), px(230.));
+        assert_eq!(inset, px(230.));
+        assert_eq!(height, px(66.));
+        assert_eq!(px(320.) - inset - height, px(24.));
+    }
+
+    #[test]
+    fn sheet_keeps_its_normal_margin_and_drops_only_what_does_not_fit() {
+        assert_eq!(fit_sheet(px(800.), px(24.), px(250.)), (px(250.), px(514.)));
+        assert_eq!(fit_sheet(px(320.), px(24.), px(171.)), (px(171.), px(120.)));
+        assert_eq!(fit_sheet(px(320.), px(24.), px(350.)), (px(320.), px(0.)));
+    }
 }

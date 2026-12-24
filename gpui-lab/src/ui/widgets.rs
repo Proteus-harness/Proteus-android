@@ -86,6 +86,29 @@ struct ModelFilter<'a> {
     needle: String,
     group: Option<&'a str>,
     group_matches: bool,
+    cached_groups: [Option<(&'a str, bool)>; 8],
+    next_group: usize,
+    ascii: [u8; 128],
+}
+
+// Model catalogs commonly contain short ASCII labels. Preserve the full
+// Unicode fold for other labels without allocating for every common match.
+fn folded_contains(text: &str, needle: &str, ascii: &mut [u8]) -> bool {
+    if text.len() <= ascii.len() && text.is_ascii() {
+        if !needle.is_ascii() {
+            return false;
+        }
+        let buf = &mut ascii[..text.len()];
+        buf.copy_from_slice(text.as_bytes());
+        buf.make_ascii_lowercase();
+        let needle = needle.as_bytes();
+        if needle.is_empty() {
+            return true;
+        }
+        buf.windows(needle.len()).any(|candidate| candidate == needle)
+    } else {
+        text.to_lowercase().contains(needle)
+    }
 }
 
 impl<'a> ModelFilter<'a> {
@@ -94,6 +117,9 @@ impl<'a> ModelFilter<'a> {
             needle: query.trim().to_lowercase(),
             group: None,
             group_matches: false,
+            cached_groups: [None; 8],
+            next_group: 0,
+            ascii: [0; 128],
         }
     }
 
@@ -101,14 +127,55 @@ impl<'a> ModelFilter<'a> {
         if self.needle.is_empty() {
             return true;
         }
-        // Provider labels repeat across their models. Fold that label just
-        // once per group, and skip name folding if the provider matches.
+        // Preserve the adjacent-group fast path, but catalogs can alternate
+        // providers. Reuse a few recent results for this pass without owning
+        // the strings or growing storage with the catalog.
         if self.group != group {
             self.group = group;
-            self.group_matches =
-                group.is_some_and(|group| group.to_lowercase().contains(&self.needle));
+            self.group_matches = group.is_some_and(|group| {
+                if let Some((_, matches)) = self.cached_groups.iter().flatten()
+                    .find(|(cached, _)| *cached == group)
+                {
+                    return *matches;
+                }
+                let matches = folded_contains(group, &self.needle, &mut self.ascii);
+                self.cached_groups[self.next_group] = Some((group, matches));
+                self.next_group = (self.next_group + 1) % self.cached_groups.len();
+                matches
+            });
         }
-        self.group_matches || name.to_lowercase().contains(&self.needle)
+        self.group_matches || folded_contains(name, &self.needle, &mut self.ascii)
+    }
+}
+
+#[cfg(test)]
+mod model_filter_tests {
+    use super::ModelFilter;
+
+    #[test]
+    fn interleaved_provider_labels_do_not_change_model_search_results() {
+        let mut search = ModelFilter::new("  тЕсТ ");
+        let provider = "Тестовый провайдер".to_string();
+        let same_provider = provider.clone();
+        for group in [provider.as_str(), same_provider.as_str()] {
+            assert!(search.includes("ASCII model", Some(group)));
+            assert!(!search.includes("ASCII model", Some("Другой провайдер")));
+            assert!(search.includes("Это тест", Some("Другой провайдер")));
+        }
+    }
+
+    #[test]
+    fn model_search_keeps_unicode_and_group_match_semantics() {
+        let mut search = ModelFilter::new("  тЕсТ ");
+        assert!(search.includes("ASCII model", Some("Тестовый провайдер")));
+        assert!(search.includes("Another model", Some("Тестовый провайдер")));
+        assert!(!search.includes("OpenAI", Some("Other")));
+        assert!(search.includes("Это тест", Some("Other")));
+
+        let mut search = ModelFilter::new("REVIEW");
+        assert!(search.includes("GPT Preview", None));
+        assert!(search.includes(&format!("{} Preview", "A".repeat(200)), None));
+        assert!(!search.includes("GPT Stable", None));
     }
 }
 
@@ -122,7 +189,7 @@ fn fit_popup_height(
     safe_top: Pixels,
     keyboard_inset: Pixels,
     header: bool,
-) -> (Pixels, Pixels, Pixels) {
+) -> (Pixels, Pixels, Pixels, f32) {
     let safe_top = safe_top.min(height);
     let keyboard_inset = keyboard_inset.min(height - safe_top);
     let room = height - safe_top - keyboard_inset;
@@ -148,7 +215,16 @@ fn fit_popup_height(
             anchor_bottom.max(bottom_floor).min(bottom_floor + slack),
         )
     };
-    (top, bottom, (height - top - bottom).max(px(0.)))
+    // The fitted panel may fill all usable space. Slide only if the
+    // entrance offset fits inside the margin on the side it moves toward.
+    let travel = if header && pad_bottom >= px(6.) {
+        6.
+    } else if !header && pad_top >= px(6.) {
+        -6.
+    } else {
+        0.
+    };
+    (top, bottom, (height - top - bottom).max(px(0.)), travel)
 }
 
 impl Chat {
@@ -198,24 +274,25 @@ impl Chat {
             .text_size(px(14. * scale))
             .line_height(px(20. * scale))
             .gap(px(5.));
-        let label = match id {
+        let label: SharedString = match id {
             Widget::Model => {
                 if self.thread.deferred.is_some() {
                     body = body.text_color(rgb(BLUE));
                 }
-                self.thread.caption()
+                self.thread.caption().into()
             }
             Widget::Usage => {
                 body = body.child(icon("chart-column", 15. * scale, QUIET));
                 if compact {
                     return body;
                 }
-                "Объём".to_owned()
+                "Объём".into()
             }
             Widget::Speed => turn
                 .and_then(|t| t.tps)
                 .map(|rate| format!("{rate:.0} TPS"))
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into(),
         };
         body.child(div().min_w_0().truncate().child(label))
     }
@@ -400,24 +477,26 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         // The index belongs to the view that drew the row, never its successor.
-        if view != self.options_view()
+        // An in-flight read needn't swallow a tap: record its choice by value.
+        // apply_deferred waits for the read and options() revalidates the value.
+        // A dismissed sheet can still have an event in flight even
+        // though the active chat and catalog revision are unchanged.
+        let surface = match id {
+            "model" => Panel::ModelList,
+            "reasoning_effort" => Panel::Models,
+            _ => return,
+        };
+        if self.panel != Some(surface)
+            || view != self.options_view()
             || self.pending
-            || self.loading
             || (!self.ready && !self.demo)
         {
             return;
         }
-        let Some(field) = self.thread.settings.iter_mut().find(|f| f.id == id) else {
+        if !self.thread.choose_at(id, i, self.demo) {
             return;
-        };
-        let Some(choice) = field.options.get(i) else {
-            return;
-        };
-        if self.demo {
-            field.value = choice.value.clone();
-        } else {
-            let value = choice.value.clone();
-            self.thread.choose(id, &value);
+        }
+        if !self.demo {
             self.apply_deferred(w, cx);
         }
         if id == "model" {
@@ -529,6 +608,7 @@ impl Chat {
     }
     fn model_list(&self, w: &Window, cx: &Context<Self>) -> Div {
         let view = self.options_view();
+        let visit = self.visit;
         let header = row()
             .flex_none()
             .child(
@@ -557,10 +637,15 @@ impl Chat {
                     .child(
                         button("filter", "Поиск Model")
                             .child(icon("search", 16., QUIET))
-                            .on_click(cx.listener(|chat, _, w, cx| {
-                                chat.show_search = true;
-                                chat.focus.focus(w, cx);
-                                cx.notify();
+                            .on_click(cx.listener(move |chat, _, w, cx| {
+                                if chat.visit == visit
+                                    && chat.panel == Some(Panel::ModelList)
+                                    && !chat.show_search
+                                {
+                                    chat.show_search = true;
+                                    chat.focus.focus(w, cx);
+                                    cx.notify();
+                                }
                             })),
                     )
                 }
@@ -665,7 +750,8 @@ impl Chat {
         let left = (anchor.center().x - width * 0.5)
             .min(size.width - safe.right - width - px(8.))
             .max(safe.left + px(8.));
-        let (top, bottom, limit) = fit_popup_height(anchor, size.height, safe.top, inset, header);
+        let (top, bottom, limit, travel) =
+            fit_popup_height(anchor, size.height, safe.top, inset, header);
         let body = match panel {
             Panel::Models => self.model_menu(cx),
             Panel::ModelList => self.model_list(w, cx),
@@ -716,12 +802,7 @@ impl Chat {
                     .occlude()
                     .on_click(cx.listener(|chat, _, w, cx| chat.dismiss(w, cx))),
             )
-            .child(motion::enter(
-                "show-popup",
-                popup,
-                if header { 6. } else { -6. },
-                cx,
-            ))
+            .child(motion::enter("show-popup", popup, travel, cx))
             .into_any_element()
     }
 }

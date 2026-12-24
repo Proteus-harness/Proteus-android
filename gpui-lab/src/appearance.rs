@@ -61,6 +61,30 @@ impl Appearance {
             return Self::default();
         };
         if let Some(o) = value.as_object_mut() {
+            // Keep a damaged or differently typed scalar from resetting other
+            // preferences. Leave correctly typed values and migrations alone.
+            o.retain(|key, value| match key.as_str() {
+                "corners" | "scale" => value.is_number(),
+                "text_size" => u8::deserialize(&*value).is_ok(),
+                "compact_tools" | "autoscroll" | "show_time" | "show_tps" | "show_model"
+                | "show_input" | "show_output" | "show_cache" | "show_tokens" => value.is_boolean(),
+                // Drop an unsupported widget layout before applying legacy
+                // defaults, not the independent appearance preferences.
+                "widgets" => Layout::deserialize(&*value).is_ok(),
+                _ => true,
+            });
+            // An older client may read preferences saved by a newer one.
+            // Ignore just the unsupported presentation field, not the
+            // user's entire appearance. Legacy animation migration below
+            // can still supply the mode if the stored name is unknown.
+            if o.get("motion").is_some_and(|v| Motion::deserialize(v).is_err()) {
+                o.remove("motion");
+            }
+            if o.get("order")
+                .is_some_and(|v| <[TurnField; 6]>::deserialize(v).is_err())
+            {
+                o.remove("order");
+            }
             if o.remove("animations").and_then(|v| v.as_bool()) == Some(false) {
                 o.entry("motion").or_insert("off".into());
             }
@@ -80,7 +104,9 @@ impl Appearance {
                 o.insert("widgets".into(), serde_json::to_value(layout).unwrap());
             }
         }
-        let mut v: Self = serde_json::from_value(value).unwrap_or_default();
+        let Ok(mut v) = serde_json::from_value::<Self>(value) else {
+            return Self::default();
+        };
         if !TurnField::DEFAULT
             .iter()
             .all(|field| v.order.contains(field))
@@ -88,7 +114,20 @@ impl Appearance {
             v.order = TurnField::DEFAULT;
         }
         if !v.widgets.valid() {
+            let saved = v.widgets;
             v.widgets = Layout::default();
+            for placement in &mut v.widgets.0 {
+                let mut matching = saved.0.iter().filter(|p| p.widget == placement.widget);
+                if let Some(unique) = matching.next()
+                    && matching.next().is_none()
+                {
+                    *placement = *unique;
+                } else if placement.widget == Widget::Speed {
+                    // Only a unique placement can override the legacy
+                    // speed visibility when recovering a malformed array.
+                    placement.visible = v.show_tps;
+                }
+            }
         }
         v.text_size = v.text_size.clamp(12, 22);
         v.corners = v.corners.round().clamp(0., 32.);
@@ -172,6 +211,132 @@ mod tests {
             v.motion
         );
     }
+    #[test]
+    fn unsupported_widget_layout_keeps_unrelated_preferences() {
+        let mut saved = serde_json::to_value(Appearance {
+            motion: Motion::Off,
+            corners: 7.,
+            autoscroll: false,
+            show_tps: false,
+            ..Appearance::default()
+        })
+        .unwrap();
+        // A newer client saved a placement this version does not understand.
+        saved["widgets"][0]["widget"] = "latency".into();
+        let loaded = Appearance::load(&saved.to_string());
+        // An unreadable layout uses the same legacy Speed migration as a missing one.
+        let mut expected = Layout::default();
+        expected.0.iter_mut().find(|p| p.widget == Widget::Speed).unwrap().visible = false;
+        assert_eq!(loaded.widgets, expected);
+        assert_eq!(loaded.motion, Motion::Off);
+        assert_eq!(loaded.corners, 7.);
+        assert!(!loaded.autoscroll && !loaded.show_tps);
+    }
+
+    #[test]
+    fn unavailable_motion_mode_keeps_the_rest_of_the_saved_appearance() {
+        let loaded = Appearance::load(
+            r#"{"motion":"system","animations":false,"corners":7,"text_size":20,
+                "autoscroll":false,"order":["model","time","cache","tps","input","output"]}"#,
+        );
+        assert_eq!(loaded.motion, Motion::Off);
+        assert_eq!(loaded.corners, 7.);
+        assert_eq!(loaded.text_size, 20);
+        assert!(!loaded.autoscroll);
+        assert_eq!(loaded.order[0], TurnField::Model);
+    }
+
+    #[test]
+    fn unavailable_caption_field_only_resets_caption_order() {
+        for order in [
+            r#"["latency","model","time","tps","cache","input"]"#,
+            r#"["time","model"]"#,
+        ] {
+            let loaded = Appearance::load(&format!(
+                r#"{{"motion":"reduced","scale":1.2,"show_output":true,"order":{order}}}"#
+            ));
+            assert_eq!(loaded.order, TurnField::DEFAULT);
+            assert_eq!(loaded.motion, Motion::Reduced);
+            assert_eq!(loaded.scale, 1.2);
+            assert!(loaded.show_output);
+        }
+    }
+    #[test]
+    fn malformed_saved_scalar_does_not_discard_other_preferences() {
+        for malformed in [
+            r#""text_size":"large""#,
+            r#""text_size":500"#,
+            r#""scale":null"#,
+            r#""compact_tools":"false""#,
+            r#""show_tokens":"legacy""#,
+        ] {
+            let loaded = Appearance::load(&format!(
+                r#"{{"motion":"reduced","corners":8,"autoscroll":false,
+                    "show_time":false,{malformed}}}"#,
+            ));
+            assert_eq!(loaded.motion, Motion::Reduced, "{malformed}");
+            assert_eq!(loaded.corners, 8.);
+            assert!(!loaded.autoscroll && !loaded.show_time);
+            assert!(loaded.compact_tools);
+            assert_eq!(loaded.text_size, 16);
+            assert_eq!(loaded.scale, 1.);
+            assert!(!loaded.show_input && !loaded.show_output);
+        }
+    }
+
+    #[test]
+    fn unsupported_widget_layout_does_not_discard_appearance_preferences() {
+        for widgets in [
+            "null",
+            "[]",
+            r#"[{"widget":"model","lane":"new_lane","end":false,
+                "visible":true,"pinned":false}]"#,
+        ] {
+            let loaded = Appearance::load(&format!(
+                r#"{{"motion":"reduced","corners":8,"autoscroll":false,
+                    "show_tps":false,"show_output":true,"widgets":{widgets}}}"#,
+            ));
+            assert_eq!(loaded.motion, Motion::Reduced, "{widgets}");
+            assert_eq!(loaded.corners, 8.);
+            assert!(!loaded.autoscroll);
+            assert!(loaded.show_output);
+            assert!(loaded.widgets.valid());
+            assert!(!loaded.widgets.entry(Widget::Speed).visible);
+        }
+    }
+
+    #[test]
+    fn duplicate_widget_repairs_only_ambiguous_and_missing_placements() {
+        use crate::layout::Lane;
+        let mut saved = Appearance {
+            show_tps: false,
+            ..Appearance::default()
+        };
+        saved.widgets.place(Widget::Model, Lane::Header, true, None);
+        let model = saved.widgets.entry(Widget::Model);
+        let usage = saved.widgets.entry(Widget::Usage);
+        let pinned_usage = crate::layout::Placement { pinned: true, ..usage };
+        saved.widgets.0 = [usage, model, pinned_usage];
+
+        let loaded = Appearance::load(&serde_json::to_string(&saved).unwrap());
+        assert!(loaded.widgets.valid());
+        assert_eq!(loaded.widgets.entry(Widget::Model), model);
+        assert_eq!(loaded.widgets.entry(Widget::Usage), Layout::default().entry(Widget::Usage));
+        assert!(!loaded.widgets.entry(Widget::Speed).visible);
+
+        // A unique explicit placement still overrides the independent
+        // caption setting, even when two other widget slots need repair.
+        let speed = crate::layout::Placement {
+            widget: Widget::Speed,
+            ..usage
+        };
+        saved.widgets.0 = [usage, speed, pinned_usage];
+        let loaded = Appearance::load(&serde_json::to_string(&saved).unwrap());
+        assert!(loaded.widgets.valid());
+        assert_eq!(loaded.widgets.entry(Widget::Speed), speed);
+        assert!(!loaded.show_tps);
+    }
+
     fn info() -> TurnInfo {
         TurnInfo {
             tps: Some(1.25),
@@ -234,8 +399,9 @@ fn widget_choice_and_independent_stamp_survive_restart() {
     assert_eq!(copy.widgets, v.widgets);
     assert!(copy.widgets.entry(Widget::Speed).visible && !copy.show_tps);
     v.widgets.0[1] = v.widgets.0[0];
-    assert_eq!(
-        Appearance::load(&serde_json::to_string(&v).unwrap()).widgets,
-        Layout::default()
-    );
+    let repaired = Appearance::load(&serde_json::to_string(&v).unwrap());
+    assert!(repaired.widgets.valid());
+    assert_eq!(repaired.widgets.entry(Widget::Model), v.widgets.entry(Widget::Model));
+    assert_eq!(repaired.widgets.entry(Widget::Usage), Layout::default().entry(Widget::Usage));
+    assert!(!repaired.widgets.entry(Widget::Speed).visible);
 }

@@ -5,7 +5,7 @@ from stat import S_IMODE
 import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 
 target = sys.argv[1]
@@ -27,45 +27,95 @@ patches = {}
 
 
 def publish_changed(parent, files):
-    with TemporaryDirectory(prefix=".metadata-", dir=parent) as directory:
+    staging = Path(mkdtemp(prefix=".metadata-", dir=parent))
+    preserve = False
+    try:
+        previous = staging / "previous"
+        previous.mkdir()
         changes = []
         for name, text in files:
             path = parent / name
             existing = path.exists()
             if existing and path.read_text() == text:
                 continue
-            staged = Path(directory) / name
+            staged = staging / name
             staged.write_text(text)
+            backup = previous / name if existing or path.is_symlink() else None
+            if backup is not None:
+                shutil.copy2(path, backup, follow_symlinks=False)
             if existing:
                 staged.chmod(S_IMODE(path.stat().st_mode))
-            changes.append((staged, path))
-        # Finish both writes before replacing either existing file.
-        for staged, path in changes:
-            staged.replace(path)
+            changes.append((staged, path, backup))
+        # Stage both files first, and keep the previous coherent pair when
+        # a later replacement fails under the ABI's normal build lock.
+        applied = []
+        try:
+            for staged, path, backup in changes:
+                staged.replace(path)
+                applied.append((path, backup))
+        except OSError:
+            for path, backup in reversed(applied):
+                try:
+                    if backup is None:
+                        path.unlink()
+                    else:
+                        backup.replace(path)
+                except OSError as error:
+                    preserve = True
+                    raise RuntimeError(f"Previous overlay metadata preserved at {previous}") from error
+            raise
+    finally:
+        if not preserve:
+            shutil.rmtree(staging)
 
 
 def refresh_source(source, dest, edited, identity):
     marker = dest.with_name(f'.{dest.name}.proteus-source')
+    manifest = dest / 'Cargo.toml'
+    # The marker and edited sources can survive a partially cleaned build.
+    # Reuse a generation only if Cargo can still load its original manifest.
     if (marker.is_file() and marker.read_text() == identity
+            and manifest.is_file() and manifest.read_bytes() == (source / manifest.name).read_bytes()
             and all((dest / path).is_file() and (dest / path).read_text() == code
                     for path, code in edited.items())):
         return
     # Complete every transform before retiring the old source generation.
     # An overlay would retain files deleted by a new upstream or patch set.
-    with TemporaryDirectory(prefix=f'.{dest.name}-', dir=dest.parent) as temporary:
-        staged = Path(temporary) / 'source'
-        stamp = Path(temporary) / 'source-id'
+    temporary = Path(mkdtemp(prefix=f'.{dest.name}-', dir=dest.parent))
+    staged = temporary / 'source'
+    stamp = temporary / 'source-id'
+    previous = temporary / 'previous'
+    published = False
+    try:
         # This is a Cargo path dependency: do not inherit old cache mtimes.
         shutil.copytree(source, staged, copy_function=shutil.copy,
                         ignore=shutil.ignore_patterns('.git', 'target'))
         for path, code in edited.items():
             (staged / path).write_text(code)
         stamp.write_text(identity)
-        marker.unlink(missing_ok=True)
         if dest.exists():
-            shutil.rmtree(dest)
-        staged.replace(dest)
-        stamp.replace(marker)
+            if dest.is_symlink() or not dest.is_dir():
+                raise ValueError(f'Expected an overlay directory: {dest}')
+            dest.replace(previous)
+        try:
+            staged.replace(dest)
+            try:
+                stamp.replace(marker)
+            except OSError:
+                dest.replace(staged)
+                raise
+        except OSError:
+            if previous.exists():
+                try:
+                    previous.replace(dest)
+                except OSError as error:
+                    raise RuntimeError(f'Previous overlay preserved at {previous}') from error
+            raise
+        published = True
+    finally:
+        # If the rollback itself failed, do not remove the last good copy.
+        if published or not previous.exists():
+            shutil.rmtree(temporary)
 
 
 def patch(name, version, files):

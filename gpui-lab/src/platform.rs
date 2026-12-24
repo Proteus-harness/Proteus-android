@@ -113,7 +113,7 @@ impl Platform {
         let (tx, rx) = async_channel::bounded(1);
         let token = getrandom::u64().map_err(|_| Failure::Storage)? as i64;
         *PICK.lock().unwrap() = Some((token, tx));
-        self.access(|env, activity| {
+        if let Err(error) = self.access(|env, activity| {
             env.call_method(
                 activity,
                 jni_str!("pick"),
@@ -121,7 +121,13 @@ impl Platform {
                 &[JValue::Int(kind), JValue::Long(token)],
             )?;
             Ok(())
-        })?;
+        }) {
+            // A launch that throws cannot hand ownership to Android.
+            // Retire only this request; a newer launch may already own the slot.
+            let retired = PICK.lock().unwrap().take_if(|(id, _)| *id == token);
+            drop(retired);
+            return Err(error);
+        }
         Ok(rx)
     }
 }

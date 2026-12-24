@@ -38,15 +38,25 @@ def main():
     for pkg in packages:
         ident = pkg['name'] + '-' + pkg['version']
         folder = Path(pkg['manifest_path']).parent
-        name = f"{ident} ({pkg['license']})"
+        license = pkg["license"]
+        declared = pkg.get("license_file")
+        license_label = license or ("license file" if declared else "unspecified license")
+        name = f"{ident} ({license_label})"
         notices = sorted(f for f in folder.iterdir() if f.is_file() and f != Path(__file__).resolve() and
                          f.name.lower().startswith(('license', 'licence', 'copying', 'notice')))
+        # Cargo's license-file can have any name and can coexist with a
+        # conventional NOTICE. Keep it inside its package directory.
+        if declared:
+            explicit = (folder / declared).resolve()
+            if (explicit.is_relative_to(folder.resolve()) and explicit.is_file()
+                    and not any(path.resolve() == explicit for path in notices)):
+                notices.append(explicit)
         if notices:
             for path in notices:
                 terms[path.read_text()].append(name + ' / ' + path.name)
         elif ident in MIT:
             terms[mit.replace('Copyright (c) 2026 Anomaly', MIT[ident])].append(name)
-        elif 'Apache-2.0' in pkg['license']:
+        elif license and 'Apache-2.0' in license:
             terms[Path('../LICENSE-APACHE').read_text()].append(name)
         elif pkg['name'] == 'proteus-gpui-lab':
             terms[Path('../LICENSE-GPL').read_text()].append(name)
