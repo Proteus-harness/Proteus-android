@@ -6,6 +6,7 @@ pub(super) const RED: u32 = 0xf68682;
 pub(super) const BLUE: u32 = LINK;
 pub(super) fn icon(name: &str, size: f32, color: u32) -> Svg {
     let source = match name {
+        "archive" => include_bytes!("../../assets/archive.svg").as_slice(),
         "arrow-down" => include_bytes!("../../assets/arrow-down.svg").as_slice(),
         "arrow-up" => include_bytes!("../../assets/arrow-up.svg").as_slice(),
         "chart-column" => include_bytes!("../../assets/chart-column.svg").as_slice(),

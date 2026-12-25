@@ -15,14 +15,29 @@ LOCK = OUTPUT / "desktop.json"
 SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
            "src/ui/shared.rs", "src/turn_caption.rs", "crates/remote/src/wire.rs",
            "src/ui/motion/reveal.rs", "src/ui/motion/transition.rs",
+           "src/ui/chat/spacing.rs", "src/ui/wheel/fades/geometry.rs",
            "vendor/gpui-component/src/theme/contrast.rs")
 
 # Extract only the GPUI-only portions of files whose other items require
 # Desktop's window manager or gpui-component. Keep the original text and
 # record the exact revision and hash, just as for whole shared files.
 PARTS = {
+    "scroll_fades.rs": ("src/ui/wheel/fades.rs", [
+        ("pub(in crate::ui) const PANEL", "/// Preserve the child's own layout ID.")]),
+    "bottom_fade.rs": ("src/ui/fade.rs", [
+        ("/// A cut multi-line preview", "/// A label clipped at its right edge")]),
+    "preview_reveal.rs": ("src/ui/motion/disclosure.rs", [
+        ("fn preview_with_progress<", "/// Whether `toggled` is animating")]),
+    "tool_format.rs": ("src/ui/format.rs", [
+        ("/// The first lines of `text`", "const PREVIEW_LINES:"),
+        ("/// Russian noun form.", "pub(super) fn plural(")]),
+    "tool_preview.rs": ("src/ui/chat/tool_row.rs", [
+        ("/// Lines of a long block", "/// Expanded output needs"),
+        ("fn more_label(hidden:", "pub(super) fn full_reveal_key")]),
     "grid_template.rs": ("vendor/gpui-fast/src/style.rs", [
         ("/// A simplified representation of the grid-template-* value", "/// The CSS styling")]),
+    "strength.rs": ("src/ui/motion/shimmer.rs", [
+        ("pub(in crate::ui) fn strength(", "    pub(in crate::ui) fn new(")]),
     "caption_runs.rs": ("src/ui/motion/shimmer.rs", [
         ("fn caption_runs(", "#[cfg(test)]")]),
     "stepper.rs": ("src/ui/extensions/declarative/steps.rs", [

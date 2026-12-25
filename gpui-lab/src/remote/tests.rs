@@ -413,6 +413,8 @@ fn desktop_interop() {
         };
         assert_eq!(page.messages.len(), n);
         if n > 1 {
+            assert!(page.messages[0].outside_context);
+            assert!(!page.messages[1].outside_context);
             c = page.older.unwrap()
         } else {
             assert_eq!(page.messages[0].text, "Начало чата")
@@ -442,8 +444,10 @@ fn desktop_interop() {
     until(|s| s.requests.is_empty() && s.run_id.is_some());
     act(Send("Далее".into(), None));
     let active = until(|s| s.messages.len() == 3);
+    assert!(!active.messages[1].outside_context);
     act(Cancel(active.run_id.unwrap()));
     let done = until(|s| s.run_id.is_none());
+    assert!(done.messages[1].outside_context);
     assert_eq!(done.messages[1].turn.as_ref().unwrap().tps, Some(24.8));
     assert_eq!(
         done.messages[1].turn.as_ref().unwrap().cached_input_tokens,

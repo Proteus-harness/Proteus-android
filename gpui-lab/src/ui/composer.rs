@@ -202,11 +202,18 @@ impl Chat {
             .when(empty, |d| d.text_color(rgb(QUIET)))
             .child(
                 div()
-                    .id(("draft-scroll", target as usize))
-                    .track_scroll(self.active_field_scroll())
-                    .overflow_y_scroll()
-                    .max_h(px(if matches!(target, InputTarget::Search) { 24. } else { 90. }))
-                    .child(editor),
+                    .relative()
+                    .child(
+                        div()
+                            .id(("draft-scroll", target as usize))
+                            .track_scroll(self.active_field_scroll())
+                            .overflow_y_scroll()
+                            .max_h(px(if matches!(target, InputTarget::Search) { 24. } else { 90. }))
+                            .child(editor),
+                    )
+                    .when(target == InputTarget::Chat, |frame| {
+                        frame.child(fades::editor(self.active_field_scroll().clone()))
+                    }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
                 if !this.owns_editor(visit, target, click_question.as_ref()) {
@@ -324,9 +331,15 @@ impl Chat {
             .relative()
             .min_h(px(40.))
             .child(self.lane_bounds(Lane::Dock))
-            .children(self.badges(Lane::Dock, false, turn, cx))
-            .child(div().flex_1())
-            .children(self.badges(Lane::Dock, true, turn, cx))
+            // A new metric must not push the whole chat up a second line.
+            // Allow the model title to shrink; only an explicit action below
+            // the strip takes another row.
+            .child(
+                row().w_full().min_w_0().gap_1()
+                    .children(self.badges(Lane::Dock, false, turn, cx))
+                    .child(div().flex_1())
+                    .children(self.badges(Lane::Dock, true, turn, cx)),
+            )
             .when_some(action, |d, a| {
                 d.child(row().w_full().justify_end().child(a))
             });

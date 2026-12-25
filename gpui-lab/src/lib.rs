@@ -10,6 +10,14 @@ mod history;
 #[cfg(any(test, target_os = "android"))]
 mod layout;
 #[cfg(any(test, target_os = "android"))]
+#[path = "../../branding/spacing.rs"]
+mod spacing;
+#[cfg(any(test, target_os = "android"))]
+#[path = "../../branding/geometry.rs"]
+mod geometry;
+#[cfg(any(test, target_os = "android"))]
+mod tool_preview;
+#[cfg(any(test, target_os = "android"))]
 mod markup;
 #[cfg(target_os = "android")]
 mod platform;

@@ -1,6 +1,7 @@
 //! Mobile chrome over the same GPUI chat surfaces and data as Desktop.
 mod components;
 mod composer;
+mod fades;
 mod link;
 mod motion;
 mod panels;

@@ -1,7 +1,7 @@
 {
   "chat":"local-example", "title":"Проверь, как работает история на телефоне", "messages":[
     {"id":"question","role":"user","text":"Проверь, как работает история на телефоне","streaming":false},
-    {"id":"history","role":"tool","tool_name":"shell","tool_status":"completed","tool_layout":{"chain":"preview"},"text":"cargo test history\n\ntest result: ok","streaming":false},
+    {"id":"history","outside_context":true,"role":"tool","tool_name":"shell","tool_status":"completed","tool_layout":{"chain":"preview"},"text":"cargo test history\n\nrunning 14 tests\ntest history::prepend ... ok\ntest history::scroll ... ok\ntest history::retry ... ok\ntest history::first_row ... ok\ntest history::list ... ok\ntest history::wrap ... ok\ntest history::copy ... ok\ntest history::stream ... ok\ntest history::restore ... ok\ntest history::append ... ok\ntest history::older ... ok\ntest history::release ... ok\ntest history::prefix ... ok\ntest history::jump ... ok\n\ntest result: ok. 14 passed","streaming":false},
     {"id":"sessions","role":"tool","tool_name":"shell","tool_status":"completed","tool_layout":{"chain":"preview"},"text":"cargo test session\n\ntest result: ok","streaming":false},
     {"id":"answer","role":"assistant","text":"Готово. Проверил загрузку истории и переключение между чатами.\n\n- Старые сообщения подгружаются страницами.\n- Черновики сохраняются отдельно для каждого чата.\n\nНа телефоне можно продолжать работу с того же места.","streaming":false,"turn":{"tps":264.0,"model":"gpt-6.3-astra","input_tokens":126274,"output_tokens":456,"cached_input_tokens":120000}}
   ],"requests":[],"truncated":false

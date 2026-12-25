@@ -255,7 +255,7 @@ impl Chat {
         match p.widget {
             Widget::Model => true,
             Widget::Usage => turn.is_some_and(|t| {
-                t.input_tokens.is_some() || t.output_tokens.is_some() || !t.model.is_empty()
+                t.input_tokens.is_some() || t.output_tokens.is_some()
             }),
             Widget::Speed => turn.and_then(|t| t.tps).is_some(),
         }
@@ -286,7 +286,15 @@ impl Chat {
                 if compact {
                     return body;
                 }
-                "Объём".into()
+                // Last turn, not window occupancy. The popup has the exact
+                // input/cache/output breakdown. Avoid a static title taking
+                // space alongside the model and speed on a small screen.
+                let (direction, count) = match turn {
+                    Some(wire::TurnInfo { output_tokens: Some(n), .. }) => ("↑", n),
+                    Some(wire::TurnInfo { input_tokens: Some(n), .. }) => ("↓", n),
+                    _ => return body,
+                };
+                format!("{direction}{count}").into()
             }
             Widget::Speed => turn
                 .and_then(|t| t.tps)
@@ -719,15 +727,14 @@ impl Chat {
                     body = body.child(row().justify_between().child(label).child(n.to_string()));
                 }
             }
-            if let Some(hit) = t
-                .cached_input_tokens
-                .zip(t.input_tokens)
-                .and_then(|(c, n)| turn_caption::cache_hit(c, n))
-            {
-                body = body.child(hit);
-            }
-            if let Some(tps) = t.tps {
-                body = body.child(turn_caption::speed(tps));
+            for field in [turn_caption::TurnField::Cache, turn_caption::TurnField::Tps] {
+                let value = turn_caption::Caption {
+                    time: None, tps: t.tps, input: t.input_tokens,
+                    cached: t.cached_input_tokens, output: t.output_tokens,
+                }.render(turn_caption::TurnField::DEFAULT, |f| f == field, |_| {}).0;
+                if !value.is_empty() {
+                    body = body.child(value);
+                }
             }
         }
         body

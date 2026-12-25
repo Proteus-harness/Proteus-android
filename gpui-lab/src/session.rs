@@ -184,6 +184,15 @@ impl Thread {
                 .zip(self.rows.get(self.start))
                 .is_some_and(|(a, b)| a.id == b.id && a.prefix == b.prefix && a.text == b.text);
         }
+        // A replacement can reuse the cursor while moving a live row back
+        // into the archived range. Never splice across an overlapping ID:
+        // a repeated row would also give two GPUI elements the same key.
+        if keep && self.start > 0 && !self.rows.range(self.start..).map(|m| &m.id)
+            .eq(state.messages.iter().map(|m| &m.id))
+        {
+            let incoming: HashSet<_> = state.messages.iter().map(|m| m.id.as_str()).collect();
+            keep = !self.duplicates_archived_rows(&incoming);
+        }
         let messages = std::mem::take(&mut state.messages);
         // Both markers belong to this live snapshot. Keep the activity
         // marker relative to the live tail so prepending history or
@@ -226,10 +235,10 @@ impl Thread {
             // a retired, potentially much larger display history.
             self.rows = messages.into();
         }
-        // A displayed tool can own at most one row key and one group key.
+        // Row, group and the two independent subject/result disclosures.
         // Keep modest slack so rolling live snapshots need not sweep on
         // every token, but cannot accumulate retired keys indefinitely.
-        let disclosures_budget = self.rows.len().saturating_mul(2).saturating_add(32);
+        let disclosures_budget = self.rows.len().saturating_mul(4).saturating_add(32);
         if self.open.len() > disclosures_budget {
             self.retain_visible_tool_disclosures();
         }
@@ -332,12 +341,14 @@ impl Thread {
     }
     fn duplicates_retained_rows(&mut self, ids: &HashSet<&str>) -> bool {
         let has_id = |m: &Message| ids.contains(m.id.as_str());
+        self.rows.range(self.start..).any(has_id) || self.duplicates_archived_rows(ids)
+    }
+
+    fn duplicates_archived_rows(&mut self, ids: &HashSet<&str>) -> bool {
+        let has_id = |m: &Message| ids.contains(m.id.as_str());
         const MIN_ARCHIVED_ROWS: usize = 512;
         if self.start < MIN_ARCHIVED_ROWS {
-            return self.rows.iter().any(has_id);
-        }
-        if self.rows.range(self.start..).any(has_id) {
-            return true;
+            return self.rows.range(..self.start).any(has_id);
         }
 
         // Archived rows do not change on ordinary live updates. Index only
@@ -550,7 +561,7 @@ impl Thread {
             let chain = key.strip_prefix("chain:");
             if !self.rows.iter().any(|row| {
                 matches!(row.role, Role::Tool)
-                    && (row.id == *key || chain == Some(tool_chain(row)))
+                    && (row.id == disclosure_owner(key) || chain == Some(tool_chain(row)))
             }) {
                 self.open.clear();
                 self.open.shrink_to_fit();
@@ -565,7 +576,7 @@ impl Thread {
         }
         let before = self.open.len();
         self.open.retain(|key| {
-            tools.contains(key.as_str())
+            tools.contains(disclosure_owner(key))
                 || key.strip_prefix("chain:").is_some_and(|id| groups.contains(id))
         });
         if self.open.len() < before {
@@ -952,6 +963,10 @@ impl Thread {
     }
 }
 
+fn disclosure_owner(key: &str) -> &str {
+    key.strip_prefix("subject:").or_else(|| key.strip_prefix("output:")).unwrap_or(key)
+}
+
 pub(crate) fn tool_chain(first: &Message) -> &str {
     first
         .tool_layout
@@ -981,23 +996,32 @@ impl ToolStatus {
             _ => Self::Done,
         }
     }
+}
 
-    pub(crate) fn for_group<'a>(rows: impl Iterator<Item = &'a Message>) -> Self {
-        let mut status = Self::Done;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolGroup {
+    pub status: ToolStatus,
+    pub excluded: usize,
+}
+
+impl ToolGroup {
+    fn collect<'a>(rows: impl Iterator<Item = &'a Message>) -> Self {
+        Self::default().extend(rows)
+    }
+
+    fn extend<'a>(mut self, rows: impl Iterator<Item = &'a Message>) -> Self {
         for row in rows {
-            status = status.max(Self::for_message(row));
-            if status == Self::Failed {
-                break;
-            }
+            self.status = self.status.max(ToolStatus::for_message(row));
+            self.excluded += usize::from(row.outside_context);
         }
-        status
+        self
     }
 }
 
 /// There is at most one tool group crossing the archive boundary. Cache
 /// only its immutable prefix, not one digest for every transcript row.
 #[derive(Default)]
-pub(crate) struct ArchivedToolStatus(std::cell::Cell<Option<(usize, usize, ToolStatus)>>);
+pub(crate) struct ArchivedToolStatus(std::cell::Cell<Option<(usize, usize, ToolGroup)>>);
 
 impl ArchivedToolStatus {
     pub(crate) fn retain_prefix(&self, stable: usize) {
@@ -1006,25 +1030,17 @@ impl ArchivedToolStatus {
         }
     }
 
-    pub(crate) fn status(&self, thread: &Thread, range: std::ops::Range<usize>) -> ToolStatus {
+    pub(crate) fn status(&self, thread: &Thread, range: std::ops::Range<usize>) -> ToolGroup {
         let boundary = thread.retained_history_rows();
         if range.start >= boundary || range.end <= boundary {
-            return ToolStatus::for_group(thread.rows.range(range));
+            return ToolGroup::collect(thread.rows.range(range));
         }
         let (from, previous) = self.0.get()
             .filter(|&(start, end, _)| start == range.start && end <= boundary)
-            .map_or((range.start, ToolStatus::Done), |(_, end, status)| (end, status));
-        let archived = if previous == ToolStatus::Failed {
-            previous
-        } else {
-            previous.max(ToolStatus::for_group(thread.rows.range(from..boundary)))
-        };
+            .map_or((range.start, ToolGroup::default()), |(_, end, status)| (end, status));
+        let archived = previous.extend(thread.rows.range(from..boundary));
         self.0.set(Some((range.start, boundary, archived)));
-        if archived == ToolStatus::Failed {
-            archived
-        } else {
-            archived.max(ToolStatus::for_group(thread.rows.range(boundary..range.end)))
-        }
+        archived.extend(thread.rows.range(boundary..range.end))
     }
 }
 
@@ -1032,7 +1048,7 @@ impl ArchivedToolStatus {
 pub enum Row {
     Earlier,
     Message(usize),
-    Tools(std::ops::Range<usize>, OnceCell<ToolStatus>),
+    Tools(std::ops::Range<usize>, OnceCell<ToolGroup>),
     Activity,
 }
 impl PartialEq for Row {
@@ -1094,6 +1110,7 @@ mod tests {
                     prefix: None,
                     timestamp_ms: None,
                     tool_name: None,
+                    outside_context: false,
                     tool_status: None,
                     tool_layout: Some(ToolLayout {
                         chain: Some("one".into()),
@@ -1618,6 +1635,7 @@ mod tests {
             prefix: None,
             timestamp_ms: None,
             tool_name: None,
+            outside_context: false,
             tool_status: None,
             tool_layout: None,
             turn: None,
@@ -1756,6 +1774,36 @@ mod tests {
         assert!(!thread.thinking());
     }
     #[test]
+    fn same_cursor_replacement_cannot_duplicate_a_retained_line() {
+        let mut t = Thread::default();
+        let mut state = page(301);
+        t.replace(state.clone());
+        let page = ordinary_page(201);
+        let id = page.messages.last().unwrap().id.clone();
+        assert!(t.prepend(cursor(301), page));
+        state.messages[0].id = id.clone();
+        t.replace(state);
+        assert_eq!(t.rows.iter().filter(|m| m.id == id).count(), 1);
+    }
+
+    #[test]
+    fn mixed_chain_counts_exclusions_even_after_a_failure_and_a_refresh() {
+        let mut t = Thread::default();
+        let mut live = page(301);
+        live.messages[0].tool_status = Some("failed".into());
+        live.messages[3].outside_context = true;
+        t.replace(live.clone());
+        let mut archive = ordinary_page(201);
+        archive.messages[9].outside_context = true;
+        assert!(t.prepend(cursor(301), archive));
+        let cache = ArchivedToolStatus::default();
+        assert_eq!(cache.status(&t, 0..t.rows.len()), ToolGroup { status: ToolStatus::Failed, excluded: 2 });
+        live.messages[3].outside_context = false;
+        t.replace(live);
+        assert_eq!(cache.status(&t, 0..t.rows.len()).excluded, 1);
+    }
+
+    #[test]
     fn archived_tool_status_survives_live_flicker_and_resets_with_prefix() {
         let mut thread = Thread::default();
         thread.replace(page(301));
@@ -1769,8 +1817,8 @@ mod tests {
         fn badge(thread: &Thread, memo: &ArchivedToolStatus) -> ToolStatus {
             let range = 0..thread.rows.len();
             let got = memo.status(thread, range.clone());
-            assert_eq!(got, ToolStatus::for_group(thread.rows.range(range)));
-            got
+            assert_eq!(got, ToolGroup::collect(thread.rows.range(range)));
+            got.status
         }
         assert_eq!(badge(&thread, &memo), ToolStatus::Running);
         let mut live = page(301);
@@ -1804,10 +1852,10 @@ mod tests {
         };
         assert_eq!(status.get(), None);
         assert_eq!(
-            *status.get_or_init(|| ToolStatus::for_group(thread.rows.range(range.clone()))),
+            status.get_or_init(|| ToolGroup::collect(thread.rows.range(range.clone()))).status,
             ToolStatus::Failed
         );
-        assert_eq!(status.get(), Some(&ToolStatus::Failed));
+        assert_eq!(status.get().map(|group| group.status), Some(ToolStatus::Failed));
 
         let mut next = page(100);
         next.messages[50].tool_status = Some("pending".into());
@@ -1818,7 +1866,7 @@ mod tests {
         };
         assert_eq!(status.get(), None);
         assert_eq!(
-            *status.get_or_init(|| ToolStatus::for_group(thread.rows.range(range.clone()))),
+            status.get_or_init(|| ToolGroup::collect(thread.rows.range(range.clone()))).status,
             ToolStatus::Running
         );
     }

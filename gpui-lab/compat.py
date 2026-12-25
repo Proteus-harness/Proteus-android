@@ -213,8 +213,94 @@ def flexible_rows(text):
     return text
 
 
-patch('gpui-pre', '0.3.12', {'src/style.rs': grid_template,
-                             'src/styled.rs': grid_defaults, 'src/taffy.rs': flexible_rows})
+def text_layout_engine(text):
+    # Keep the Taffy context private; only replay the original text measurement.
+    needle = 'impl TaffyLayoutEngine {'
+    return replace_once(flexible_rows(text), needle, needle + '''
+    pub(crate) fn remeasure_text(
+        &mut self,
+        node: LayoutId,
+        size: Size<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(context) = self.taffy.get_node_context_mut(node.into()) {
+            (context.measure)(
+                size.map(Some),
+                size.map(AvailableSpace::Definite),
+                window,
+                cx,
+            );
+        }
+    }
+''')
+
+
+def window_layout_engine(text):
+    return replace_once(text, '    layout_engine: Option<TaffyLayoutEngine>,',
+                        '    pub(crate) layout_engine: Option<TaffyLayoutEngine>,')
+
+
+def text_reflow(text):
+    # Desktop gpui-fast/src/fast/text.rs: a wrapped measurement cannot answer
+    # an intrinsic width probe. Keep both upstream truncation guards.
+    text = replace_once(text, '// 2. wrap_width matches (or both are None)',
+                        '// 2. wrap widths match or the same unwrapped lines fit')
+    text = replace_once(text, '&& (wrap_width.is_none() || wrap_width == text_layout.wrap_width)',
+                        '''&& (wrap_width == text_layout.wrap_width
+                        || (wrap_width.is_none()
+                            && text_layout
+                                .lines
+                                .iter()
+                                .all(|line| line.wrap_boundaries.is_empty()))
+                        || (text_layout.wrap_width.is_none()
+                            && wrap_width.is_some_and(|wrap_width| size.width <= wrap_width)))''')
+
+    # Retain the node on the requesting layout, not in its shared measurement.
+    text = replace_once(text, 'pub struct TextLayout(Rc<RefCell<Option<TextLayoutInner>>>);',
+                        'pub struct TextLayout(Rc<RefCell<Option<TextLayoutInner>>>, Cell<Option<LayoutId>>);')
+    needle = 'window.request_measured_layout(Default::default(), {'
+    text = replace_once(text, needle, 'let node = ' + needle)
+    for layout, arg in (('text_layout', 'self'), ('text_layout', 'self.as_ref()'),
+                        ('self.layout', '&self.text')):
+        call = f'{layout}.prepaint(bounds, {arg})'
+        text = replace_once(text, call, f'{layout}.prepaint(bounds, {arg}, _window, _cx)')
+    return replace_once(text, '''        })
+    }
+
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {''', '''        });
+        self.1.set(Some(node));
+        node
+    }
+
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &mut Window, cx: &mut App) {
+        // Flex can place text at a different width without measuring it again.
+        // Replay with the original style and runs before recording the bounds.
+        let width = bounds.size.width;
+        let needs_wrap = width > Pixels::ZERO
+            && self.0.borrow().as_ref().is_some_and(|inner| {
+                inner.truncate_width.is_none()
+                    && inner.wrap_width != Some(width)
+                    && (inner.size.is_some_and(|size| size.width > width.ceil())
+                        || inner
+                            .lines
+                            .iter()
+                            .any(|line| !line.wrap_boundaries.is_empty()))
+                    && (inner.wrap_width.is_some()
+                        || window.text_style().white_space == WhiteSpace::Normal)
+            });
+        if needs_wrap
+            && let Some(node) = self.1.get()
+            && let Some(mut engine) = window.layout_engine.take()
+        {
+            engine.remeasure_text(node, bounds.size, window, cx);
+            window.layout_engine = Some(engine);
+        }''')
+
+
+patch('gpui-pre', '0.3.12', {'src/style.rs': grid_template, 'src/styled.rs': grid_defaults,
+                             'src/taffy.rs': text_layout_engine, 'src/window.rs': window_layout_engine,
+                             'src/elements/text.rs': text_reflow})
 patch('gpui-pre-wgpu', '0.3.12', {'src/cosmic_text_system.rs': file_fonts})
 patch('gpui-mobile', '0.1.0', {'src/android/platform.rs': android_fonts})
 if target == 'x86_64-linux-android':

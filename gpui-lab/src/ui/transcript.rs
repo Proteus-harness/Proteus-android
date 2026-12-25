@@ -4,7 +4,8 @@ use super::{link::HistoryLoad, *};
 use crate::{
     draft::words,
     markup::{self, Block},
-    session::{ToolStatus, tool_chain},
+    session::{ToolGroup, ToolStatus, tool_chain},
+    spacing,
 };
 use std::cell::OnceCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -15,6 +16,10 @@ fn key(id: &str, block: usize) -> usize {
     (id, block).hash(&mut h);
     h.finish() as usize
 }
+mod shimmer {
+    include!("../../../branding/strength.rs");
+}
+use shimmer as Shimmer;
 include!("../../../branding/caption_runs.rs");
 
 // Only the caption is invalidated on a timer; never rebuild the chat or
@@ -295,13 +300,14 @@ type Anchor = Option<SavedAnchor>;
 #[derive(Clone, Copy)]
 enum ToolDisclosure<'a> {
     Group { key: &'a str, member: &'a str },
+    Block { key: &'a str, member: &'a str },
     Row(&'a str),
 }
 
 impl<'a> ToolDisclosure<'a> {
     fn key(self) -> &'a str {
         match self {
-            Self::Group { key, .. } | Self::Row(key) => key,
+            Self::Group { key, .. } | Self::Block { key, .. } | Self::Row(key) => key,
         }
     }
 
@@ -314,6 +320,7 @@ impl<'a> ToolDisclosure<'a> {
                 }
                 member
             }
+            Self::Block { member, .. } => member,
             Self::Row(id) => id,
         };
         range.clone().any(|i| thread.rows[i].id == member)
@@ -788,6 +795,7 @@ impl Chat {
             .min_h_0()
             .overflow_hidden()
             .child(transcript)
+            .child(fades::chat(self.list.clone()))
             .on_children_prepainted(move |_, w, cx| {
                 let viewport = list.viewport_bounds();
                 let below = viewport.size.height > px(0.)
@@ -830,13 +838,25 @@ impl Chat {
     }
     fn render_row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
         let item = &self.items[i];
+        let raw = item.first_raw();
+        let after_user = raw.and_then(|n| n.checked_sub(1))
+            .is_some_and(|n| matches!(self.thread.rows[n].role, Role::User));
+        let spacing = match item {
+            Row::Tools(..) => spacing::TOOL_SPACING,
+            Row::Message(n) => match self.thread.rows[*n].role {
+                Role::Assistant => spacing::ANSWER_SPACING,
+                Role::User => spacing::USER_SPACING,
+                _ => spacing::NOTE_SPACING,
+            },
+            _ => spacing::NOTE_SPACING,
+        }.after_user(after_user);
         let mut body = col()
             .text_size(px(self.look.text_size as f32))
             .line_height(px(self.look.text_size as f32 * 1.5))
             .w_full()
             .px(px(15.))
-            .pt(px(if i == 0 { 25. } else { 12. }))
-            .pb(px(10.));
+            .pt(px(spacing.top_px(i == 0 && !self.thread.has_earlier_row())))
+            .pb(px(spacing.bottom_px()));
         let end =
             match item {
                 Row::Earlier => {
@@ -886,7 +906,7 @@ impl Chat {
                     body =
                         match m.role {
                             Role::User => {
-                                body.pb(px(20.)).child(
+                                body.child(
                                     row().justify_end().child(
                                         shared::user_surface(
                                             ("bubble", k).into(),
@@ -898,8 +918,17 @@ impl Chat {
                                     ),
                                 )
                             }
-                            Role::Assistant => body.child(self.answer(m, cx)),
-                            _ => body.child(small().child(self.selectable(k, m.text.as_str(), vec![], cx))),
+                            _ => {
+                                let text = if matches!(m.role, Role::Assistant) {
+                                    self.answer(m, cx)
+                                } else {
+                                    small().child(self.selectable(k, m.text.as_str(), vec![], cx))
+                                };
+                                body.child(text.when(m.outside_context, |text| {
+                                    text.relative().opacity(shared::OUTSIDE_CONTEXT_OPACITY)
+                                        .child(div().absolute().top_1().right(px(-13.)).child(icon("archive", 12., QUIET)))
+                                }))
+                            }
                         };
                     *n
                 }
@@ -972,7 +1001,7 @@ impl Chat {
         open
     }
     fn tools(
-        &self, index: usize, r: Range<usize>, status: &OnceCell<ToolStatus>, cx: &Context<Self>,
+        &self, index: usize, r: Range<usize>, status: &OnceCell<ToolGroup>, cx: &Context<Self>,
     ) -> Div {
         let visit = self.visit;
         let now = Instant::now();
@@ -985,7 +1014,7 @@ impl Chat {
             let group = key(&id, 0);
             let progress = self.disclosures.progress(&id, open, now);
             let status = *status.get_or_init(|| self.archived_tool_status.status(&self.thread, r.clone()));
-            let (glyph, color) = status_icon(status);
+            let (glyph, color) = status_icon(status.status);
             let header = line(("chain", group), "Вызовы инструментов")
                 .ml(px(-9.))
                 .child(status_glyph(glyph, color))
@@ -994,6 +1023,11 @@ impl Chat {
                         .text_size(px(14.))
                         .child(shared::tool_count(r.len(), 0)),
                 )
+                .when(status.excluded > 0, |header| {
+                    header.child(icon("archive", 13., QUIET))
+                        .when(status.excluded == r.len(), |h| h.opacity(shared::OUTSIDE_CONTEXT_OPACITY))
+                        .when(status.excluded < r.len(), |h| h.child(small().child(status.excluded.to_string())))
+                })
                 .child(motion::chevron("group-chevron", open, 14., cx))
                 .on_click(cx.listener(move |chat, _, _, cx| {
                     chat.toggle_tool(
@@ -1036,6 +1070,7 @@ impl Chat {
                     d.child(small().text_color(rgb(GREEN)).child(format!("+{a}")))
                         .child(small().text_color(rgb(RED)).child(format!("−{b}")))
                 })
+                .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)))
                 .child(motion::chevron("tool-chevron", expanded, 13., cx))
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx)
@@ -1052,24 +1087,120 @@ impl Chat {
                 {
                     for (n, text) in [&detail.subject, &detail.output].into_iter().enumerate() {
                         if !text.is_empty() {
-                            details = details.child(self.code(key(&m.id, n), "", text.into(), cx));
+                            details = details.child(self.tool_block(index, m, n == 0, text.into(), cx));
                         }
                     }
                     if detail.truncated {
                         details = details.child(small().child("Вывод сокращён"));
                     }
                 } else {
-                    details = details.child(self.code(k, "", m.text.as_str().into(), cx));
+                    details = details.child(self.tool_block(index, m, false, m.text.as_str().into(), cx));
                 }
                 tool = tool.child(motion::reveal(("details", k), progress, details));
             }
-            contents = contents.child(tool);
+            contents = contents.child(tool.when(m.outside_context, |t| t.opacity(shared::OUTSIDE_CONTEXT_OPACITY)));
         }
         if let Some((chain, group, progress)) = compact {
             chain.child(motion::reveal(("reveal-chain", group), progress, contents))
         } else {
             contents
         }
+    }
+    /// Subject and output belong to different disclosures. Only the active
+    /// branch needs layout except while Desktop's preview reveal is moving.
+    fn tool_block(
+        &self,
+        index: usize,
+        message: &Message,
+        subject: bool,
+        source: SharedString,
+        cx: &Context<Self>,
+    ) -> Div {
+        let k = key(&message.id, usize::from(!subject));
+        let Some(peek) = crate::tool_preview::preview(&source) else {
+            return self.code(k, "", source, cx);
+        };
+        let member = message.id.clone();
+        let id = format!("{}:{member}", if subject { "subject" } else { "output" });
+        let open = self.thread.open.contains(&id);
+        let progress = self.disclosures.progress(&id, open, Instant::now());
+        let label = if open {
+            "Свернуть"
+        } else {
+            peek.label.as_str()
+        };
+        let visit = self.visit;
+        let block = |text: String| {
+            col().w_full().min_w_0().px_3().pt_2().pb_1().child(
+                self.selectable(k, text, vec![], cx)
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .when_some(self.mono.clone(), |d, f| d.font_family(f)),
+            )
+        };
+        let content = motion::preview(
+            id.clone().into(),
+            open,
+            progress,
+            || {
+                block(peek.text)
+                    .relative()
+                    .max_h(px(crate::tool_preview::PREVIEW_ROWS as f32 * 19. + 12.))
+                    .overflow_hidden()
+                    .child(fades::bottom(rgb(SURFACE).into(), rems(3.5)).max_h(relative(1.)))
+            },
+            || block(crate::tool_preview::expanded(&source)),
+        );
+        let clipboard = source;
+        col()
+            .w_full()
+            .min_w_0()
+            .mb(px(6.))
+            .rounded(self.corners())
+            .bg(rgb(SURFACE))
+            .child(content)
+            .child(
+                row()
+                    .px_1()
+                    .child(
+                        row()
+                            .id(("more", k))
+                            .aria_label(label.to_owned())
+                            .min_h(px(42.))
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .px_2()
+                            .text_color(rgb(QUIET))
+                            .text_size(px(13.))
+                            .child(motion::chevron("more-chevron", open, 13., cx))
+                            .child(div().min_w_0().child(label.to_owned()))
+                            .on_click(cx.listener(move |chat, _, _, cx| {
+                                chat.toggle_tool(
+                                    ToolDisclosure::Block {
+                                        key: &id,
+                                        member: &member,
+                                    },
+                                    visit,
+                                    index,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        button(("copy-block", k), "Скопировать весь полученный блок")
+                            .child(if self.copied.is_some_and(|(id, _)| id == k) {
+                                icon("check", 16., GREEN)
+                            } else {
+                                icon("copy", 15., DIM)
+                            })
+                            .on_click(cx.listener(move |chat, _, _, cx| {
+                                if chat.visit == visit {
+                                    chat.copy(clipboard.as_str().to_owned(), k, false, cx);
+                                }
+                            })),
+                    ),
+            )
     }
     fn copy_visible_answer(
         &mut self,

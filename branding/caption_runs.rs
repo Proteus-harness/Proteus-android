@@ -19,11 +19,9 @@ fn caption_runs(
     };
 
     let count = text.chars().count() as f32;
-    let center = phase * 1.4 - 0.2;
     let mut runs: Vec<TextRun> = Vec::new();
     for (index, ch) in text.chars().enumerate() {
-        let distance = (index as f32 / count - center).abs();
-        let opacity = (1. - distance / 0.2).max(0.);
+        let opacity = Shimmer::strength(index as f32 / count, phase);
         let color = base.blend(highlight.opacity(opacity));
         // GPUI merges equal adjacent styles during shaping. Do it before
         // building the runs, so the unlit text does not clone a font per char.

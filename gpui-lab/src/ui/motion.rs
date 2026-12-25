@@ -6,6 +6,18 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 #[path = "../../../branding/reveal.rs"]
 mod reveal;
+use reveal::Reveal;
+include!("../../../branding/preview_reveal.rs");
+
+pub(super) fn preview(
+    key: SharedString,
+    open: bool,
+    progress: Option<f32>,
+    peek: impl FnOnce() -> Div,
+    full: impl FnOnce() -> Div,
+) -> AnyElement {
+    preview_with_progress(key, open, progress, peek, full)
+}
 #[path = "../../../branding/transition.rs"]
 mod transition;
 pub(super) use transition::PageTransition;
