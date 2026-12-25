@@ -331,10 +331,11 @@ impl Chat {
     }
     pub(super) fn motion_options(
         &self,
-        anchor: Bounds<Pixels>,
+        frame: Frame<Bounds<Pixels>>,
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let anchor = frame.value;
         let safe = safe_area(w);
         let size = w.viewport_size();
         let (width, left, height, offset, up) = fit_motion_menu(anchor, size, safe);
@@ -384,16 +385,16 @@ impl Chat {
             .pl(left)
             .when(up, |d| d.justify_end().pb(offset))
             .when(!up, |d| d.pt(offset))
-            .child(
+            .when(!frame.closing, |d| d.child(
                 div()
                     .absolute()
                     .inset_0()
                     .id("motion-dismiss")
                     .occlude()
                     .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
-            )
+            ))
             .when(width > px(0.) && height > px(0.), |d| {
-                d.child(motion::enter("motion-popup", menu, travel, cx))
+                d.child(motion::surface(menu, frame, travel, cx))
             })
     }
     fn interface_options(&self, cx: &Context<Self>) -> Div {

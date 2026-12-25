@@ -384,6 +384,11 @@ impl Chat {
         self.invalidate_scroll_preload();
         self.thread = Thread::default();
         self.thinking = None;
+        self.panel_layer = Layer::default();
+        self.jump_layer = Layer::default();
+        self.show_jump = false;
+        self.glide = None;
+
         self.disclosures = Default::default();
         self.archived_tool_status.retain_prefix(0);
         // This visit is gone. Do not keep the long list's backing allocation
@@ -420,7 +425,53 @@ impl Chat {
             self.load_earlier(cursor, HistoryLoad::Auto, w, cx);
         }
     }
+    pub(super) fn scroll_to_live(&mut self, cx: &App) {
+        if motion::moves(cx) && !self.disclosures.active() {
+            let viewport = self.list.viewport_bounds();
+            // A measured last row alone is insufficient: there may be an
+            // unmeasured gap between the viewport and an old tail layout.
+            let start = self.list.logical_scroll_top().item_ix;
+            let end = self.list.item_count();
+            if end.saturating_sub(start) <= 64
+                && let Some(last) = end.checked_sub(1)
+                && let Some(bounds) = self.list.bounds_for_item(last)
+                && let Some(glide) = Glide::new(
+                    (bounds.bottom() - viewport.bottom()).into(),
+                    viewport.size.height.into(),
+                    self.scroll_revision.get(),
+                    Instant::now(),
+                )
+                && (start..last).all(|i| self.list.bounds_for_item(i).is_some())
+            {
+                self.list.pause_following_tail();
+                self.glide = Some(glide);
+                return;
+            }
+        }
+        self.return_to_live();
+    }
+
+    pub(super) fn advance_glide(&mut self, w: &Window, cx: &App) {
+        let Some(mut glide) = self.glide.take() else { return };
+        if self.panel.is_some() || self.selected.is_some() || self.disclosures.active() {
+            return;
+        }
+        match glide.step(self.scroll_revision.get(), motion::moves(cx), Instant::now()) {
+            Step::Scroll(delta) => {
+                self.list.scroll_by(px(delta));
+                self.glide = Some(glide);
+                w.request_animation_frame();
+            }
+            // Only commit the jump and retire reading history after the last
+            // frame, so a touch can interrupt without losing the anchor.
+            Step::Finish => self.return_to_live(),
+            Step::Cancel => {}
+        }
+    }
+
     pub(super) fn return_to_live(&mut self) {
+        self.glide = None;
+
         self.invalidate_scroll_preload();
         self.pager.stay_live();
         if self.thread.release_reading() {
@@ -481,6 +532,8 @@ impl Chat {
             .flatten();
         let new_run = reset || self.thread.tail.run_id != state.run_id;
         if reset {
+            self.glide = None;
+            self.jump_layer = Layer::default();
             self.show_jump = false;
             self.disclosures = Default::default();
         }
@@ -689,12 +742,12 @@ impl Chat {
 
     pub(super) fn jump_from_rendered_visit(&mut self, visit: u64, cx: &mut Context<Self>) {
         if self.visit == visit {
-            self.return_to_live();
+            self.scroll_to_live(cx);
             cx.notify();
         }
     }
 
-    pub(super) fn transcript(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn transcript(&self, jump_frame: Option<Frame<()>>, cx: &Context<Self>) -> AnyElement {
         let transcript = list(
             self.list.clone(),
             cx.processor(|chat, i, w, cx| {
@@ -751,7 +804,7 @@ impl Chat {
                     });
                 }
             })
-            .when(shown && self.selected.is_none(), |body| {
+            .when_some(jump_frame, |body, frame| {
                 let jump = button("jump-latest", "К последним сообщениям")
                     .child(
                         row()
@@ -770,7 +823,7 @@ impl Chat {
                         .bottom(px(4.))
                         .w_full()
                         .justify_center()
-                        .child(motion::enter("jump-enter", jump, 5., cx)),
+                        .child(motion::surface(jump, frame, 5., cx)),
                 )
             })
             .into_any_element()
@@ -935,7 +988,7 @@ impl Chat {
             let (glyph, color) = status_icon(status);
             let header = line(("chain", group), "Вызовы инструментов")
                 .ml(px(-9.))
-                .child(icon(glyph, 14., color))
+                .child(status_glyph(glyph, color))
                 .child(
                     small()
                         .text_size(px(14.))
@@ -977,7 +1030,7 @@ impl Chat {
                 11.
             }));
             let heading = line(("tool", k), name)
-                .child(icon(glyph, 14., color))
+                .child(status_glyph(glyph, color))
                 .child(div().text_size(px(14.)).truncate().child(name.to_string()))
                 .when_some(layout.and_then(|l| l.patch), |d, (a, b)| {
                     d.child(small().text_color(rgb(GREEN)).child(format!("+{a}")))
@@ -1111,7 +1164,7 @@ impl Chat {
                         .cloned()
                         .map(|(r, s)| {
                             (
-                                r,
+                                r.clone(),
                                 HighlightStyle {
                                     color: s.link.then(|| rgb(BLUE).into()),
                                     font_weight: s.bold.then_some(FontWeight::SEMIBOLD),
@@ -1303,6 +1356,13 @@ impl Chat {
                     .inset_0(),
                 )
             })
+    }
+}
+fn status_glyph(glyph: &'static str, color: u32) -> AnyElement {
+    if glyph == "loader-circle" {
+        motion::spinner(14., color).into_any_element()
+    } else {
+        icon(glyph, 14., color).into_any_element()
     }
 }
 /// Merge the selection background with the sorted, disjoint Markdown runs.

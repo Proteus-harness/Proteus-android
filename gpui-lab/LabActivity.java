@@ -12,6 +12,8 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
+import java.util.List;
 import dev.gpui.mobile.GpuiInputActivity;
 
 /** Android owns the input connection and the replaceable Surface. The GPUI
@@ -114,6 +116,44 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
         if (focused) getWindow().getDecorView().requestApplyInsets();
     }
 
+    // Android dispatches the *destination* insets before the first animated
+    // frame. Don't jump to them and back. Follow the actual IME, including
+    // interactive dismissal, interruptions and the system animation scale.
+    @android.annotation.TargetApi(30)
+    private static final class KeyboardInsets extends WindowInsetsAnimation.Callback
+            implements View.OnApplyWindowInsetsListener {
+        private WindowInsetsAnimation current;
+        private int destination;
+
+        KeyboardInsets() { super(DISPATCH_MODE_CONTINUE_ON_SUBTREE); }
+
+        @Override public void onPrepare(WindowInsetsAnimation animation) {
+            if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) current = animation;
+        }
+
+        @Override public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
+            android.graphics.Insets bars = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            systemBars(bars.top, bars.right, bars.bottom, bars.left);
+            destination = insets.getInsets(WindowInsets.Type.ime()).bottom;
+            if (current == null) imeHeight(destination);
+            return view.onApplyWindowInsets(insets);
+        }
+
+        @Override public WindowInsets onProgress(WindowInsets insets,
+                                                List<WindowInsetsAnimation> running) {
+            if (current != null) imeHeight(insets.getInsets(WindowInsets.Type.ime()).bottom);
+            return insets;
+        }
+
+        @Override public void onEnd(WindowInsetsAnimation animation) {
+            if (animation == current) {
+                current = null;
+                imeHeight(destination);
+            }
+        }
+    }
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         attach(getApplicationContext());
@@ -137,13 +177,9 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
         setContentView(content);
         View decor = getWindow().getDecorView();
         if (Build.VERSION.SDK_INT >= 30) {
-            decor.setOnApplyWindowInsetsListener((view, insets) -> {
-                android.graphics.Insets bars = insets.getInsetsIgnoringVisibility(
-                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                systemBars(bars.top, bars.right, bars.bottom, bars.left);
-                imeHeight(insets.getInsets(WindowInsets.Type.ime()).bottom);
-                return view.onApplyWindowInsets(insets);
-            });
+            KeyboardInsets keyboard = new KeyboardInsets();
+            decor.setOnApplyWindowInsetsListener(keyboard);
+            decor.setWindowInsetsAnimationCallback(keyboard);
             decor.requestApplyInsets();
         } else {
             Rect frame = new Rect();

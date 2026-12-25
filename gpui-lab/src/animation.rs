@@ -12,6 +12,96 @@ pub(crate) fn ease_enter(t: f32) -> f32 {
     1. - (1. - t).powi(3)
 }
 
+/// The UI owns input and focus; this retains only a drawing key, never a
+/// popup tree, its event handlers or a second copy of the chat.
+pub(crate) struct Layer<T> {
+    mounted: Option<T>,
+    presence: Presence,
+}
+
+impl<T> Default for Layer<T> {
+    fn default() -> Self {
+        Self {
+            mounted: None,
+            presence: Presence::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Frame<T> {
+    pub value: T,
+    pub opacity: f32,
+    pub closing: bool,
+    pub running: bool,
+}
+
+impl<T: Copy> Layer<T> {
+    pub fn frame(&mut self, current: Option<T>, play: bool, now: Instant) -> Option<Frame<T>> {
+        let value = current.or(self.mounted)?;
+        let open = current.is_some();
+        self.presence.target(open, now);
+        if !play {
+            self.presence.from = destination(open);
+        }
+        let opacity = self.presence.sample(now);
+        if !open && opacity == 0. {
+            self.mounted = None;
+            return None;
+        }
+        self.mounted = Some(value);
+        Some(Frame {
+            value,
+            opacity,
+            closing: !open,
+            running: opacity != destination(open),
+        })
+    }
+}
+
+/// Scroll only through a short measured stretch of the virtual list. Never
+/// walk unloaded rows to estimate the distance to the live tail.
+pub(crate) struct Glide {
+    clock: Tween,
+    distance: f32,
+    applied: f32,
+    gesture: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Step {
+    Scroll(f32),
+    Finish,
+    Cancel,
+}
+
+impl Glide {
+    pub fn new(distance: f32, viewport: f32, gesture: u64, now: Instant) -> Option<Self> {
+        if distance <= 1. || distance > viewport * 2. {
+            return None;
+        }
+        Some(Self {
+            clock: Tween::start_at(if distance < viewport { BASE } else { SLOW }, now),
+            distance,
+            applied: 0.,
+            gesture,
+        })
+    }
+
+    pub fn step(&mut self, gesture: u64, play: bool, now: Instant) -> Step {
+        if gesture != self.gesture {
+            return Step::Cancel;
+        }
+        if !play || !self.clock.running(now) {
+            return Step::Finish;
+        }
+        let offset = self.distance * ease_enter(self.clock.linear(now));
+        let delta = offset - self.applied;
+        self.applied = offset;
+        Step::Scroll(delta)
+    }
+}
+
 /// The chat already owns the desired state. Keep only the clocks currently
 /// in flight, not an animation per (potentially archived) message.
 #[derive(Default)]
@@ -202,5 +292,40 @@ mod tests {
         assert!(!d.advance(now + FAST, true));
         assert_eq!(d.remeasure_from(25), 10);
         assert_eq!(d.remeasure_from(25), 25);
+    }
+
+    #[test]
+    fn closing_keeps_only_the_drawing_key_and_a_reopen_reverses() {
+        let mut layer = Layer::default();
+        let start = Instant::now();
+        assert!(layer.frame(None, true, start).is_none());
+        assert_eq!(layer.frame(Some(1), true, start).unwrap().opacity, 0.);
+        let at = start + SLOW;
+        let page = layer.frame(Some(2), true, at).unwrap();
+        assert!(!page.running && !page.closing && page.opacity == 1.);
+        layer.frame(None, true, at);
+        let now = at + FAST / 2;
+        let fading = layer.frame(None, true, now).unwrap();
+        assert!(fading.closing && fading.running && fading.value == 2);
+        let again = layer.frame(Some(3), true, now).unwrap();
+        assert_eq!(again.opacity, fading.opacity);
+        assert!(!again.closing && again.value == 3);
+        assert_eq!(layer.frame(Some(3), false, now).unwrap().opacity, 1.);
+        assert!(!layer.frame(Some(3), true, now).unwrap().running);
+        assert!(layer.frame(None, false, now).is_none());
+        assert!(layer.frame(None, true, now + SLOW).is_none());
+    }
+
+    #[test]
+    fn glide_is_incremental_and_touch_wins_even_on_the_last_frame() {
+        let start = Instant::now();
+        assert!(Glide::new(401., 200., 5, start).is_none());
+        let mut g = Glide::new(100., 200., 5, start).unwrap();
+        assert_eq!(g.step(5, true, start), Step::Scroll(0.));
+        assert_eq!(g.step(5, true, start + BASE / 2), Step::Scroll(87.5));
+        assert_eq!(g.step(5, true, start + BASE / 2), Step::Scroll(0.));
+        assert_eq!(g.step(5, false, start + BASE / 2), Step::Finish);
+        assert_eq!(g.step(5, true, start + BASE), Step::Finish);
+        assert_eq!(g.step(6, true, start + BASE), Step::Cancel);
     }
 }

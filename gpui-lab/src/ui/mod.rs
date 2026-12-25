@@ -7,6 +7,7 @@ mod panels;
 mod settings;
 mod transcript;
 mod widgets;
+use crate::animation::{Frame, Glide, Layer, Step};
 use crate::appearance::Appearance;
 use crate::history::Pager;
 use crate::layout::{Lane, Widget};
@@ -119,10 +120,14 @@ pub struct Chat {
     root: FocusHandle,
     list: ListState,
     show_jump: bool,
+    jump_layer: Layer<()>,
+    glide: Option<Glide>,
     scroll_revision: Rc<Cell<u64>>,
     field_scroll: [ScrollHandle; 3],
     selected: Option<Selection>,
     panel: Option<Panel>,
+    panel_layer: Layer<Panel>,
+    menu_layer: Layer<Bounds<Pixels>>,
     mono: Option<SharedString>,
     look: Appearance,
     page: Page,
@@ -211,10 +216,14 @@ impl Chat {
             focus: cx.focus_handle(),
             list,
             show_jump: false,
+            jump_layer: Layer::default(),
+            glide: None,
             scroll_revision,
             field_scroll: Default::default(),
             selected: None,
             panel: None,
+            panel_layer: Layer::default(),
+            menu_layer: Layer::default(),
             mono: cx
                 .text_system()
                 .all_font_names()
@@ -543,18 +552,25 @@ impl Render for Chat {
         let safe = safe_area(w);
         let focused = self.focus.is_focused(w);
         let ime = px(gpui_mobile::keyboard_height() / w.scale_factor());
-        let bottom = if focused {
-            ime.max(safe.bottom)
-        } else {
-            safe.bottom
-        };
+        // Focus is released before Android finishes hiding the keyboard.
+        // Follow its actual bottom edge on the way down as well as up.
+        let bottom = ime.max(safe.bottom);
+        self.advance_glide(w, cx);
+        let panel = motion::frame(&mut self.panel_layer, self.panel, w, cx);
+        let settings = panel.filter(|f| f.value == Panel::Appearance);
+        let menu = motion::frame(&mut self.menu_layer, self.motion_menu, w, cx);
+        let jump = motion::frame(
+            &mut self.jump_layer,
+            (self.show_jump && self.selected.is_none()).then_some(()),
+            w,
+            cx,
+        );
         let turn = self.badge_turn();
         let overlay = self
             .dragging
             .as_ref()
             .map(|drag| self.widget_overlay(drag, w, turn));
         self.geometry.clear();
-        let settings = self.panel == Some(Panel::Appearance);
         let can_dismiss = self.dragging.is_some()
             || focused
             || self.panel.is_some()
@@ -587,14 +603,9 @@ impl Render for Chat {
                     cx.stop_propagation();
                 }
             }))
-            .map(|root| {
-                if settings {
-                    root.pb(safe.bottom)
-                        .child(motion::enter("settings-enter", self.settings(cx), 6., cx))
-                        .when_some(self.motion_menu, |d, anchor| {
-                            d.child(self.motion_options(anchor, w, cx))
-                        })
-                } else {
+            // Keep the underlying chat visible through the settings fade,
+            // but don't lay it out behind an opaque full-screen page.
+            .when(settings.is_none_or(|f| f.running), |root| {
                     root.child(self.header(turn, cx))
                         .child(
                             col()
@@ -639,7 +650,7 @@ impl Render for Chat {
                                 })
                                 .map(|body| {
                                     if self.active.is_some() || self.demo {
-                                        body.child(self.transcript(cx)).child(self.composer(w, turn, cx))
+                                        body.child(self.transcript(jump, cx)).child(self.composer(w, turn, cx))
                                     } else {
                                         body.child(self.welcome(cx))
                                     }
@@ -649,7 +660,23 @@ impl Render for Chat {
                             d.child(self.widget_gestures(cx))
                         })
                         .children(overlay)
-                        .when_some(self.panel, |d, p| d.child(self.options(w, p, turn, cx)))
+            })
+            .when_some(panel, |root, frame| {
+                if frame.value == Panel::Appearance {
+                    let page = self.settings(cx).bg(rgb(RAIL)).occlude();
+                    root.child(
+                        col()
+                            .absolute()
+                            .inset_0()
+                            .pt(safe.top)
+                            .pl(safe.left)
+                            .pr(safe.right)
+                            .pb(safe.bottom)
+                            .child(motion::surface(page, frame, 8., cx)),
+                    )
+                    .when_some(menu, |root, menu| root.child(self.motion_options(menu, w, cx)))
+                } else {
+                    root.child(self.options(w, frame, turn, cx))
                 }
             })
     }

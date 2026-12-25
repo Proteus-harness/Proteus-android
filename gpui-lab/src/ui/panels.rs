@@ -86,7 +86,7 @@ impl Chat {
                                     .child(format!("Ответить · {}", s.pending)),
                             )
                         })
-                        .when(s.running, |d| d.child(icon("loader-circle", 16., GREEN)))
+                        .when(s.running, |d| d.child(motion::spinner(16., GREEN)))
                         .on_click(
                             cx.listener(move |chat, _, w, cx| {
                                 chat.select_from_sessions(&id, visit, w, cx)
@@ -324,7 +324,12 @@ impl Chat {
                 if free {
                     content = content.child(
                         shared::writing_surface(rgb(FIELD).into(), self.corners())
-                            .child(self.request_field(w, cx, view.clone())),
+                            .child(if self.panel == Some(Panel::Request) {
+                                self.request_field(w, cx, view.clone())
+                            } else {
+                                // The editor already belongs to the composer on exit.
+                                div().p_2().child(self.request_draft.text.clone()).into_any_element()
+                            }),
                     );
                 }
                 let last = index + 1 == questions.len();
@@ -432,12 +437,13 @@ impl Chat {
     pub(super) fn options(
         &self,
         window: &Window,
-        panel: Panel,
+        frame: Frame<Panel>,
         turn: Option<&wire::TurnInfo>,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let panel = frame.value;
         if matches!(panel, Panel::Metrics | Panel::Models | Panel::ModelList) {
-            return self.widget_popup(panel, window, turn, cx);
+            return self.widget_popup(frame, window, turn, cx);
         }
         let visit = self.visit;
         let (title,body)=match panel {
@@ -458,11 +464,7 @@ impl Chat {
             })
             .child(body.flex_none());
         let safe = safe_area(window);
-        let inset = if self.focus.is_focused(window) {
-            px(gpui_mobile::keyboard_height() / window.scale_factor()).max(safe.bottom)
-        } else {
-            safe.bottom
-        };
+        let inset = px(gpui_mobile::keyboard_height() / window.scale_factor()).max(safe.bottom);
         let (inset, sheet_height) = fit_sheet(window.viewport_size().height, safe.top, inset);
         let sheet = col()
             .w_full()
@@ -495,7 +497,7 @@ impl Chat {
                             .child(title),
                     )
                     .when(self.loading || self.pending, |d| {
-                        d.child(icon("loader-circle", 17., DIM))
+                        d.child(motion::spinner(17., DIM))
                     })
                     .child(
                         button("close", "Закрыть")
@@ -519,9 +521,10 @@ impl Chat {
                     .id("scrim")
                     .occlude()
                     .bg(rgba(0x00000077))
+                    .opacity(frame.opacity)
                     .on_click(cx.listener(|chat, _, w, cx| chat.dismiss(w, cx))),
             )
-            .child(motion::enter("sheet", sheet, 26., cx))
+            .child(motion::surface(sheet, frame, 26., cx))
             .into_any_element()
     }
 }

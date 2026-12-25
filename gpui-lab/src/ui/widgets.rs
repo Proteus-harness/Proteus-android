@@ -234,7 +234,7 @@ impl Chat {
     // Visibility, labels and the popup all read the same per-frame
     // metadata. Don't scan a long history once per widget placement.
     pub(super) fn badge_turn(&self) -> Option<&wire::TurnInfo> {
-        if self.panel == Some(Panel::Appearance) || (!self.demo && self.active.is_none()) {
+        if !self.demo && self.active.is_none() {
             return None;
         }
         let needs_turn = self.panel == Some(Panel::Metrics)
@@ -540,7 +540,7 @@ impl Chat {
                     .child(icon("chevron-right", 14., INK))
                     .child(div().flex_1().truncate().child(name.to_owned()))
                     .when(self.pending || self.loading, |d| {
-                        d.child(icon("loader-circle", 14., QUIET))
+                        d.child(motion::spinner(14., QUIET))
                     })
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::ModelList, w, cx))),
             );
@@ -734,11 +734,12 @@ impl Chat {
     }
     pub(super) fn widget_popup(
         &self,
-        panel: Panel,
+        frame: Frame<Panel>,
         w: &Window,
         turn: Option<&wire::TurnInfo>,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let panel = frame.value;
         let safe = safe_area(w);
         let size = w.viewport_size();
         let inset = safe
@@ -794,15 +795,15 @@ impl Chat {
             .pt(top)
             .pb(bottom)
             .when(!header, |d| d.justify_end())
-            .child(
+            .when(!frame.closing, |d| d.child(
                 div()
                     .absolute()
                     .inset_0()
                     .id("close-popup")
                     .occlude()
                     .on_click(cx.listener(|chat, _, w, cx| chat.dismiss(w, cx))),
-            )
-            .child(motion::enter("show-popup", popup, travel, cx))
+            ))
+            .child(motion::surface(popup, frame, travel, cx))
             .into_any_element()
     }
 }
