@@ -1,0 +1,9 @@
+{
+  "messages": [
+    {"id":"task","role":"user","text":"Проверь, что место чтения сохраняется при загрузке истории.","streaming":false},
+    {"id":"read","role":"tool","tool_name":"read_file","tool_status":"completed","tool_layout":{"chain":"review"},"text":"src/history.rs","streaming":false},
+    {"id":"run","role":"tool","tool_name":"shell","tool_status":"completed","tool_layout":{"chain":"review"},"text":"cargo test history\n\ntest result: ok. 14 passed","streaming":false},
+    {"id":"summary","role":"assistant","text":"Место чтения сохраняется. Все 14 тестов истории прошли.","streaming":false}
+  ],
+  "active":false, "clipped":false
+}

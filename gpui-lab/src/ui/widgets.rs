@@ -6,11 +6,13 @@ use crate::turn_caption;
 use settings::Control;
 use std::{cell::Cell, rc::Rc};
 
+mod metric;
+
 type Rect = Bounds<Pixels>;
 #[derive(Default, Clone)]
 pub(super) struct Geometry {
     lanes: [Rc<Cell<Option<Rect>>>; 3],
-    badges: [Rc<Cell<Option<Rect>>>; 3],
+    badges: [Rc<Cell<Option<Rect>>>; 4],
 }
 fn measure(target: Rc<Cell<Option<Rect>>>) -> impl IntoElement {
     canvas(
@@ -245,7 +247,7 @@ impl Chat {
                 .0
                 .iter()
                 .any(|p| p.visible && p.widget != Widget::Model);
-        needs_turn.then(|| self.thread.last_turn()).flatten()
+        needs_turn.then(|| self.thread.tail.live_usage.as_ref().or_else(|| self.thread.last_turn())).flatten()
     }
 
     fn visible(&self, p: &Placement, turn: Option<&wire::TurnInfo>) -> bool {
@@ -254,10 +256,11 @@ impl Chat {
         }
         match p.widget {
             Widget::Model => true,
+            Widget::Context => self.thread.tail.context.is_some(),
             Widget::Usage => turn.is_some_and(|t| {
                 t.input_tokens.is_some() || t.output_tokens.is_some()
             }),
-            Widget::Speed => turn.and_then(|t| t.tps).is_some(),
+            Widget::Speed => self.speed().is_some(),
         }
     }
     pub(super) fn has_widgets(&self, lane: Lane, turn: Option<&wire::TurnInfo>) -> bool {
@@ -267,8 +270,13 @@ impl Chat {
             .iter()
             .any(|p| p.lane == lane && self.visible(p, turn))
     }
+    fn speed(&self) -> Option<f64> {
+        self.thread.tail.live_usage.as_ref().and_then(|t| t.tps)
+            .or_else(|| self.thread.last_turn().and_then(|t| t.tps))
+    }
+
     fn badge_face(&self, id: Widget, compact: bool, turn: Option<&wire::TurnInfo>) -> Div {
-        let scale = self.look.scale;
+        let scale = self.widget_scale();
         let mut body = row()
             .min_w_0()
             .text_size(px(14. * scale))
@@ -286,7 +294,7 @@ impl Chat {
                 if compact {
                     return body;
                 }
-                // Last turn, not window occupancy. The popup has the exact
+                // Token usage, not window occupancy. The popup has the exact
                 // input/cache/output breakdown. Avoid a static title taking
                 // space alongside the model and speed on a small screen.
                 let (direction, count) = match turn {
@@ -294,11 +302,23 @@ impl Chat {
                     Some(wire::TurnInfo { input_tokens: Some(n), .. }) => ("↓", n),
                     _ => return body,
                 };
+                let count = u32::try_from(*count).map(metric::count).unwrap_or_else(|_| count.to_string());
                 format!("{direction}{count}").into()
             }
-            Widget::Speed => turn
-                .and_then(|t| t.tps)
-                .map(|rate| format!("{rate:.0} TPS"))
+            Widget::Context => {
+                let Some(usage) = self.thread.tail.context else { return body; };
+                if let Some(max) = usage.max.filter(|&n| n > 0) {
+                    let fraction = usage.used as f64 / max as f64;
+                    body = body.child(metric::ring(usage, fraction as f32, scale));
+                    if compact { return body; }
+                    format!("{:.0}%", 100. * fraction).into()
+                } else {
+                    body = body.child(icon("database", 14. * scale, QUIET));
+                    metric::count(usage.used).into()
+                }
+            }
+            Widget::Speed => self.speed()
+                .map(|rate| if rate > 0. && rate < 1. { "<1 TPS".into() } else { format!("{rate:.0} TPS") })
                 .unwrap_or_default()
                 .into(),
         };
@@ -327,10 +347,12 @@ impl Chat {
                 let id = p.widget;
                 let title = match id {
                     Widget::Model => "Модель и рассуждения",
-                    Widget::Usage => "Объём последнего ответа",
+                    Widget::Context => "Контекст",
+                    Widget::Usage => "Токены",
                     Widget::Speed => "Скорость последнего ответа",
                 };
-                let compact = lane == Lane::Header || (lane == Lane::Controls && count >= 3);
+                let compact = lane == Lane::Header || (lane == Lane::Controls && count >= 3)
+                    || (lane == Lane::Dock && count >= 4 && id == Widget::Usage);
                 let active = match self.panel {
                     Some(Panel::Models | Panel::ModelList) => id == Widget::Model,
                     Some(Panel::Metrics) => self.popup_widget == id,
@@ -540,7 +562,7 @@ impl Chat {
                 .options
                 .iter()
                 .find(|item| item.value == self.thread.selected(f))
-                .map_or("Model", |v| v.name.as_str());
+                .map_or("Модель", |v| v.name.as_str());
             body = body.child(
                 line("choose-model", name)
                     .min_h(px(36.))
@@ -576,7 +598,7 @@ impl Chat {
                 });
             if field.options.len() == 1 {
                 let view = self.options_view();
-                body = body.child(action("effort", "Effort").child(label.to_owned()).on_click(
+                body = body.child(button("effort", "Уровень рассуждений").child(label.to_owned()).on_click(
                     cx.listener(move |chat, _, w, cx| {
                         chat.choose_option(view, "reasoning_effort", 0, w, cx)
                     }),
@@ -640,10 +662,10 @@ impl Chat {
                         div()
                             .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Model"),
+                            .child("Модель"),
                     )
                     .child(
-                        button("filter", "Поиск Model")
+                        button("filter", "Поиск модели")
                             .child(icon("search", 16., QUIET))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.visit == visit
@@ -709,10 +731,15 @@ impl Chat {
         col().min_h_0().max_h(px(356.)).child(header).child(list)
     }
     fn metrics(&self, turn: Option<&wire::TurnInfo>) -> Div {
+        if self.popup_widget == Widget::Context {
+            return metric::popup(self.thread.tail.context);
+        }
+        let speed_fallback = self.popup_widget == Widget::Speed && turn.is_none_or(|t| t.tps.is_none());
+        let live = !speed_fallback && self.thread.tail.live_usage.is_some();
+        let turn = if speed_fallback { self.thread.last_turn() } else { turn };
         let mut body = col().gap_2().p_1().child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Последний ответ"),
+            div().font_weight(FontWeight::SEMIBOLD)
+                .child(if live { "Последний запрос" } else { "Последний ответ" }),
         );
         if let Some(t) = turn {
             if !t.model.is_empty() {

@@ -1,4 +1,5 @@
 //! Mobile chrome over the same GPUI chat surfaces and data as Desktop.
+mod child;
 mod components;
 mod composer;
 mod fades;
@@ -14,6 +15,7 @@ use crate::history::Pager;
 use crate::layout::{Lane, Widget};
 use crate::{
     draft::Draft,
+    submission::Submissions,
     platform::Platform,
     remote::{Action, Link, Query, Upload},
     session::{Row, Thread},
@@ -79,8 +81,10 @@ struct OptionsView {
     revision: u64,
 }
 
-type Saved = (Draft, Option<Arc<Upload>>, bool);
+type Saved = (Draft, Option<Arc<Upload>>, bool, Submissions);
 pub struct Chat {
+    child: Option<Entity<Chat>>,
+    document: Option<child::Document>,
     os: Arc<Platform>,
     active: Option<String>,
     sessions: Vec<wire::Chat>,
@@ -97,7 +101,7 @@ pub struct Chat {
     paired: bool,
     connecting: bool,
     pending: bool,
-    pending_send: bool,
+    submissions: Submissions,
     unconfirmed: bool,
     queued_catalog: Option<CatalogRefresh>,
     loading: bool,
@@ -132,7 +136,7 @@ pub struct Chat {
     mono: Option<SharedString>,
     look: Appearance,
     page: Page,
-    settings_scroll: [ScrollHandle; 3],
+    settings_scroll: [ScrollHandle; 2],
     motion_menu: Option<Bounds<Pixels>>,
     motion_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     effort_thumb: std::rc::Rc<std::cell::Cell<Option<f32>>>,
@@ -153,6 +157,14 @@ pub struct Chat {
 }
 impl Chat {
     pub fn new(os: Arc<Platform>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let look = Appearance::load(&os.preferences());
+        cx.set_global(look.motion);
+        let mut chat = Self::view(os, look, window, cx);
+        chat.connect(None, window, cx);
+        chat
+    }
+
+    fn view(os: Arc<Platform>, look: Appearance, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = cx.focus_handle();
         root.focus(window, cx);
         let list = ListState::new(0, ListAlignment::Top, px(220.));
@@ -174,9 +186,9 @@ impl Chat {
                 });
             }
         });
-        let look = Appearance::load(&os.preferences());
-        cx.set_global(look.motion);
-        let mut chat = Self {
+        let chat = Self {
+            child: None,
+            document: None,
             os,
             active: None,
             sessions: vec![],
@@ -193,7 +205,7 @@ impl Chat {
             paired: false,
             connecting: false,
             pending: false,
-            pending_send: false,
+            submissions: Submissions::default(),
             unconfirmed: false,
             queued_catalog: None,
             loading: false,
@@ -232,7 +244,7 @@ impl Chat {
                 .find(|name| matches!(name.as_str(), "Droid Sans Mono" | "Roboto Mono"))
                 .map(Into::into),
             look,
-            page: Page::Chat,
+            page: Page::Root,
             settings_scroll: Default::default(),
             motion_menu: None,
             motion_anchor: Default::default(),
@@ -257,19 +269,25 @@ impl Chat {
             if let Some(activity) = &chat.thinking {
                 activity.update(cx, |activity, cx| activity.window_activation_changed(active, cx));
             }
-            if chat.may_retry(active) {
+            if chat.document.is_some() {
+                chat.poll_document(w, cx);
+                return;
+            }
+            if active && let Some(watch) = &chat.watch {
+                let _ = watch.1.wake();
+            }
+            if active && chat.retry > 0 && chat.paired && chat.link.is_none() && !chat.connecting {
+                // A real return to the app can bring a different network. Do
+                // not make the user wait out the rest of a background backoff.
+                chat.reconnecting = None;
                 chat.connect(None, w, cx);
             }
         })
         .detach();
-        chat.connect(None, window, cx);
         chat
     }
     fn persist(&self) {
         let _ = self.os.save(&serde_json::to_string(&self.look).unwrap());
-    }
-    fn corners(&self) -> Pixels {
-        px(self.look.corners)
     }
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Android discards the old IME composition on focus loss. Keep the
@@ -305,6 +323,9 @@ impl Chat {
                 && matches!(self.panel, Some(Panel::Models | Panel::ModelList))
                 && matches!(panel, Panel::Models | Panel::ModelList)
         });
+        if panel == Panel::Appearance && self.panel != Some(Panel::Forget) {
+            self.page = Page::Root;
+        }
         self.dismiss(window, cx);
         self.panel = Some(panel);
         self.queued_catalog = model_refresh;
@@ -533,6 +554,10 @@ impl Chat {
 }
 impl Render for Chat {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(child) = &self.child {
+            crate::host::set_back_enabled(true);
+            return div().size_full().child(child.clone());
+        }
         // A short list can re-engage tail following on every layout while
         // a disclosure grows. Pause through the final frame as well.
         let animation_time = if self.disclosures.active() {
@@ -572,13 +597,13 @@ impl Render for Chat {
             .as_ref()
             .map(|drag| self.widget_overlay(drag, w, turn));
         self.geometry.clear();
-        let can_dismiss = self.dragging.is_some()
+        let can_dismiss = self.document.is_some() || self.dragging.is_some()
             || focused
             || self.panel.is_some()
             || self.selected.is_some()
             || self.demo;
         crate::host::set_back_enabled(can_dismiss);
-        col()
+        let shell = col()
             .relative()
             .track_focus(&self.root)
             .size_full()
@@ -603,7 +628,11 @@ impl Render for Chat {
                     this.system_back(w, cx);
                     cx.stop_propagation();
                 }
-            }))
+            }));
+        if self.document.is_some() {
+            return shell.child(self.document_body(jump, bottom, cx));
+        }
+        shell
             // Keep the underlying chat visible through the settings fade,
             // but don't lay it out behind an opaque full-screen page.
             .when(settings.is_none_or(|f| f.running), |root| {
@@ -724,6 +753,10 @@ impl Chat {
             cx.notify();
             return;
         }
+        if self.panel == Some(Panel::Appearance) && self.page != Page::Root {
+            self.settings_page(Page::Root, cx);
+            return;
+        }
         if self.panel == Some(Panel::ModelList) {
             if self.show_search {
                 self.open(Panel::ModelList, w, cx);
@@ -735,6 +768,9 @@ impl Chat {
         if self.panel == Some(Panel::Forget) {
             self.open(Panel::Appearance, w, cx);
             return;
+        }
+        if self.document.is_some() && self.selected.is_none() {
+            return self.close_document(w, cx);
         }
         if self.panel.is_none() && self.selected.is_none() && self.demo {
             self.demo = false;

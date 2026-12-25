@@ -198,6 +198,13 @@ pub enum Reply {
         cursor: HistoryCursor,
         page: HistoryPage,
     },
+    Child {
+        chat: String,
+        watch: Uuid,
+        id: Uuid,
+        before: Option<usize>,
+        page: ChildPage,
+    },
     State(State),
     Ping,
     Error {
@@ -218,6 +225,9 @@ fn valid_rows(rows: &[Message]) -> bool {
     let hash = RandomState::new();
     for (index, row) in rows.iter().enumerate() {
         if !valid(&row.id)
+            || row.child.as_ref().is_some_and(|c| {
+                c.watch.is_nil() || c.id.is_nil() || !valid(&c.title)
+            })
             || row
                 .turn
                 .as_ref()
@@ -254,10 +264,26 @@ fn parse(bytes: &[u8]) -> Result<Reply> {
         Reply::State(s)
             if !valid(&s.chat)
                 || !valid_rows(&s.messages)
+                || s.live_usage.as_ref().and_then(|u| u.tps)
+                    .is_some_and(|n| !n.is_finite() || n < 0.)
                 || s.older.is_some_and(|c| !crate::history::row_cursor(c))
                 || !crate::history::valid_prefixes(&s.messages, s.older) =>
         {
             return Err(Protocol);
+        }
+        Reply::Child { chat, watch, id, before, page } => {
+            if !valid(chat) || watch.is_nil() || id.is_nil() || !valid_rows(&page.messages)
+                || page.older == Some(0)
+                || before.is_some_and(|n| {
+                    let start = page.older.unwrap_or(0);
+                    n <= start || page.messages.len() > n - start
+                })
+                || page.messages.iter().any(|m| m.prefix.is_some()
+                    || m.tool_layout.as_ref().is_some_and(|layout| layout.watch.is_some())
+                    || m.child.as_ref().is_some_and(|c| c.watch != *watch))
+            {
+                return Err(Protocol);
+            }
         }
         Reply::History { cursor, page, .. } => {
             if !valid_rows(&page.messages) || !crate::history::valid_page(*cursor, page) {
@@ -297,6 +323,7 @@ pub enum Query {
     Folders(Option<Uuid>),
     Options,
     History(HistoryCursor),
+    Child(Uuid, Uuid, Option<usize>),
     Detail(Uuid, String),
     Do(Action),
 }
@@ -396,6 +423,9 @@ impl Query {
             Self::Folders(parent) => json!({"op":"folders","parent":parent}),
             Self::Options => json!({"op":"options","chat":chat}),
             Self::History(cursor) => json!({"op":"history","chat":chat,"cursor":cursor}),
+            Self::Child(watch, id, before) => {
+                json!({"op":"child","chat":chat,"watch":watch,"id":id,"before":before})
+            }
             Self::Detail(watch, row) => {
                 json!({"op":"tool_detail","chat":chat,"watch":watch,"row":row})
             }
@@ -441,6 +471,9 @@ impl Query {
                     ..
                 },
             ) => chat == id && w == watch && r == row,
+            (Self::Child(w, i, b), Reply::Child { chat: c, watch, id, before, .. }) => {
+                chat == c && w == watch && i == id && b == before
+            }
             (Self::Do(Action::New(_)), r) => matches!(r, Reply::Created { .. }),
             (Self::Do(_), Reply::Ok) => true,
             _ => false,

@@ -1,0 +1,314 @@
+//! A saved child uses the same virtual transcript, but never owns a connection,
+//! a session address or a composer. The root remains mounted behind the reader.
+use super::*;
+use crate::remote::{Failure, Reply};
+use wire::{ChildLink, ChildPage, HistoryCursor, HistoryPage};
+
+pub(super) struct Document {
+    parent: WeakEntity<Chat>,
+    transport: Option<Arc<Link>>,
+    root: String,
+    handle: ChildLink,
+    active: bool,
+    depth: usize,
+    poll: Option<Task<()>>,
+}
+
+impl Chat {
+    pub(super) fn show_child(&mut self, handle: ChildLink, w: &mut Window, cx: &mut Context<Self>) {
+        if self.child.is_some() || !(self.ready || self.demo) || self.panel.is_some() {
+            return;
+        }
+        let (transport, root, depth) = match self.document.as_ref() {
+            None => (self.link.clone(), self.thread.tail.chat.clone(), 1),
+            Some(d) => (d.transport.clone(), d.root.clone(), d.depth + 1),
+        };
+        if depth > 16 || (transport.is_none() && !self.demo) {
+            return;
+        }
+        self.dismiss(w, cx);
+        if let Some(doc) = &mut self.document {
+            doc.poll = None;
+        }
+        self.glide = None;
+        let parent = cx.weak_entity();
+        self.child = Some(cx.new(|cx| {
+            let mut view = Self::view(self.os.clone(), self.look.clone(), w, cx);
+            view.demo = self.demo;
+            view.document = Some(Document {
+                parent,
+                transport,
+                root,
+                handle,
+                active: false,
+                depth,
+                poll: None,
+            });
+            view.read_document(None, w, cx);
+            view
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn close_document(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        let parent = self.document.as_ref().unwrap().parent.clone();
+        w.defer(cx, move |w, cx| {
+            let _ = parent.update(cx, |chat, cx| {
+                if chat
+                    .child
+                    .as_ref()
+                    .is_some_and(|child| child.entity_id() == id)
+                {
+                    chat.child = None;
+                    chat.root.focus(w, cx);
+                    if let Some(watch) = &chat.watch {
+                        let _ = watch.1.wake();
+                    }
+                    chat.poll_document(w, cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    pub(super) fn poll_document(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.document.as_mut() else {
+            return;
+        };
+        doc.poll = None;
+        if !doc.active || self.loading || self.child.is_some() || !w.is_window_active() {
+            return;
+        }
+        doc.poll = Some(cx.spawn_in(w, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update_in(cx, |chat, w, cx| {
+                if chat.child.is_some() || !w.is_window_active() {
+                    return;
+                }
+                if chat.selected.is_some()
+                    || chat.show_jump
+                    || chat.disclosures.active()
+                    || chat.thread.retained_history_rows() != 0
+                {
+                    chat.poll_document(w, cx);
+                } else {
+                    chat.read_document(None, w, cx);
+                }
+            });
+        }));
+    }
+
+    pub(super) fn read_document(
+        &mut self,
+        earlier: Option<HistoryCursor>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.document.as_mut() else {
+            return;
+        };
+        if self.loading
+            || self.child.is_some()
+            || (earlier.is_some() && earlier != self.thread.previous())
+        {
+            return;
+        }
+        doc.poll = None;
+        if self.demo && doc.handle.id.is_nil() {
+            self.apply_document(
+                None,
+                serde_json::from_str(include_str!("../preview-child.json"))
+                    .expect("sample document"),
+                w,
+                cx,
+            );
+            return;
+        }
+        let Some(link) = doc.transport.clone() else {
+            return;
+        };
+        let root = doc.root.clone();
+        let query = Query::Child(doc.handle.watch, doc.handle.id, earlier.map(|at| at.before));
+        self.loading = true;
+        let repaint = self.notice.take().is_some() || !self.ready || earlier.is_some();
+        let revision = self.scroll_revision.get();
+        if let Some(cursor) = earlier {
+            self.pager.begin(cursor);
+        }
+        if repaint {
+            cx.notify();
+        }
+        cx.spawn_in(w, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { link.query(&root, &query) })
+                .await;
+            let _ = this.update_in(cx, |chat, w, cx| {
+                chat.loading = false;
+                if let Some(cursor) = earlier
+                    && !chat.pager.finish(cursor, chat.thread.previous())
+                {
+                    chat.poll_document(w, cx);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Reply::Child { page, .. }) => {
+                        // A no-change poll should not notify or remeasure the list.
+                        if earlier.is_none()
+                            && chat.ready
+                            && !chat.pager.stale
+                            && chat
+                                .document
+                                .as_ref()
+                                .is_some_and(|d| d.active == page.active)
+                            && chat.thread.previous().map(|c| c.before) == page.older
+                            && chat.thread.tail.truncated == page.clipped
+                            && chat.thread.retained_history_rows() == 0
+                            && chat.thread.rows.iter().eq(page.messages.iter())
+                        {
+                            chat.poll_document(w, cx);
+                            return;
+                        }
+                        // A new reading gesture takes priority over an in-flight poll.
+                        if earlier.is_some()
+                            || !chat.ready
+                            || revision == chat.scroll_revision.get()
+                        {
+                            chat.apply_document(earlier, page, w, cx);
+                        } else {
+                            chat.poll_document(w, cx);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(at) = earlier {
+                            chat.pager.failed = Some(at);
+                            chat.pager.stale = e == Failure::Stale;
+                        }
+                        chat.notice = Some(e.label());
+                    }
+                    _ => unreachable!("checked child response"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_document(
+        &mut self,
+        earlier: Option<HistoryCursor>,
+        page: ChildPage,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let doc = self.document.as_mut().unwrap();
+        doc.active = page.active;
+        // Local cursor identity for the shared Pager; only `before` ever goes
+        // to the child endpoint. The Desktop holds the real revision.
+        let older = page.older.map(|before| HistoryCursor {
+            watch: doc.handle.watch,
+            epoch: doc.handle.id,
+            before,
+            text_end: None,
+        });
+        if let Some(cursor) = earlier {
+            let added = page.messages.len();
+            let anchor = self.anchor_after_prepend(added);
+            if self.thread.prepend(
+                cursor,
+                HistoryPage {
+                    messages: page.messages,
+                    older,
+                    clipped: page.clipped,
+                },
+            ) {
+                if added == 0 {
+                    self.refresh_empty_history_page(true);
+                } else {
+                    self.refresh_prepended_rows(anchor, added);
+                }
+            } else {
+                self.pager.failed = Some(cursor);
+                self.pager.stale = true;
+            }
+        } else {
+            let state = wire::State {
+                chat: doc.handle.id.to_string(),
+                title: doc.handle.title.clone(),
+                messages: page.messages,
+                older,
+                truncated: page.clipped,
+                ..Default::default()
+            };
+            let reset = !self.ready || self.thread.retained_history_rows() > 0 || self.pager.stale;
+            if reset {
+                self.return_to_live();
+                self.pager = Pager::default();
+            }
+            self.replace(state, reset, w, cx);
+            self.ready = true;
+        }
+        self.poll_document(w, cx);
+    }
+
+    pub(super) fn document_body(
+        &self,
+        jump: Option<Frame<()>>,
+        bottom: Pixels,
+        cx: &Context<Self>,
+    ) -> Div {
+        let doc = self.document.as_ref().unwrap();
+        let header = if self.selected.is_some() {
+            self.header(None, cx)
+        } else {
+            row()
+                .h(px(44.))
+                .px_1()
+                .flex_none()
+                .gap_2()
+                .child(
+                    button("back-child", "Назад")
+                        .child(icon("chevron-left", 19., INK))
+                        .on_click(cx.listener(|chat, _, w, cx| chat.close_document(w, cx))),
+                )
+                .child(icon("messages-square", 16., DIM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(doc.handle.title.clone()),
+                )
+                .when(doc.active, |d| {
+                    d.child(div().size(px(6.)).rounded_full().bg(rgb(GREEN)))
+                })
+                .child(
+                    button("reload-child", "Обновить")
+                        .child(icon("rotate-cw", 17., DIM))
+                        .on_click(cx.listener(|chat, _, w, cx| chat.read_document(None, w, cx))),
+                )
+                .into_any_element()
+        };
+        col().size_full().child(header).child(
+            col()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(rgb(BG))
+                .rounded_t(self.corners())
+                .pb(bottom + px(8.))
+                .when_some(self.notice, |d, msg| d.child(self.banner(msg, false, cx)))
+                .when(self.items.is_empty() && self.notice.is_none(), |d| {
+                    d.child(small().p_4().child(if self.ready {
+                        "Нет сообщений"
+                    } else {
+                        "Загрузка…"
+                    }))
+                })
+                .child(self.transcript(jump, cx)),
+        )
+    }
+}

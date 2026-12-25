@@ -12,7 +12,7 @@ pub(super) enum HistoryLoad {
     Tap,
 }
 
-pub(super) struct Watch(pub Arc<proteus_phone::Stream>);
+pub(super) struct Watch(Arc<proteus_phone::Stream>, pub(super) crate::watch::Inbox);
 impl Drop for Watch {
     fn drop(&mut self) {
         self.0.cancel()
@@ -150,6 +150,12 @@ impl Chat {
         let os = self.os.clone();
         let generation = self.visit;
         let restoring = ticket.is_none();
+        // A live visit already has a Desktop-issued address. Let the server
+        // validate it in watch() instead of blocking on another full catalog.
+        // Stale handles still take the ordinary watch_failed → List path.
+        let rewatch = restoring && self.paired && self.active.as_ref().is_some_and(|id| {
+            self.thread.tail.chat == *id && self.sessions.iter().any(|s| s.id == *id)
+        });
         cx.spawn_in(w, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -173,7 +179,7 @@ impl Chat {
                         let _ = link.query("", &Query::Do(Action::Forget));
                         return Err(Failure::Storage);
                     }
-                    let list = link.query("", &Query::List);
+                    let list = (!rewatch).then(|| link.query("", &Query::List));
                     Ok(Some((link, list)))
                 })
                 .await;
@@ -185,16 +191,17 @@ impl Chat {
                 match result {
                     Ok(Some((link, list))) => {
                         chat.paired = true;
-                        let (chats, folders) = match list {
-                            Ok(Reply::Chats { chats, folders }) => (chats, folders),
-                            Ok(_) => unreachable!("checked list response"),
-                            Err(e) => {
-                                chat.lost(e, w, cx);
-                                return;
+                        if let Some(list) = list {
+                            match list {
+                                Ok(Reply::Chats { chats, folders }) => chat.replace_session_catalog(chats, folders),
+                                Ok(_) => unreachable!("checked list response"),
+                                Err(e) => {
+                                    chat.lost(e, w, cx);
+                                    return;
+                                }
                             }
-                        };
+                        }
                         chat.link = Some(link);
-                        chat.replace_session_catalog(chats, folders);
                         chat.stop_retry();
                         // Only restore an existing visit on reconnect. A different
                         // session must never inherit an unconfirmed draft.
@@ -286,6 +293,7 @@ impl Chat {
         self.request_draft = Draft::default();
         self.question = 0;
         self.saved.clear();
+        self.submissions = Submissions::default();
         self.editor = Draft::default();
         self.attachment = None;
         self.unconfirmed = false;
@@ -313,13 +321,13 @@ impl Chat {
         .detach();
     }
     fn stop_visit(&mut self) {
+        self.child = None;
         self.watch = None;
         self.visit += 1;
-        if self.pending_send {
+        if self.submissions.interrupted(&mut self.editor, &mut self.attachment) {
             self.unconfirmed = true;
         }
         self.pending = false;
-        self.pending_send = false;
         self.ready = false;
         self.thinking = None;
         self.loading = false;
@@ -370,11 +378,14 @@ impl Chat {
             return;
         }
         self.dismiss(w, cx);
-        let reopening = (self.active.as_ref() == Some(&id))
-            .then(|| self.thread.take_reopening_input())
-            .flatten();
+        // A reconnect is a new watch, but not a new document. Leave the
+        // old read-only transcript painted until we have an authenticated
+        // replacement. The new watch UUID invalidates old paging handles.
+        let resume = self.active.as_ref() == Some(&id) && self.thread.tail.chat == id;
+        let reopening = resume.then(|| self.thread.take_reopening_input()).flatten();
         if let Some(old) = self.active.take()
-            && (self.unconfirmed || !self.editor.text.is_empty() || self.attachment.is_some())
+            && (self.unconfirmed || !self.editor.text.is_empty() || self.attachment.is_some()
+                || self.submissions.has_retained())
         {
             // Keep the delivery warning even if the user cleared the composer.
             self.saved.insert(
@@ -383,23 +394,30 @@ impl Chat {
                     std::mem::take(&mut self.editor),
                     self.attachment.take(),
                     self.unconfirmed,
+                    std::mem::take(&mut self.submissions),
                 ),
             );
         }
-        (self.editor, self.attachment, self.unconfirmed) =
+        (self.editor, self.attachment, self.unconfirmed, self.submissions) =
             self.saved.remove(&id).unwrap_or_default();
         self.notice = None;
         self.active = Some(id.clone());
         self.ready = false;
         self.visit += 1;
-        self.reset_transcript();
+        if !resume {
+            self.reset_transcript();
+            self.list.set_follow_mode(FollowMode::Tail);
+        } else {
+            self.thread.detail = None;
+            self.thread.tail.requests.clear();
+            self.thread.tail.run_id = None;
+        }
         if !self.thread.reopen_input(reopening) {
             self.request_draft = Draft::default();
             self.question = 0;
         } else {
             self.request_draft.marked = None;
         }
-        self.list.set_follow_mode(FollowMode::Tail);
         self.watch = None;
         self.loading = false;
         self.queued_detail = None;
@@ -412,9 +430,9 @@ impl Chat {
                 return;
             }
         };
-        self.watch = Some(Watch(stream.clone()));
+        let (inbox, rx) = crate::watch::Inbox::new();
+        self.watch = Some(Watch(stream.clone(), inbox.clone()));
         let visit = self.visit;
-        let (tx, rx) = async_channel::bounded(2);
         // Blocking Iroh calls are cancellable and never occupy the GPUI executor
         // for the lifetime of a watch. A bounded mailbox limits slow renders.
         std::thread::spawn(move || {
@@ -424,37 +442,40 @@ impl Chat {
                 let mut chunk = vec![0; proteus_phone::READ_BUFFER_BYTES];
                 loop {
                     let count = stream.read_into(&mut chunk).map_err(|_| Failure::Link)?;
-                    frames.feed(&chunk[..count], &id, |s| {
-                        tx.send_blocking(Ok(s))
-                            .map_err(|_| Failure::Link)
-                    })?;
+                    frames.feed(&chunk[..count], &id, |s| inbox.publish(Ok(s)))?;
                 }
             };
             if let Err(e) = run() {
-                let _ = tx.send_blocking(Err(e));
+                let _ = inbox.publish(Err(e));
             }
         });
         self.watching = Some(cx.spawn_in(w, async move |this, cx| {
-            while let Ok(event) = rx.recv().await {
+            while rx.recv().await.is_ok() {
                 if !this
                     .update_in(cx, |chat, w, cx| {
                         if visit != chat.visit {
                             return false;
                         }
-                        match event {
-                            Ok(state) => {
-                                let reset = !chat.ready;
-                                let previous = (!reset).then_some(&chat.thread.tail);
-                                apply_watch_summary(&mut chat.sessions, &state, previous);
-                                chat.replace(state, reset, w, cx);
-                                chat.ready = true;
-                                chat.retry = 0;
+                        let Some(watch) = &chat.watch else { return false; };
+                        if !w.is_window_active() {
+                            // Activation re-signals this inbox. Keep draining the
+                            // network without allocating/rendering virtual rows.
+                            return true;
+                        }
+                        let (state, failure) = watch.1.take();
+                        if let Some(state) = state {
+                            let previous = chat.ready.then_some(&chat.thread.tail);
+                            apply_watch_summary(&mut chat.sessions, &state, previous);
+                            chat.replace(state, !chat.ready && !resume, w, cx);
+                            chat.ready = true;
+                            chat.retry = 0;
+                            if failure.is_none() {
                                 chat.apply_deferred(w, cx);
                             }
-                            Err(e) => {
-                                chat.watch_failed(e, w, cx);
-                                return false;
-                            }
+                        }
+                        if let Some(error) = failure {
+                            chat.watch_failed(error, w, cx);
+                            return false;
                         }
                         cx.notify();
                         true
@@ -601,6 +622,18 @@ impl Chat {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.document.is_some() {
+            if self.pager.stale {
+                if origin == HistoryLoad::Tap {
+                    self.read_document(None, w, cx);
+                }
+            } else if origin == HistoryLoad::Tap || self.show_jump || !self.list.is_following_tail() {
+                // A short latest page must keep polling until the user goes
+                // back in history, not silently enter reading mode on mount.
+                self.read_document(Some(cursor), w, cx);
+            }
+            return;
+        }
         if !self.ready
             || self.link.is_none()
             || self.thread.previous() != Some(cursor)
@@ -700,7 +733,10 @@ impl Chat {
                 return;
             }
             self.pending = true;
-            self.pending_send = matches!(q, Query::Do(Action::Send(..)));
+            if matches!(q, Query::Do(Action::Send(..))) {
+                self.submissions.begin(&mut self.editor, &mut self.attachment);
+                w.notify_text_input_changed(&self.focus);
+            }
         } else {
             if self.loading || self.pending {
                 return;
@@ -710,7 +746,6 @@ impl Chat {
         let folder_revision = matches!(q, Query::Folders(..)).then_some(self.folder_revision);
         let id = self.active.clone().unwrap_or_default();
         let scroll_revision = self.scroll_revision.get();
-        let draft_revision = self.editor.text_revision();
         let visit = self.visit;
         if history.is_none() && !matches!(q, Query::Detail(..)) {
             self.notice = None;
@@ -749,7 +784,6 @@ impl Chat {
                     }
                 } else if write {
                     chat.pending = false;
-                    chat.pending_send = false;
                 } else {
                     chat.loading = false;
                 }
@@ -809,19 +843,9 @@ impl Chat {
                                 chat.thread.acknowledge_input_answer(revision);
                             }
                         }
-                        Query::Do(Action::Send(text, _)) => {
-                            // An edit-and-retype can have the same text as the
-                            // send, but it no longer owns the submitted draft.
-                            if chat.editor.text_revision() == draft_revision
-                                && chat.editor.text == text
-                            {
-                                chat.editor = Draft::default();
-                                w.notify_text_input_changed(&chat.focus);
-                            }
-                            chat.attachment = None;
-                            chat.unconfirmed = false;
-                            // A newer reading gesture wins over the send's
-                            // default jump. The ACK still clears the composer.
+                        Query::Do(Action::Send(..)) => {
+                            chat.submissions.acknowledge();
+                            // A newer reading gesture wins over the send's default jump.
                             if chat.pager.should_follow_send(
                                 scroll_revision,
                                 chat.scroll_revision.get(),
@@ -842,8 +866,10 @@ impl Chat {
                                 if !detail_current || !chat.open_tool_detail_is_live(*watch, row)) => {}
                     Err(e) => {
                         let sending = matches!(q, Query::Do(Action::Send(..)));
-                        if sending && e.send_delivery_uncertain() {
-                            chat.unconfirmed = true;
+                        if sending {
+                            chat.submissions.interrupted(&mut chat.editor, &mut chat.attachment);
+                            chat.unconfirmed = e.send_delivery_uncertain();
+                            w.notify_text_input_changed(&chat.focus);
                         }
                         if matches!(e, Failure::Link | Failure::Denied) {
                             chat.lost(e, w, cx);

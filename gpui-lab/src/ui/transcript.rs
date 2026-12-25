@@ -88,8 +88,7 @@ fn replace_virtual_rows(
     thread: &Thread, items: &mut Vec<Row>, stable: usize, had_activity: bool, compact_tools: bool,
 ) -> usize {
     if stable == 0 {
-        // Live snapshots usually have no archived prefix, but they can
-        // reuse the list's allocation even though none of its rows are stable.
+        // Even a fully replaced window can reuse the list allocation.
         items.clear();
         thread.for_each_display_row_from(0, thread.thinking(), compact_tools, None, |row| items.push(row));
         compact_projection(items);
@@ -545,7 +544,8 @@ impl Chat {
             self.disclosures = Default::default();
         }
         let before = self.thread.retained_history_rows();
-        let had_activity = before > 0 && self.thread.thinking();
+        let shared = if reset { 0 } else { self.thread.identical_live_prefix(&state) };
+        let had_activity = self.thread.thinking();
         if !self.thread.replace(state) {
             if self.panel == Some(Panel::Request) {
                 self.dismiss(w, cx);
@@ -555,7 +555,8 @@ impl Chat {
         }
         // A sliding live window can retire previously live tool rows and
         // clear their watch. Only trust the prefix before both boundaries.
-        let stable = before.min(self.thread.retained_history_rows());
+        let after = self.thread.retained_history_rows();
+        let stable = if before == after { before + shared } else { before.min(after) };
         if !self.thread.thinking() {
             self.thinking = None;
         } else if new_run || self.thinking.is_none() {
@@ -851,8 +852,8 @@ impl Chat {
             _ => spacing::NOTE_SPACING,
         }.after_user(after_user);
         let mut body = col()
-            .text_size(px(self.look.text_size as f32))
-            .line_height(px(self.look.text_size as f32 * 1.5))
+            .text_size(px(self.chat_size()))
+            .line_height(px(self.chat_size() * 1.5))
             .w_full()
             .px(px(15.))
             .pt(px(spacing.top_px(i == 0 && !self.thread.has_earlier_row())))
@@ -906,17 +907,21 @@ impl Chat {
                     body =
                         match m.role {
                             Role::User => {
-                                body.child(
-                                    row().justify_end().child(
-                                        shared::user_surface(
-                                            ("bubble", k).into(),
-                                            rgb(FIELD).into(),
-                                            rgb(INK).into(),
-                                            self.corners(),
-                                        )
-                                        .child(self.selectable(k, m.text.as_str(), vec![], cx)),
-                                    ),
-                                )
+                                let queue = crate::session::queued_text(m);
+                                let mut user = col().items_end().gap_0p5();
+                                let text: SharedString = match queue {
+                                    Some((_, text)) => crate::tool_preview::format::peek_block(text, 8, 1024).into(),
+                                    None => m.text.as_str().into(),
+                                };
+                                if !text.is_empty() {
+                                    user = user.child(shared::user_surface(
+                                        ("bubble", k).into(), rgb(FIELD).into(), rgb(INK).into(), self.corners(),
+                                    ).child(self.selectable(k, text, vec![], cx)));
+                                }
+                                if let Some((label, _)) = queue {
+                                    user = user.child(small().line_height(px(20.)).child(label));
+                                }
+                                body.child(user)
                             }
                             _ => {
                                 let text = if matches!(m.role, Role::Assistant) {
@@ -1000,13 +1005,24 @@ impl Chat {
         cx.notify();
         open
     }
+    // Desktop: a compact text line plus the two TOOL_SPACING edges.
+    // A standalone row already gets those edges from the virtual list.
+    // Keep the full row tappable without a second menu-sized padding box.
+    fn tool_line(id: impl Into<ElementId>, title: &str, grouped: bool) -> Stateful<Div> {
+        let edges = spacing::TOOL_SPACING.top_px(false) + spacing::TOOL_SPACING.bottom_px();
+        row().id(id).aria_label(title.to_owned()).w_full().min_w_0().flex_none()
+            .min_h(px(24. + if grouped { edges } else { 0. }))
+            .gap_2().text_size(px(14.)).line_height(px(23.))
+            .text_color(rgb(DIM)).active(|d| d.text_color(rgb(INK)))
+    }
+
     fn tools(
         &self, index: usize, r: Range<usize>, status: &OnceCell<ToolGroup>, cx: &Context<Self>,
     ) -> Div {
         let visit = self.visit;
         let now = Instant::now();
         let rows = self.thread.rows.range(r.clone());
-        let compact = if self.look.compact_tools {
+        let compact = if self.look.compact_tools && !(r.len() == 1 && self.thread.rows[r.start].child.is_some()) {
             let first = &self.thread.rows[r.start];
             let id = format!("chain:{}", tool_chain(first));
             let member = first.id.clone();
@@ -1015,18 +1031,12 @@ impl Chat {
             let progress = self.disclosures.progress(&id, open, now);
             let status = *status.get_or_init(|| self.archived_tool_status.status(&self.thread, r.clone()));
             let (glyph, color) = status_icon(status.status);
-            let header = line(("chain", group), "Вызовы инструментов")
-                .ml(px(-9.))
+            let header = Self::tool_line(("chain", group), "Вызовы инструментов", true)
                 .child(status_glyph(glyph, color))
-                .child(
-                    small()
-                        .text_size(px(14.))
-                        .child(shared::tool_count(r.len(), 0)),
-                )
-                .when(status.excluded > 0, |header| {
+                .child(div().min_w_0().truncate().child(shared::tool_count(r.len(), 0)))
+                .when(!open && status.excluded > 0, |header| {
                     header.child(icon("archive", 13., QUIET))
                         .when(status.excluded == r.len(), |h| h.opacity(shared::OUTSIDE_CONTEXT_OPACITY))
-                        .when(status.excluded < r.len(), |h| h.child(small().child(status.excluded.to_string())))
                 })
                 .child(motion::chevron("group-chevron", open, 14., cx))
                 .on_click(cx.listener(move |chat, _, _, cx| {
@@ -1049,6 +1059,21 @@ impl Chat {
         for m in rows {
             let (glyph, color) = status_icon(ToolStatus::for_message(m));
             let layout = m.tool_layout.as_ref();
+            if let Some(handle) = m.child.clone() {
+                let label = handle.title.clone();
+                let entry = Self::tool_line(("child", key(&m.id, 0)), &label, true)
+                    .when(compact.is_some(), |d| d.pl_4())
+                    .child(icon("messages-square", 15., DIM))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(status_glyph(glyph, color))
+                    .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)).opacity(shared::OUTSIDE_CONTEXT_OPACITY))
+                    .child(icon("chevron-right", 14., DIM))
+                    .on_click(cx.listener(move |chat, _, w, cx| {
+                        if chat.visit == visit { chat.show_child(handle.clone(), w, cx); }
+                    }));
+                contents = contents.child(entry);
+                continue;
+            }
             let watch = layout.and_then(|l| l.watch);
             let id = m.id.clone();
             let k = key(&id, 0);
@@ -1058,12 +1083,11 @@ impl Chat {
                 Some(n) => n,
                 None => m.text.split(" · ").next().unwrap_or("Tool"),
             };
-            let mut tool = col().ml(px(if layout.is_some_and(|l| l.parent.is_some()) {
-                29.
-            } else {
-                11.
-            }));
-            let heading = line(("tool", k), name)
+            let grouped = compact.is_some();
+            let mut tool = col().min_w_0()
+                .when(grouped, |d| d.pl_4())
+                .when(layout.is_some_and(|l| l.parent.is_some()), |d| d.ml_4());
+            let heading = Self::tool_line(("tool", k), name, grouped)
                 .child(status_glyph(glyph, color))
                 .child(div().text_size(px(14.)).truncate().child(name.to_string()))
                 .when_some(layout.and_then(|l| l.patch), |d, (a, b)| {
@@ -1082,7 +1106,7 @@ impl Chat {
             tool = tool.child(heading);
             let progress = self.disclosures.progress(&m.id, expanded, now);
             if expanded || progress.is_some() {
-                let mut details = col().min_w_0().w_full();
+                let mut details = col().min_w_0().w_full().pt_1();
                 if let Some((_, detail)) = self.thread.detail.as_ref().filter(|(id, _)| id == &m.id)
                 {
                     for (n, text) in [&detail.subject, &detail.output].into_iter().enumerate() {

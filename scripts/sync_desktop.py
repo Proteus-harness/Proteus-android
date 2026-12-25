@@ -22,6 +22,8 @@ SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
 # Desktop's window manager or gpui-component. Keep the original text and
 # record the exact revision and hash, just as for whole shared files.
 PARTS = {
+    "metric_count.rs": ("src/ui/extensions/declarative/badge/metric.rs", [
+        ("/// Keep the narrow rail label", "#[derive(Clone, Copy, Debug,")]),
     "scroll_fades.rs": ("src/ui/wheel/fades.rs", [
         ("pub(in crate::ui) const PANEL", "/// Preserve the child's own layout ID.")]),
     "bottom_fade.rs": ("src/ui/fade.rs", [

@@ -1,4 +1,5 @@
-//! Desktop's settings surfaces, with a horizontal page bar on narrow phones.
+//! One feature list; only the caption editor and widget placement drill down.
+mod widgets;
 use super::*;
 use crate::appearance::{Motion, tick};
 use std::{cell::Cell, rc::Rc};
@@ -32,9 +33,9 @@ const MOTIONS: [(Motion, &str); 3] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
-    Chat,
-    Interface,
-    Widgets,
+    Root,
+    Caption,
+    Widget(Widget),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
@@ -48,11 +49,6 @@ pub(super) enum Control {
 enum TranscriptFlag {
     CompactTools,
     AutoScroll,
-}
-
-enum WidgetSetting {
-    Pinned,
-    Visible,
 }
 
 fn fit_motion_menu(
@@ -88,15 +84,37 @@ fn fit_motion_menu(
     (width, left, height, offset, up)
 }
 
-fn section(name: &'static str) -> Div {
-    shared::section()
+fn heading(title: &'static str) -> Div {
+    div()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
+}
+fn section(title: &'static str) -> Div {
+    shared::section().flex_none().child(heading(title))
+}
+fn cell(content: impl IntoElement, divider: bool) -> Div {
+    col()
+        .relative()
         .flex_none()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+        .when(divider, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_4()
+                    .right_4()
+                    .top_0()
+                    .h(px(1.))
+                    .bg(rgb(INK).opacity(0.065)),
+            )
+        })
+        .child(content)
 }
 fn setting(name: &str) -> Div {
     shared::setting_row()
+        .flex_row()
         .items_center()
-        .min_h(px(42.))
+        .min_h(px(44.))
         .gap_2()
         .child(div().flex_1().min_w_0().child(name.to_owned()))
 }
@@ -146,10 +164,7 @@ impl Chat {
 
     fn flag(&self, flag: TranscriptFlag, cx: &Context<Self>) -> Stateful<Div> {
         let (name, on) = match flag {
-            TranscriptFlag::CompactTools => (
-                "Компактные цепочки инструментов",
-                self.look.compact_tools,
-            ),
+            TranscriptFlag::CompactTools => ("Группировать вызовы", self.look.compact_tools),
             TranscriptFlag::AutoScroll => ("Автопрокрутка", self.look.autoscroll),
         };
         setting(name)
@@ -169,7 +184,7 @@ impl Chat {
         inside: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.panel != Some(Panel::Appearance) || self.page != Page::Chat {
+        if !self.on_settings_page(Page::Caption) {
             return false;
         }
         match phase {
@@ -197,7 +212,7 @@ impl Chat {
         true
     }
 
-    fn chat_options(&self, cx: &Context<Self>) -> Div {
+    fn caption_options(&self, cx: &Context<Self>) -> Div {
         let mut fields = self.card().relative();
         let mut order = self.look.clone();
         if let Some((from, to)) = self.reorder {
@@ -205,9 +220,19 @@ impl Chat {
         }
         for (i, field) in order.order.iter().copied().enumerate() {
             let name = field.title();
-            fields = fields.child(
-                setting(name)
+            fields = fields.child(cell(
+                shared::setting_row()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
                     .id(("stamp", field as usize))
+                    .child(
+                        col()
+                            .flex_none()
+                            .gap(px(3.))
+                            .children((0..3).map(|_| div().h(px(1.)).w(px(12.)).bg(rgb(DIM)))),
+                    )
+                    .child(div().flex_1().min_w_0().child(name))
                     .aria_label(name)
                     .h(px(44.))
                     .when(self.reorder.is_some_and(|(_, at)| at == i), |d| {
@@ -216,13 +241,17 @@ impl Chat {
                     .active(|d| d.bg(rgb(HOVER)))
                     .child(toggle(self.look.enabled(field), self.corners(), cx))
                     .on_click(cx.listener(move |chat, _, _, cx| {
+                        if !chat.on_settings_page(Page::Caption) {
+                            return;
+                        }
                         let v = chat.look.toggle(field);
                         *v = !*v;
                         chat.persist();
                         chat.list.remeasure();
                         cx.notify();
                     })),
-            );
+                i > 0,
+            ));
         }
         let entity = cx.entity();
         fields = fields.child(
@@ -267,33 +296,7 @@ impl Chat {
             .absolute()
             .inset_0(),
         );
-        col()
-            .gap(px(22.))
-            .child(
-                section("Диалог").child(
-                    self.card()
-                        .child(self.numeric(
-                            "Размер текста",
-                            Control::Font,
-                            12,
-                            22,
-                            self.look.text_size as usize,
-                            "px",
-                            cx,
-                        ))
-                        .child(self.flag(TranscriptFlag::CompactTools, cx))
-                        .child(self.flag(TranscriptFlag::AutoScroll, cx)),
-                ),
-            )
-            .child(
-                section("Подпись ответа")
-                    .child(
-                        small()
-                            .text_color(rgb(QUIET))
-                            .child("Удерживайте строку и перетащите её, чтобы изменить порядок."),
-                    )
-                    .child(fields),
-            )
+        fields
     }
     fn motion_selector(&self, cx: &Context<Self>) -> Div {
         let label = MOTIONS
@@ -385,208 +388,72 @@ impl Chat {
             .pl(left)
             .when(up, |d| d.justify_end().pb(offset))
             .when(!up, |d| d.pt(offset))
-            .when(!frame.closing, |d| d.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .id("motion-dismiss")
-                    .occlude()
-                    .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
-            ))
+            .when(!frame.closing, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .id("motion-dismiss")
+                        .occlude()
+                        .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
+                )
+            })
             .when(width > px(0.) && height > px(0.), |d| {
                 d.child(motion::surface(menu, frame, travel, cx))
             })
     }
-    fn interface_options(&self, cx: &Context<Self>) -> Div {
-        col()
-            .gap(px(22.))
-            .child(
-                section("Интерфейс").child(
-                    self.card()
-                        .child(self.numeric(
-                            "Скругление углов",
-                            Control::Radius,
-                            0,
-                            32,
-                            self.look.corners as usize,
-                            "px",
-                            cx,
-                        ))
-                        .child(self.numeric(
-                            "Размер виджетов",
-                            Control::Scale,
-                            80,
-                            125,
-                            (self.look.scale * 100.).round() as usize,
-                            "%",
-                            cx,
-                        ))
-                        .child(self.motion_selector(cx)),
-                ),
-            )
-            .child(
-                section("Предпросмотр").child(
-                    self.card()
-                        .p_3()
-                        .gap_2()
-                        .child(
-                            row().justify_end().child(
-                                shared::user_surface(
-                                    "preview-bubble".into(),
-                                    rgb(FIELD).into(),
-                                    rgb(INK).into(),
-                                    self.corners(),
-                                )
-                                .child("Проверь историю на телефоне"),
-                            ),
-                        )
-                        .child(
-                            small()
-                                .text_size(px(14. * self.look.scale))
-                                .child("264 TPS"),
-                        ),
-                ),
-            )
+    pub(super) fn on_settings_page(&self, page: Page) -> bool {
+        self.panel == Some(Panel::Appearance) && self.page == page
     }
-    fn toggle_widget(&mut self, widget: Widget, setting: WidgetSetting, cx: &mut Context<Self>) {
-        if self.panel != Some(Panel::Appearance) || self.page != Page::Widgets {
+
+    pub(super) fn settings_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.panel != Some(Panel::Appearance) || self.page == page {
             return;
         }
-        // A retained settings row owns the widget it displayed, not a slot
-        // that may now belong to another widget after a reorder or reset.
-        let Some(placement) = self.look.widgets.0.iter_mut().find(|p| p.widget == widget) else {
-            return;
-        };
-        let value = match setting {
-            WidgetSetting::Pinned => &mut placement.pinned,
-            WidgetSetting::Visible => &mut placement.visible,
-        };
-        *value = !*value;
-        self.persist();
+        self.slider = None;
+        self.motion_menu = None;
+        self.reorder = None;
+        if page != Page::Root {
+            self.settings_scroll[1].set_offset(Point::default());
+        }
+        self.page = page;
         cx.notify();
     }
 
-    fn widget_options(&self, cx: &Context<Self>) -> Div {
-        let mut group = section("Виджеты").child(small().text_color(rgb(QUIET)).child(
-            "Для переноса удерживайте виджет в чате. Закреплённые виджеты остаются на месте.",
-        ));
-        for p in self.look.widgets.0.iter().copied() {
-            let widget = p.widget;
-            let (title, glyph) = match widget {
-                Widget::Model => ("Model", "settings-2"),
-                Widget::Usage => ("Объём", "chart-column"),
-                Widget::Speed => ("Скорость (TPS)", "gauge"),
-            };
-            let lane = match p.lane {
-                Lane::Dock => "Над полем ввода",
-                Lane::Controls => "В поле ввода",
-                Lane::Header => "Верхняя панель",
-            };
-            let side = if p.end { "справа" } else { "слева" };
-            group = group.child(
-                self.card().child(
-                    shared::setting_row()
-                        .items_center()
-                        .gap_2()
-                        .py_2()
-                        .child(icon(glyph, 18., INK))
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(title)
-                                .child(small().child(format!("{lane} · {side}"))),
-                        )
-                        .child(
-                            button(
-                                ("pin", widget as usize),
-                                if p.pinned {
-                                    "Открепить"
-                                } else {
-                                    "Закрепить"
-                                },
-                            )
-                            .when(p.pinned, |d| d.bg(rgb(EDGE)))
-                            .child(icon("pin", 16., if p.pinned { BLUE } else { DIM }))
-                            .on_click(cx.listener(
-                                move |chat, _, _, cx| {
-                                    chat.toggle_widget(widget, WidgetSetting::Pinned, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            button(("visible", widget as usize), title)
-                                .child(toggle(p.visible, self.corners(), cx))
-                                .on_click(cx.listener(move |chat, _, _, cx| {
-                                    chat.toggle_widget(widget, WidgetSetting::Visible, cx);
-                                })),
-                        ),
-                ),
-            );
-        }
-        group.child(
-            action("reset-layout", "Вернуть исходное расположение")
-                .text_color(rgb(BLUE))
-                .on_click(cx.listener(|chat, _, _, cx| {
-                    chat.look.widgets = Default::default();
-                    chat.persist();
-                    cx.notify()
-                })),
-        )
-    }
-    pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
-        let pages = [
-            (Page::Chat, "Чат", "message-square"),
-            (Page::Interface, "Внешний вид", "palette"),
-            (Page::Widgets, "Виджеты", "blocks"),
-        ];
-        let nav = row()
-            .flex_none()
-            .id("pages")
-            .overflow_x_scroll()
-            .px_2()
-            .gap_0p5()
-            .children(pages.into_iter().map(|(page, name, glyph)| {
-                let active = self.page == page;
-                button(("page", page as usize), name)
-                    .relative()
-                    .px(px(10.))
-                    .gap(px(6.))
-                    .when(active, |d| {
-                        d.child(shared::tab_surface(self.corners() * 0.5).bg(rgb(TAB)))
-                    })
-                    .child(icon(glyph, 15., if active { INK } else { QUIET }))
-                    .child(
-                        div()
-                            .relative()
-                            .text_color(rgb(if active { INK } else { QUIET }))
-                            .child(name),
-                    )
-                    .on_click(cx.listener(move |chat, _, _, cx| {
-                        chat.page = page;
-                        chat.slider = None;
-                        chat.reorder = None;
-                        cx.notify();
-                    }))
-            }));
-        let (key, body) = match self.page {
-            Page::Chat => ("chat", self.chat_options(cx)),
-            Page::Interface => ("appearance", self.interface_options(cx)),
-            Page::Widgets => ("widgets", self.widget_options(cx)),
-        };
-        let content = col()
-            .w_full()
-            .flex_none()
-            .p_4()
-            .gap(px(22.))
-            .child(body.flex_none())
-            .when(self.paired && self.page == Page::Interface, |d| {
+    fn settings_home(&self, cx: &Context<Self>) -> Div {
+        let chat = self
+            .card()
+            .child(self.numeric("Размер текста", Control::Font, cx))
+            .child(cell(self.flag(TranscriptFlag::AutoScroll, cx), true))
+            .child(cell(self.flag(TranscriptFlag::CompactTools, cx), true))
+            .child(cell(
+                setting("Подпись ответа")
+                    .id("caption-settings")
+                    .aria_label("Подпись ответа")
+                    .active(|d| d.bg(rgb(HOVER)))
+                    .child(icon("chevron-right", 14., DIM))
+                    .on_click(cx.listener(|chat, _, _, cx| chat.settings_page(Page::Caption, cx))),
+                true,
+            ));
+        let appearance = self
+            .card()
+            .child(self.numeric("Скругление", Control::Radius, cx))
+            .child(cell(self.motion_selector(cx), true));
+        col()
+            .gap_5()
+            .child(section("Чат").child(chat))
+            .child(section("Внешний вид").child(appearance))
+            .child(self.widget_options(cx))
+            .when(self.paired, |d| {
                 d.child(
                     section("Подключение").child(
                         self.card().child(
-                            line("unpair", "Отвязать устройство")
+                            setting("Отвязать устройство")
+                                .id("unpair")
+                                .aria_label("Отвязать устройство")
+                                .text_color(rgb(RED))
+                                .active(|d| d.bg(rgb(HOVER)))
                                 .child(icon("unlink", 16., RED))
-                                .child(div().text_color(rgb(RED)).child("Отвязать устройство"))
                                 .on_click(
                                     cx.listener(|chat, _, w, cx| chat.open(Panel::Forget, w, cx)),
                                 ),
@@ -594,16 +461,21 @@ impl Chat {
                     ),
                 )
             })
-            .when(self.demo && self.page == Page::Chat, |d| {
-                d.child(
-                    action("close-example", "Выйти из примера")
-                        .bg(rgb(FIELD))
-                        .on_click(cx.listener(|chat, _, w, cx| {
-                            chat.dismiss(w, cx);
-                            chat.back(w, cx);
-                        })),
-                )
-            });
+    }
+
+    pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
+        let (title, body) = match self.page {
+            Page::Root => ("Настройки", self.settings_home(cx)),
+            Page::Caption => ("Подпись ответа", self.caption_options(cx)),
+            Page::Widget(widget) => (widgets::name(widget), self.widget_detail(widget, cx)),
+        };
+        let scroll = &self.settings_scroll[usize::from(self.page != Page::Root)];
+        let content = col()
+            .w_full()
+            .max_w(px(752.))
+            .flex_none()
+            .p_4()
+            .child(body.flex_none());
         col()
             .flex_1()
             .min_h_0()
@@ -611,7 +483,7 @@ impl Chat {
             .line_height(px(20.))
             .child(
                 row()
-                    .h(px(44.))
+                    .h(px(46.))
                     .flex_none()
                     .child(
                         button("back", "Назад")
@@ -620,57 +492,84 @@ impl Chat {
                     )
                     .child(
                         div()
-                            .text_size(px(20.))
+                            .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Настройки"),
+                            .child(title),
                     ),
             )
-            .child(nav)
             .child(
                 col()
-                    .id("settings-scroll")
-                    .bg(rgb(BG))
-                    .items_center()
-                    .rounded_t(self.corners())
-                    .min_h_0()
                     .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.settings_scroll[self.page as usize])
-                    // The centered scroller must constrain the transition host,
-                    // not shrink-wrap its sliders to their minimum widths.
-                    .child(col().flex_none().w_full().max_w(px(752.)).child(
-                        motion::PageTransition::new(
-                            "settings-page",
-                            key,
-                            content.into_any_element(),
-                        ),
-                    )),
+                    .min_h_0()
+                    .relative()
+                    .rounded_t(self.corners())
+                    .overflow_hidden()
+                    .bg(rgb(BG))
+                    .child(
+                        col()
+                            .id("settings-scroll")
+                            .min_h_0()
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .track_scroll(scroll)
+                            .child(
+                                col()
+                                    .flex_none()
+                                    .w_full()
+                                    .child(motion::PageTransition::new(
+                                        "settings-page",
+                                        title,
+                                        col()
+                                            .w_full()
+                                            .items_center()
+                                            .child(content)
+                                            .into_any_element(),
+                                    )),
+                            ),
+                    )
+                    .child(fades::panel(scroll.clone(), BG)),
             )
     }
-    #[allow(clippy::too_many_arguments)]
-    fn numeric(
-        &self,
-        title: &'static str,
-        control: Control,
-        min: usize,
-        max: usize,
-        value: usize,
-        unit: &str,
-        cx: &Context<Self>,
-    ) -> Div {
-        let pos = self.scrub(control).unwrap_or(value - min).min(max - min);
+
+    // Live values are sampled by the actual controls, not copied into a
+    // separate preview. Only Ended commits; Cancelled discards the sample.
+    pub(super) fn corners(&self) -> Pixels {
+        px(self
+            .scrub(Control::Radius)
+            .map_or(self.look.corners, |n| n as f32))
+    }
+    pub(super) fn chat_size(&self) -> f32 {
+        self.scrub(Control::Font)
+            .map_or(self.look.text_size as f32, |n| (n + 12) as f32)
+    }
+    pub(super) fn widget_scale(&self) -> f32 {
+        self.scrub(Control::Scale)
+            .map_or(self.look.scale, |n| (n + 80) as f32 / 100.)
+    }
+
+    fn numeric(&self, title: &'static str, control: Control, cx: &Context<Self>) -> Div {
+        let (min, max, value, unit) = match control {
+            Control::Font => (12, 22, self.chat_size() as usize, "px"),
+            Control::Scale => (80, 125, (self.widget_scale() * 100.).round() as usize, "%"),
+            Control::Radius => (0, 32, (self.corners() / px(1.)) as usize, "px"),
+            Control::Effort => unreachable!("effort is a model setting"),
+        };
         setting(title).child(
             row()
-                .w(relative(0.53))
-                .min_w(px(116.))
-                .gap_1()
-                .child(self.track(control, Some(pos), max - min + 1, cx))
+                .w(relative(0.55))
+                .min_w(px(136.))
+                .gap_2()
+                .child(self.track(control, Some(value - min), max - min + 1, cx))
                 .child(
                     div()
                         .flex_none()
-                        .min_w(px(46.))
+                        .w(px(56.))
                         .text_right()
-                        .child(format!("{} {unit}", pos + min)),
+                        .text_color(rgb(QUIET))
+                        .when(control == Control::Font, |d| {
+                            d.text_size(px(self.chat_size()))
+                        })
+                        .child(format!("{value} {unit}")),
                 ),
         )
     }
@@ -682,12 +581,10 @@ impl Chat {
             .map(|(_, pos, _)| pos)
     }
     fn slider_surface_is_open(&self, key: Control) -> bool {
-        let page = match key {
-            Control::Font => Page::Chat,
-            Control::Radius | Control::Scale => Page::Interface,
-            Control::Effort => return self.panel == Some(Panel::Models),
-        };
-        self.panel == Some(Panel::Appearance) && self.page == page
+        match key {
+            Control::Effort => self.panel == Some(Panel::Models),
+            _ => self.on_settings_page(Page::Root),
+        }
     }
 
     fn adjust(
@@ -743,7 +640,7 @@ impl Chat {
                     self.persist();
                     // Radius changes paint/clip shape only. Keep measurements
                     // for all archived rows; the regular notify repaints them.
-                    if key != Control::Radius {
+                    if key == Control::Font {
                         self.list.remeasure();
                     }
                 }
@@ -817,8 +714,9 @@ impl Chat {
                         let clip = w.content_mask().bounds;
                         w.on_mouse_event(move |e: &TouchDragEvent, phase, w, cx| {
                             if !phase.bubble()
-                                || !b.contains(&e.start_position)
-                                || !clip.contains(&e.start_position)
+                                || (e.phase == TouchPhase::Started
+                                    && (!b.contains(&e.start_position)
+                                        || !clip.contains(&e.start_position)))
                             {
                                 return;
                             }

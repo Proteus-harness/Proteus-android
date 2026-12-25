@@ -415,6 +415,15 @@ fn desktop_interop() {
         if n > 1 {
             assert!(page.messages[0].outside_context);
             assert!(!page.messages[1].outside_context);
+            let link = page.messages[0].child.as_ref().unwrap();
+            for before in [None, Some(1)] {
+                let Reply::Child { page, .. } = query(Query::Child(link.watch, link.id, before)) else {
+                    panic!("expected child history")
+                };
+                assert_eq!(page.messages.len(), 1);
+                assert_eq!(page.older, before.is_none().then_some(1));
+                assert!(!page.active);
+            }
             c = page.older.unwrap()
         } else {
             assert_eq!(page.messages[0].text, "Начало чата")
@@ -445,6 +454,8 @@ fn desktop_interop() {
     act(Send("Далее".into(), None));
     let active = until(|s| s.messages.len() == 3);
     assert!(!active.messages[1].outside_context);
+    assert_eq!(active.context.unwrap().used, 1200);
+    assert_eq!(active.live_usage.as_ref().unwrap().output_tokens, Some(80));
     act(Cancel(active.run_id.unwrap()));
     let done = until(|s| s.run_id.is_none());
     assert!(done.messages[1].outside_context);
@@ -506,4 +517,24 @@ fn rejects_json_escape_expansion_and_preserves_the_exact_header_limit() {
         Query::Do(Action::Send("\u{0}".repeat(11_000), None)).encode("chat"),
         Err(Failure::TooLarge)
     ));
+}
+
+#[test]
+fn child_reads_are_scoped_to_a_document_watch_and_strictly_older_page() {
+    let w = Uuid::from_u128(4);
+    let id = Uuid::from_u128(5);
+    let mut data = json!({"type":"child","chat":"root","watch":w,"id":id,"before":4,
+        "page":{"messages":[],"active":true,"older":3,"clipped":false}});
+    let frame = parse(&serde_json::to_vec(&data).unwrap()).unwrap();
+    let read = Query::Child(w, id, Some(4));
+    assert!(read.accepts("root", &frame));
+    assert!(!read.accepts("other", &frame));
+    assert!(!Query::Child(id, w, Some(4)).accepts("root", &frame));
+    assert!(!Query::Child(w, id, None).accepts("root", &frame));
+    for invalid in [0, 4, 5] {
+        data["page"]["older"] = json!(invalid);
+        assert!(matches!(parse(&serde_json::to_vec(&data).unwrap()), Err(Failure::Protocol)));
+    }
+    let sample: ChildPage = serde_json::from_str(include_str!("../preview-child.json")).unwrap();
+    assert!(valid_rows(&sample.messages));
 }

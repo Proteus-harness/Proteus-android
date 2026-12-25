@@ -33,6 +33,10 @@ pub(super) fn chat(list: ListState) -> impl IntoElement {
 }
 
 pub(super) fn editor(scroll: ScrollHandle) -> impl IntoElement {
+    panel(scroll, FIELD)
+}
+
+pub(super) fn panel(scroll: ScrollHandle, background: u32) -> impl IntoElement {
     canvas(
         move |bounds, _, _| {
             let height = bounds.size.height;
@@ -42,7 +46,7 @@ pub(super) fn editor(scroll: ScrollHandle) -> impl IntoElement {
                 scroll.offset().y.into(),
             )
         },
-        |bounds, edges, window, _| paint(bounds, edges, rgb(FIELD).into(), PANEL, window),
+        move |bounds, edges, window, _| paint(bounds, edges, rgb(background).into(), PANEL, window),
     )
     .absolute()
     .inset_0()

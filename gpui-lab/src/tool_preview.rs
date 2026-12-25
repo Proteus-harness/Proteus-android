@@ -1,7 +1,7 @@
 //! Presentation of a single command or result. The source is always kept
 //! separate from the preview so Copy never copies a truncation marker.
 #[path = "../../branding/tool_format.rs"]
-mod format;
+pub(crate) mod format;
 include!("../../branding/tool_preview.rs");
 
 pub(crate) const PREVIEW_ROWS: usize = PEEK_LINES;

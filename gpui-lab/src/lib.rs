@@ -6,7 +6,11 @@ mod animation;
 mod appearance;
 #[cfg(any(test, target_os = "android"))]
 mod draft;
+#[cfg(any(test, target_os = "android"))]
+mod submission;
 mod history;
+#[cfg(any(test, target_os = "android"))]
+mod watch;
 #[cfg(any(test, target_os = "android"))]
 mod layout;
 #[cfg(any(test, target_os = "android"))]

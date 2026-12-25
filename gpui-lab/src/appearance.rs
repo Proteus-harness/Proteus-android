@@ -61,6 +61,13 @@ impl Appearance {
             return Self::default();
         };
         if let Some(o) = value.as_object_mut() {
+            // 0.2.5 saved exactly three placements. Append the new context
+            // meter without resetting a user's custom lanes, order or pins.
+            if let Some(a) = o.get_mut("widgets").and_then(|v| v.as_array_mut())
+                && a.len() == 3
+            {
+                a.push(serde_json::to_value(Layout::default().entry(Widget::Context)).unwrap());
+            }
             // Keep a damaged or differently typed scalar from resetting other
             // preferences. Leave correctly typed values and migrations alone.
             o.retain(|key, value| match key.as_str() {
@@ -212,6 +219,19 @@ mod tests {
         );
     }
     #[test]
+    fn old_widget_slots_keep_their_order_visibility_and_pin_on_upgrade() {
+        let mut a = Appearance::default();
+        a.widgets.place(Widget::Usage, crate::layout::Lane::Header, true, None);
+        a.widgets.entry_mut(Widget::Usage).pinned = true;
+        a.widgets.entry_mut(Widget::Model).visible = false;
+        let old: Vec<_> = a.widgets.0.iter().filter(|p| p.widget != Widget::Context).collect();
+        let v = serde_json::json!({"widgets":old});
+        let b = Appearance::load(&v.to_string());
+        assert_eq!(&b.widgets.0[..3], old.into_iter().copied().collect::<Vec<_>>());
+        assert!(b.widgets.entry(Widget::Context).visible);
+    }
+
+    #[test]
     fn unsupported_widget_layout_keeps_unrelated_preferences() {
         let mut saved = serde_json::to_value(Appearance {
             motion: Motion::Off,
@@ -316,7 +336,7 @@ mod tests {
         let model = saved.widgets.entry(Widget::Model);
         let usage = saved.widgets.entry(Widget::Usage);
         let pinned_usage = crate::layout::Placement { pinned: true, ..usage };
-        saved.widgets.0 = [usage, model, pinned_usage];
+        saved.widgets.0 = [usage, model, pinned_usage, saved.widgets.entry(Widget::Context)];
 
         let loaded = Appearance::load(&serde_json::to_string(&saved).unwrap());
         assert!(loaded.widgets.valid());
@@ -330,7 +350,7 @@ mod tests {
             widget: Widget::Speed,
             ..usage
         };
-        saved.widgets.0 = [usage, speed, pinned_usage];
+        saved.widgets.0 = [usage, speed, pinned_usage, saved.widgets.entry(Widget::Context)];
         let loaded = Appearance::load(&serde_json::to_string(&saved).unwrap());
         assert!(loaded.widgets.valid());
         assert_eq!(loaded.widgets.entry(Widget::Speed), speed);

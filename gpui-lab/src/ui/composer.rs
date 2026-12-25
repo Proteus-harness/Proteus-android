@@ -80,7 +80,6 @@ impl Chat {
             return;
         }
         let action = Action::Send(self.editor.text.clone(), self.attachment.clone());
-        self.dismiss(w, cx);
         self.query(Query::Do(action), w, cx);
     }
     fn discard_attachment(&mut self, visit: u64, rendered: &Weak<Upload>, cx: &mut Context<Self>) {
@@ -295,7 +294,7 @@ impl Chat {
         let visit = self.visit;
         let busy = self.thread.busy();
         let ready = self.can_send();
-        let scale = self.look.scale;
+        let scale = self.widget_scale();
         let question = self.thread.tail.requests.first();
         let action = if let Some(question) = question {
             let caption = match question {
@@ -310,17 +309,6 @@ impl Chat {
                 action("request", caption)
                     .text_color(rgb(BLUE))
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Request, w, cx)))
-                    .into_any_element(),
-            )
-        } else if self.pending_send {
-            Some(small().child("Отправляю…").into_any_element())
-        } else if busy && ready {
-            // A soft IME may have only a newline action. Keep Stop in the
-            // controls, not a second send icon or a duplicate activity label.
-            Some(
-                action("enqueue", "В очередь")
-                    .text_color(rgb(BLUE))
-                    .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx)))
                     .into_any_element(),
             )
         } else {
@@ -388,9 +376,11 @@ impl Chat {
                         })),
                 )
             })
-            .when(!busy, |el| {
+            // A touch keyboard may offer only newline: keep submission next
+            // to Stop instead of adding an extra row when the draft changes.
+            .when(!busy || ready, |el| {
                 el.child(
-                    button("send", "Отправить")
+                    button("send", if busy { "В очередь" } else { "Отправить" })
                         .min_w(px(30.))
                         .min_h(px(36.))
                         .child(
@@ -457,8 +447,24 @@ impl Chat {
         col()
             .flex_none()
             .px(px(12.))
-            .text_size(px(self.look.text_size as f32))
-            .line_height(px(self.look.text_size as f32 * 1.5))
+            .text_size(px(self.chat_size()))
+            .line_height(px(self.chat_size() * 1.5))
+            .when(self.submissions.has_retained(), |el| {
+                el.child(col().id("unsent").max_h(px(96.)).overflow_y_scroll()
+                    .children(self.submissions.drafts().map(|(id, caption)| {
+                        let label: String = caption.chars().take(200).collect();
+                        row().id(SharedString::from(id.to_string())).flex_none().min_h(px(36.)).gap_2()
+                            .child(small().text_color(rgb(BLUE)).child("Черновик"))
+                            .child(small().min_w_0().truncate().child(label))
+                            .on_click(cx.listener(move |chat, _, w, cx| {
+                                if chat.visit == visit && !chat.pending && !chat.picking {
+                                    chat.submissions.restore(id, &mut chat.editor, &mut chat.attachment);
+                                    chat.focus.focus(w, cx);
+                                    chat.changed(w, cx);
+                                }
+                            }))
+                    })))
+            })
             .when(has_dock, |el| {
                 el.child(shared::dock(shared::dock_color(bg, field), self.corners()).child(dock))
             })

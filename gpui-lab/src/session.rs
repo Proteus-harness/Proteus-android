@@ -10,6 +10,18 @@ use std::{
     sync::Arc,
 };
 
+/// The phone protocol before structured queue metadata sends a presentation
+/// prefix only on Desktop-owned synthetic rows. Never interpret user content
+/// as queue state, and never use this text to submit a server operation.
+pub(crate) fn queued_text(m: &Message) -> Option<(&'static str, &str)> {
+    if !matches!(m.role, Role::User) || !m.id.starts_with("queued-") {
+        return None;
+    }
+    [("В очереди · ", "В очереди"), ("Черновик · ", "Черновик")]
+        .into_iter()
+        .find_map(|(prefix, status)| m.text.strip_prefix(prefix).map(|text| (status, text)))
+}
+
 pub(crate) struct ReopeningInput {
     prompt: Prompt,
     answers: BTreeMap<String, Vec<String>>,
@@ -103,6 +115,16 @@ impl Thread {
             let spare = (self.rows.len() / 8).min(1024);
             self.rows.reserve_exact(additional + spare);
         }
+    }
+
+    /// The wire sends full snapshots, not deltas. Reuse measured rows only
+    /// through the first unequal display payload (including child handles,
+    /// disclosure state, footer metrics and context markers). Never scan the
+    /// archived prefix: the live window is bounded by the wire protocol.
+    pub fn identical_live_prefix(&self, incoming: &State) -> usize {
+        if self.tail.chat != incoming.chat { return 0; }
+        self.rows.range(self.start..).zip(&incoming.messages)
+            .take_while(|(old, new)| old == new).count()
     }
 
     /// Returns whether the pending form remains the same, including a
@@ -1111,6 +1133,7 @@ mod tests {
                     timestamp_ms: None,
                     tool_name: None,
                     outside_context: false,
+                    child: None,
                     tool_status: None,
                     tool_layout: Some(ToolLayout {
                         chain: Some("one".into()),
@@ -1123,6 +1146,23 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn live_remeasurement_starts_at_the_first_changed_row_not_the_first_visible_row() {
+        let mut thread = Thread::default();
+        let mut next = page(25);
+        thread.replace(next.clone());
+        next.context = Some(ContextUsage { used: 1000, max: Some(5000), trigger: None });
+        assert_eq!(thread.identical_live_prefix(&next), 100);
+        next.messages[99].text.push_str(" more");
+        assert_eq!(thread.identical_live_prefix(&next), 99);
+        next.messages[42].outside_context = true;
+        assert_eq!(thread.identical_live_prefix(&next), 42);
+        next.messages[10].tool_layout.as_mut().unwrap().calls = Some(2);
+        assert_eq!(thread.identical_live_prefix(&next), 10);
+        next.chat = "another".into();
+        assert_eq!(thread.identical_live_prefix(&next), 0);
+    }
+
     #[test]
     fn pending_detail_only_applies_if_the_latest_open_intent_still_owns_it() {
         let watch = Uuid::from_u128(5);
@@ -1636,11 +1676,22 @@ mod tests {
             timestamp_ms: None,
             tool_name: None,
             outside_context: false,
+            child: None,
             tool_status: None,
             tool_layout: None,
             turn: None,
         }
     }
+    #[test]
+    fn queue_label_is_separate_and_only_applies_to_server_rows() {
+        let mut m = text("queued-1", Role::User, "В очереди · Черновик · hello");
+        assert_eq!(queued_text(&m), Some(("В очереди", "Черновик · hello")));
+        m.text = "Черновик · раз".into();
+        assert_eq!(queued_text(&m), Some(("Черновик", "раз")));
+        m.id = "row-1".into();
+        assert_eq!(queued_text(&m), None);
+    }
+
     fn prefix(before: usize, end: usize) -> HistoryCursor {
         HistoryCursor {
             text_end: Some(end),

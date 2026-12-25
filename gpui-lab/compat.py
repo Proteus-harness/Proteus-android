@@ -298,11 +298,26 @@ def text_reflow(text):
         }''')
 
 
+def resume_window(text):
+    # gpui-pre-wgpu 0.3.12 drops the surface in unconfigure_surface(), not
+    # merely its swapchain. A recycled ANativeWindow address is no longer a
+    # live attachment. Let replace_surface reuse the pipelines and glyph atlas.
+    text = replace_once(text, '            renderer.unconfigure_surface();',
+                        '            renderer.unconfigure_surface();\n            state.surface_window_addr = 0;')
+    # host.rs calls set_active(true) immediately after init_window(). Do
+    # not pre-set its atomic, which suppresses GPUI activation observers.
+    return replace_once(text, '''        state.is_active = true;
+        self.active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // The swapchain''', '''        // The swapchain''')
+
+
 patch('gpui-pre', '0.3.12', {'src/style.rs': grid_template, 'src/styled.rs': grid_defaults,
                              'src/taffy.rs': text_layout_engine, 'src/window.rs': window_layout_engine,
                              'src/elements/text.rs': text_reflow})
 patch('gpui-pre-wgpu', '0.3.12', {'src/cosmic_text_system.rs': file_fonts})
-patch('gpui-mobile', '0.1.0', {'src/android/platform.rs': android_fonts})
+patch('gpui-mobile', '0.1.0', {'src/android/platform.rs': android_fonts,
+                               'src/android/window.rs': resume_window})
 if target == 'x86_64-linux-android':
     patch('wgpu-hal', '30.0.2', {'src/vulkan/semaphore_list.rs': goldfish})
 for registry, names in patches.items():
