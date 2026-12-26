@@ -5,7 +5,7 @@ use crate::history;
 use crate::wire::*;
 use std::{
     cell::{OnceCell, RefCell},
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     hash::BuildHasher,
     sync::Arc,
 };
@@ -40,7 +40,16 @@ pub(crate) struct DisplayToolDetail {
 }
 
 impl From<ToolDetail> for DisplayToolDetail {
-    fn from(detail: ToolDetail) -> Self {
+    fn from(mut detail: ToolDetail) -> Self {
+        // Enforce the server's per-block limit locally as well. Even with
+        // every live tool open, retained detail text stays under 3.2 MiB.
+        const LIMIT: usize = 16 * 1024;
+        for text in [&mut detail.subject, &mut detail.output] {
+            if text.len() > LIMIT {
+                text.truncate(text.floor_char_boundary(LIMIT));
+                detail.truncated = true;
+            }
+        }
         Self {
             subject: detail.subject.into(),
             #[cfg(target_os = "android")]
@@ -49,6 +58,21 @@ impl From<ToolDetail> for DisplayToolDetail {
             truncated: detail.truncated,
         }
     }
+}
+
+struct PendingDetail {
+    watch: uuid::Uuid,
+    row: String,
+    // A replacement can invalidate an in-flight read without changing
+    // either wire key. Keep its slot occupied until that read returns.
+    stale: bool,
+}
+
+fn tool_watch(row: &Message) -> Option<uuid::Uuid> {
+    if !matches!(row.role, Role::Tool) || row.child.is_some() {
+        return None;
+    }
+    row.tool_layout.as_ref()?.watch.filter(|watch| !watch.is_nil())
 }
 
 #[derive(Default)]
@@ -82,8 +106,11 @@ pub struct Thread {
     options_revision: u64,
     caption_cache: RefCell<CaptionCache>,
     pub open: HashSet<String>,
-    pub(crate) detail: Option<(String, DisplayToolDetail)>,
-    pending_detail: Option<(uuid::Uuid, String)>,
+    // Only the wire's live window (at most 100 rows) owns these entries.
+    details: HashMap<String, DisplayToolDetail>,
+    queued_details: VecDeque<(uuid::Uuid, String)>,
+    pending_detail: Option<PendingDetail>,
+    refresh_details: bool,
 }
 
 fn same_settings(current: &[Setting], incoming: &[Setting]) -> bool {
@@ -121,12 +148,24 @@ impl Thread {
         }
     }
 
+    // A short transcript may have no cursor. In that case the row's own
+    // watch still fences its detail, but history cannot be spliced.
+    fn same_history_view(&self, incoming: &State) -> Option<bool> {
+        let old = self.tail.older.or_else(|| self.rows.get(self.start)?.prefix)?;
+        let new = incoming.older.or_else(|| incoming.messages.first()?.prefix)?;
+        Some(history::same_view(old, new))
+    }
+
     /// The wire sends full snapshots, not deltas. Reuse measured rows only
     /// through the first unequal display payload (including child handles,
     /// disclosure state, footer metrics and context markers). Never scan the
     /// archived prefix: the live window is bounded by the wire protocol.
     pub fn identical_live_prefix(&self, incoming: &State) -> usize {
-        if self.tail.chat != incoming.chat { return 0; }
+        if self.tail.chat != incoming.chat || self.refresh_details
+            || (!self.details.is_empty() && self.same_history_view(incoming) == Some(false))
+        {
+            return 0;
+        }
         self.rows.range(self.start..).zip(&incoming.messages)
             .take_while(|(old, new)| old == new).count()
     }
@@ -134,31 +173,15 @@ impl Thread {
     /// Returns whether the pending form remains the same, including a
     /// matching form restored on reconnect.
     pub fn replace(&mut self, mut state: State) -> bool {
-        let displayed = self.detail.as_ref().map(|(id, _)| {
-            (id.as_str(), self.same_tool_view(id, &state.messages))
-        });
-        let clear_pending = self.pending_detail.as_ref().is_some_and(|(_, id)| {
-            // A reopened preview can display cached text while refreshing
-            // the same row. Both owners need the identical deep comparison.
-            !displayed
-                .filter(|(displayed_id, _)| *displayed_id == id)
-                .map_or_else(|| self.same_tool_view(id, &state.messages), |(_, same)| same)
-        });
-        if displayed.is_some_and(|(_, same)| !same) {
-            self.detail = None;
-        }
-        if clear_pending {
-            self.pending_detail = None;
+        if self.tail.chat != state.chat {
+            self.open.clear();
+            self.cancel_tool_detail();
         }
         let live = state.messages.first();
         let prefix = live.and_then(|m| m.prefix);
-        let same = self.tail.chat == state.chat
-            && self
-                .tail
-                .older
-                .or_else(|| self.rows.get(self.start)?.prefix)
-                .zip(state.older.or(prefix))
-                .is_some_and(|(a, b)| history::same_view(a, b));
+        let view = self.same_history_view(&state);
+        let same = self.tail.chat == state.chat && view == Some(true);
+        self.reconcile_tool_details(&state.messages, view == Some(false));
         let mut keep = same && self.reading;
         let mut rewound = false;
         if keep && self.tail.older != state.older {
@@ -304,62 +327,109 @@ impl Thread {
         self.rows.range(..self.start).rposition(matches_id)
     }
 
-    fn same_tool_view(&self, id: &str, next: &[Message]) -> bool {
-        self.rows
-            .iter()
-            .skip(self.start)
-            .find(|m| m.id == id)
-            .zip(next.iter().find(|m| m.id == id))
-            .is_some_and(|(old, new)| {
-                let watch = old.tool_layout.as_ref().and_then(|l| l.watch);
-                watch.is_some()
-                    && watch == new.tool_layout.as_ref().and_then(|l| l.watch)
-                    && matches!((&old.role, &new.role), (Role::Tool, Role::Tool))
-                    && old.streaming == new.streaming
-                    && old.tool_status == new.tool_status
-                    && old.text == new.text
-            })
+    fn reconcile_tool_details(&mut self, next: &[Message], changed_view: bool) {
+        let reset = std::mem::take(&mut self.refresh_details) || changed_view;
+        if self.open.is_empty() && self.details.is_empty() && self.pending_detail.is_none()
+            && self.queued_details.is_empty()
+        {
+            return;
+        }
+        // Compare only detail-bearing fields, not unrelated turn metrics,
+        // context badges or the position of this row in a sliding window.
+        let mut unchanged = HashSet::new();
+        if !reset {
+            for (offset, row) in next.iter().enumerate() {
+                if tool_watch(row).is_none()
+                    || !(self.open.contains(&row.id) || self.details.contains_key(&row.id))
+                {
+                    continue;
+                }
+                let old = self.rows.get(self.start + offset).filter(|old| old.id == row.id)
+                    .or_else(|| self.rows.range(self.start..).find(|old| old.id == row.id));
+                if old.is_some_and(|old| {
+                    tool_watch(old).is_some() && old.tool_layout == row.tool_layout
+                        && old.tool_name == row.tool_name && old.streaming == row.streaming
+                        && old.tool_status == row.tool_status && old.text == row.text
+                }) {
+                    unchanged.insert(row.id.as_str());
+                }
+            }
+        }
+        self.details.retain(|id, _| unchanged.contains(id.as_str()));
+        self.queued_details.retain(|(_, id)| unchanged.contains(id.as_str()) && self.open.contains(id));
+        if let Some(pending) = &mut self.pending_detail {
+            pending.stale |= !unchanged.contains(pending.row.as_str());
+        }
+        // A missing result alone is NOT a retry signal. On an unchanged
+        // snapshot a failed read waits for a new explicit disclosure.
+        for row in next {
+            if let Some(watch) = tool_watch(row)
+                && self.open.contains(&row.id) && !unchanged.contains(row.id.as_str())
+            {
+                self.queued_details.push_back((watch, row.id.clone()));
+            }
+        }
     }
 
     // Older history rows can display previews, but only the current live
     // window owns a detail RPC. A delayed click must not traverse the archive.
     pub fn open_live_tool_detail(&self, watch: uuid::Uuid, row: &str) -> bool {
-        self.open.contains(row)
-            && self.rows.range(self.start..).rev().any(|m| {
-                m.id == row && m.tool_layout.as_ref().and_then(|l| l.watch) == Some(watch)
-            })
-    }
-
-    pub fn begin_tool_detail(&mut self, watch: uuid::Uuid, row: &str) {
-        self.pending_detail = Some((watch, row.to_owned()));
-    }
-    pub(crate) fn finish_tool_detail(
-        &mut self,
-        watch: uuid::Uuid,
-        row: &str,
-        queued: Option<&(uuid::Uuid, String)>,
-    ) -> bool {
-        if !self.pending_detail.as_ref().is_some_and(|(current, id)| *current == watch && id == row) {
-            return false;
-        }
-        self.pending_detail = None;
-        // A newer, still open live disclosure already owns the next detail
-        // read. Do not install or report the superseded output in between.
-        !queued.is_some_and(|(next_watch, next_row)| {
-            (*next_watch != watch || next_row != row)
-                && self.open_live_tool_detail(*next_watch, next_row)
+        self.open.contains(row) && self.rows.range(self.start..).rev().any(|m| {
+            m.id == row && tool_watch(m) == Some(watch)
         })
     }
-    pub fn cancel_tool_detail(&mut self) {
-        self.pending_detail = None;
+
+    pub(crate) fn queue_tool_detail(&mut self, watch: uuid::Uuid, row: &str) {
+        if self.open_live_tool_detail(watch, row) && !self.details.contains_key(row)
+            && !self.pending_detail.as_ref().is_some_and(|p| !p.stale && p.row == row)
+            && !self.queued_details.iter().any(|(_, id)| id == row)
+        {
+            self.queued_details.push_back((watch, row.to_owned()));
+        }
     }
 
-    pub fn release_closed_tool_detail(&mut self, animating: impl FnOnce(&str) -> bool) {
-        if self.detail.as_ref().is_some_and(|(id, _)| {
-            !self.open.contains(id) && !animating(id)
-        }) {
-            self.detail = None;
+    pub(crate) fn next_tool_detail(&mut self) -> Option<(uuid::Uuid, String)> {
+        if self.pending_detail.is_some() {
+            return None;
         }
+        while let Some((watch, row)) = self.queued_details.pop_front() {
+            if self.open_live_tool_detail(watch, &row) {
+                self.pending_detail = Some(PendingDetail { watch, row: row.clone(), stale: false });
+                return Some((watch, row));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn finish_tool_detail(
+        &mut self, watch: uuid::Uuid, row: &str, detail: Option<ToolDetail>,
+    ) -> bool {
+        let Some(pending) = self.pending_detail.take_if(|p| p.watch == watch && p.row == row) else {
+            return false;
+        };
+        if pending.stale || !self.open_live_tool_detail(watch, row) {
+            return false;
+        }
+        if let Some(detail) = detail {
+            self.details.insert(pending.row, detail.into());
+        }
+        true
+    }
+
+    pub fn cancel_tool_detail(&mut self) {
+        self.pending_detail = None;
+        self.queued_details.clear();
+        self.details.clear();
+        self.refresh_details = true;
+    }
+
+    pub(crate) fn tool_detail(&self, row: &str) -> Option<&DisplayToolDetail> {
+        self.details.get(row)
+    }
+
+    pub fn release_closed_tool_detail(&mut self, mut animating: impl FnMut(&str) -> bool) {
+        self.queued_details.retain(|(_, id)| self.open.contains(id));
+        self.details.retain(|id, _| self.open.contains(id) || animating(id));
     }
 
     pub fn previous(&self) -> Option<HistoryCursor> {
@@ -445,7 +515,11 @@ impl Thread {
             let hash = index.hasher().clone();
             index.extend(page.messages.iter().map(|row| hash.hash_one(row.id.as_str())));
         }
-        for row in page.messages.into_iter().rev() {
+        for mut row in page.messages.into_iter().rev() {
+            // History can render inline text, never a live detail handle.
+            if let Some(layout) = &mut row.tool_layout {
+                layout.watch = None;
+            }
             self.rows.push_front(row);
         }
         true
@@ -630,13 +704,7 @@ impl Thread {
         self.clipped = self.tail.truncated
             && self.older.is_none()
             && (self.rows.is_empty() || self.rows[0].prefix.is_none());
-        if self
-            .detail
-            .as_ref()
-            .is_some_and(|(id, _)| !self.rows.iter().any(|m| m.id == *id))
-        {
-            self.detail = None;
-        }
+        self.details.retain(|id, _| self.open.contains(id));
         true
     }
     pub fn options(&mut self, mut settings: Vec<Setting>) {
@@ -863,10 +931,7 @@ impl Thread {
         None
     }
 
-    pub fn find_live_tool_rows(
-        &self, items: &[Row], mut targets: [Option<&str>; 2],
-    ) -> [Option<usize>; 2] {
-        let mut found = [None; 2];
+    pub fn find_live_tool_row(&self, items: &[Row], target: &str) -> Option<usize> {
         for (index, row) in items.iter().enumerate().rev() {
             let range = match row {
                 Row::Tools(range, _) if range.end > self.start => range,
@@ -876,19 +941,11 @@ impl Thread {
             };
             // The displayed group can cross the live boundary. Its index
             // still owns the detail, but archived members have no live RPC.
-            for member in self.rows.range(range.start.max(self.start)..range.end) {
-                for (target, result) in targets.iter_mut().zip(&mut found) {
-                    if *target == Some(member.id.as_str()) {
-                        *result = Some(index);
-                        *target = None;
-                    }
-                }
-                if targets.iter().all(Option::is_none) {
-                    return found;
-                }
+            if self.rows.range(range.start.max(self.start)..range.end).any(|m| m.id == target) {
+                return Some(index);
             }
         }
-        found
+        None
     }
     pub fn display_rows(&self) -> Vec<Row> {
         let mut out = vec![];
@@ -1185,38 +1242,139 @@ mod tests {
         assert_eq!(thread.identical_live_prefix(&next), 0);
     }
 
-    #[test]
-    fn pending_detail_only_applies_if_the_latest_open_intent_still_owns_it() {
-        let watch = Uuid::from_u128(5);
-        let mut snapshot = page(101);
-        for row in &mut snapshot.messages[..2] {
+    fn watched_page(watch: Uuid) -> State {
+        let mut state = page(101);
+        for row in &mut state.messages[..3] {
             row.tool_layout.as_mut().unwrap().watch = Some(watch);
         }
+        state
+    }
+
+    fn output(text: &str) -> Option<ToolDetail> {
+        Some(ToolDetail { output: text.into(), ..Default::default() })
+    }
+
+    #[test]
+    fn each_retained_detail_block_is_bounded_on_utf8_boundaries() {
+        let detail = DisplayToolDetail::from(ToolDetail {
+            subject: "a".repeat(16 * 1024 - 1) + "界",
+            output: "b".repeat(17 * 1024),
+            truncated: false,
+        });
+        assert_eq!(detail.subject.len(), 16 * 1024 - 1);
+        assert_eq!(detail.output.len(), 16 * 1024);
+        assert!(detail.truncated);
+    }
+
+    #[test]
+    fn live_details_are_serial_independent_and_retained_through_each_close() {
+        let watch = Uuid::from_u128(5);
         let mut thread = Thread::default();
-        thread.replace(snapshot);
-        thread.open.extend(["row-101".into(), "row-102".into()]);
-        let old = "row-101";
-        let latest = (watch, "row-102".to_owned());
+        thread.replace(watched_page(watch));
+        let (a, b, c) = ("row-101", "row-102", "row-103");
+        thread.open.insert(a.into());
+        thread.queue_tool_detail(watch, a);
+        assert_eq!(thread.next_tool_detail(), Some((watch, a.into())));
+        for id in [b, c, b, a] {
+            thread.open.insert(id.into());
+            thread.queue_tool_detail(watch, id);
+        }
+        assert!(thread.next_tool_detail().is_none());
+        assert!(!thread.finish_tool_detail(watch, b, output("wrong")));
+        assert!(thread.finish_tool_detail(watch, a, output("first")));
+        thread.open.remove(c);
+        assert_eq!(thread.next_tool_detail(), Some((watch, b.into())));
+        assert!(thread.finish_tool_detail(watch, b, output("second")));
+        assert!(thread.next_tool_detail().is_none());
+        assert_eq!(thread.tool_detail(a).unwrap().output.as_ref(), "first");
+        assert_eq!(thread.tool_detail(b).unwrap().output.as_ref(), "second");
 
-        thread.begin_tool_detail(watch, old);
-        assert!(!thread.finish_tool_detail(watch, old, Some(&latest)));
-        thread.begin_tool_detail(watch, &latest.1);
-        assert!(!thread.finish_tool_detail(watch, old, None));
-        assert!(thread.finish_tool_detail(watch, &latest.1, None));
-        assert!(!thread.finish_tool_detail(watch, &latest.1, None));
+        thread.open.remove(a);
+        thread.open.remove(b);
+        thread.release_closed_tool_detail(|id| id == a);
+        assert!(thread.tool_detail(b).is_none());
+        thread.open.insert(a.into());
+        thread.queue_tool_detail(watch, a);
+        assert!(thread.next_tool_detail().is_none());
+        assert!(thread.tool_detail(a).is_some());
+        thread.open.remove(a);
+        thread.release_closed_tool_detail(|_| false);
+        assert!(thread.details.is_empty());
+    }
 
-        thread.open.remove(&latest.1);
-        thread.begin_tool_detail(watch, old);
-        assert!(thread.finish_tool_detail(watch, old, Some(&latest)));
+    #[test]
+    fn changed_rows_reject_old_reads_and_refresh_once_without_retrying_errors() {
+        let watch = Uuid::from_u128(5);
+        let mut state = watched_page(watch);
+        let mut thread = Thread::default();
+        thread.replace(state.clone());
+        let (a, b, c) = ("row-101", "row-102", "row-103");
+        for id in [a, b, c] {
+            thread.open.insert(id.into());
+            thread.queue_tool_detail(watch, id);
+        }
+        for id in [a, b] {
+            assert_eq!(thread.next_tool_detail(), Some((watch, id.into())));
+            assert!(thread.finish_tool_detail(watch, id, output(id)));
+        }
+        assert_eq!(thread.next_tool_detail(), Some((watch, c.into())));
+        state.messages[0].tool_status = Some("done".into());
+        state.messages[1].outside_context = true;
+        state.messages[2].streaming = true;
+        thread.replace(state.clone());
+        thread.replace(state.clone());
+        assert!(thread.tool_detail(a).is_none());
+        assert!(thread.tool_detail(b).is_some());
+        assert!(thread.next_tool_detail().is_none());
+        assert!(!thread.finish_tool_detail(watch, c, output("old")));
+        assert_eq!(thread.next_tool_detail(), Some((watch, a.into())));
+        assert!(thread.finish_tool_detail(watch, a, None));
+        state.messages[90].text.push('!');
+        thread.replace(state.clone());
+        assert_eq!(thread.next_tool_detail(), Some((watch, c.into())));
+        thread.open.remove(c);
+        assert!(!thread.finish_tool_detail(watch, c, output("closed")));
+        thread.replace(state);
+        assert!(thread.next_tool_detail().is_none());
+        assert_eq!(thread.details.len(), 1);
+        thread.open.remove(a);
+        thread.open.insert(a.into());
+        thread.queue_tool_detail(watch, a);
+        assert_eq!(thread.next_tool_detail(), Some((watch, a.into())));
+    }
 
-        thread.open.insert(latest.1.clone());
-        let old_watch_intent = (Uuid::from_u128(6), latest.1);
-        thread.begin_tool_detail(watch, old);
-        assert!(thread.finish_tool_detail(watch, old, Some(&old_watch_intent)));
-
-        let same = (watch, old.to_owned());
-        thread.begin_tool_detail(watch, old);
-        assert!(thread.finish_tool_detail(watch, old, Some(&same)));
+    #[test]
+    fn only_open_watched_rows_reconnect_not_group_or_preview_disclosures() {
+        let (old, new) = (Uuid::from_u128(5), Uuid::from_u128(6));
+        let mut thread = Thread::default();
+        thread.replace(watched_page(old));
+        let a = "row-101";
+        for key in [a, "chain:one", "subject:row-102", "output:row-103", "row-104"] {
+            thread.open.insert(key.into());
+            thread.queue_tool_detail(old, key);
+        }
+        assert_eq!(thread.next_tool_detail(), Some((old, a.into())));
+        let mut state = watched_page(new);
+        thread.replace(state.clone());
+        assert!(!thread.finish_tool_detail(old, a, output("old watch")));
+        assert_eq!(thread.next_tool_detail(), Some((new, a.into())));
+        assert!(thread.finish_tool_detail(new, a, output("fresh")));
+        assert!(thread.next_tool_detail().is_none());
+        state.older.as_mut().unwrap().epoch = Uuid::from_u128(30);
+        assert_eq!(thread.identical_live_prefix(&state), 0);
+        thread.replace(state.clone());
+        assert!(thread.tool_detail(a).is_none());
+        assert_eq!(thread.next_tool_detail(), Some((new, a.into())));
+        thread.cancel_tool_detail();
+        thread.replace(state.clone());
+        assert_eq!(thread.next_tool_detail(), Some((new, a.into())));
+        assert!(thread.finish_tool_detail(new, a, output("resumed")));
+        assert!(thread.next_tool_detail().is_none());
+        state.chat = "other".into();
+        thread.replace(state);
+        assert!(thread.details.is_empty());
+        assert!(thread.open.is_empty());
+        assert!(thread.next_tool_detail().is_none());
     }
 
     #[test]
@@ -1233,6 +1391,9 @@ mod tests {
         let retired = format!("row-{TOTAL}");
         thread.open.insert(retired.clone());
         assert!(thread.open_live_tool_detail(watch, &retired));
+        thread.queue_tool_detail(watch, &retired);
+        assert_eq!(thread.next_tool_detail(), Some((watch, retired.clone())));
+        assert!(thread.finish_tool_detail(watch, &retired, output("retiring")));
         assert!(!thread.open_live_tool_detail(Uuid::from_u128(6), &retired));
 
         let next_id = format!("row-{}", TOTAL + 1);
@@ -1243,6 +1404,11 @@ mod tests {
         assert!(thread.open.contains(&retired));
         assert_eq!(thread.retained_history_rows(), TOTAL);
         assert!(!thread.open_live_tool_detail(watch, &retired));
+        assert!(thread.tool_detail(&retired).is_none());
+        thread.queue_tool_detail(watch, &retired);
+        assert_eq!(thread.next_tool_detail(), Some((watch, next_id.clone())));
+        assert!(thread.finish_tool_detail(watch, &next_id, output("live")));
+        assert!(thread.next_tool_detail().is_none());
         assert!(thread.open_live_tool_detail(watch, &next_id));
         thread.open.remove(&next_id);
         assert!(!thread.open_live_tool_detail(watch, &next_id));
@@ -1989,10 +2155,8 @@ mod tests {
         assert!(thread.prepend(cursor(100), ordinary_page(0)));
         let rows = thread.display_rows();
         assert_eq!(rows, [Row::tools(0..200)]);
-        assert_eq!(
-            thread.find_live_tool_rows(&rows, [Some("row-25"), Some("row-130")]),
-            [None, Some(0)]
-        );
+        assert_eq!(thread.find_live_tool_row(&rows, "row-25"), None);
+        assert_eq!(thread.find_live_tool_row(&rows, "row-130"), Some(0));
         // An ordinary reading anchor may still refer to an archived member.
         assert_eq!(thread.find_row(&rows, "row-25"), Some(0));
     }
@@ -2178,14 +2342,14 @@ mod tests {
         }
         assert_eq!(thread.previous(), Some(cursor(1)));
         assert_eq!(thread.rows.len(), 600);
-        thread.detail = Some(("row-1".into(), ToolDetail::default().into()));
+        thread.details.insert("row-1".into(), ToolDetail::default().into());
         assert!(thread.release_reading());
         assert!(!thread.release_reading());
         assert_eq!(thread.previous(), Some(cursor(501)));
         assert_eq!(thread.rows.len(), 100);
         assert_eq!(thread.rows.capacity(), 100);
         assert_eq!(thread.rows[0].id, "row-501");
-        assert!(thread.detail.is_none());
+        assert!(thread.details.is_empty());
         thread.replace(page(502));
         assert_eq!(thread.rows.len(), 100);
         assert_eq!(thread.rows[0].id, "row-502");

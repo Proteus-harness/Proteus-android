@@ -342,7 +342,6 @@ impl Chat {
         self.ready = false;
         self.thinking = None;
         self.loading = false;
-        self.queued_detail = None;
         self.pager = Pager::default();
         self.thread.deferred = None;
         self.thread.cancel_tool_detail();
@@ -419,7 +418,7 @@ impl Chat {
             self.reset_transcript();
             self.list.set_follow_mode(FollowMode::Tail);
         } else {
-            self.thread.detail = None;
+            self.thread.cancel_tool_detail();
             self.thread.tail.requests.clear();
             self.thread.tail.run_id = None;
         }
@@ -431,7 +430,6 @@ impl Chat {
         }
         self.watch = None;
         self.loading = false;
-        self.queued_detail = None;
         self.pager = Pager::default();
         self.copied = None;
         let stream = match link.watch_stream() {
@@ -483,6 +481,7 @@ impl Chat {
                             if failure.is_none() {
                                 chat.prefetch_history();
                                 chat.apply_deferred(w, cx);
+                                chat.apply_tool_detail(w, cx);
                             }
                         }
                         if let Some(error) = failure {
@@ -682,28 +681,23 @@ impl Chat {
             }
         }
     }
-    fn open_tool_detail_is_live(&self, watch: uuid::Uuid, row: &str) -> bool {
-        self.ready && self.thread.open_live_tool_detail(watch, row)
-    }
-
     pub(super) fn request_tool_detail(
         &mut self,
         watch: uuid::Uuid,
-        row: String,
+        row: &str,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // One latest disclosure intent for the one visible detail result.
-        // Reuse the existing unary slot instead of spawning on each tap.
-        self.queued_detail = Some((watch, row));
-        self.apply_tool_detail(w, cx);
+        if self.ready {
+            self.thread.queue_tool_detail(watch, row);
+            self.apply_tool_detail(w, cx);
+        }
     }
 
     fn apply_tool_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.pending
-            && !self.loading
-            && let Some((watch, row)) = self.queued_detail.take()
-            && self.open_tool_detail_is_live(watch, &row)
+        // Claim a read only when the shared unary slot can actually run it.
+        if self.ready && self.link.is_some() && !self.pending && !self.loading
+            && let Some((watch, row)) = self.thread.next_tool_detail()
         {
             self.query(Query::Detail(watch, row), w, cx);
         }
@@ -762,9 +756,6 @@ impl Chat {
         if history.is_none() && !matches!(q, Query::Detail(..)) {
             self.notice = None;
         }
-        if let Query::Detail(watch, row) = &q {
-            self.thread.begin_tool_detail(*watch, row);
-        }
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let (q, result) = cx
@@ -778,12 +769,8 @@ impl Chat {
                 if visit != chat.visit {
                     return;
                 }
-                let detail_current = match &q {
-                    Query::Detail(watch, row) => {
-                        chat.thread.finish_tool_detail(*watch, row, chat.queued_detail.as_ref())
-                    }
-                    _ => false,
-                };
+                let stale_detail_error = result.is_err() && matches!(&q, Query::Detail(watch, row)
+                    if !chat.thread.finish_tool_detail(*watch, row, None));
                 let manual_history = history.is_some_and(|cursor| chat.pager.is_manual_read(cursor));
                 if let Some(cursor) = history {
                     let current = chat.thread.previous();
@@ -834,16 +821,9 @@ impl Chat {
                             chat.pager.stale = true;
                         }
                     }
-                    Ok(Reply::ToolDetail { .. }) if !detail_current => {}
-                    Ok(Reply::ToolDetail {
-                        row, watch, detail, ..
-                    }) => {
-                        // The user may have closed this row during the read.
-                        // Do not displace another open row's displayed detail.
-                        if chat.open_tool_detail_is_live(watch, &row) {
-                            // A remote tool can grow again after its reveal has settled.
-                            chat.list.pause_following_tail();
-                            chat.replace_tool_detail(row, detail);
+                    Ok(Reply::ToolDetail { row, watch, detail, .. }) => {
+                        if chat.thread.finish_tool_detail(watch, &row, Some(detail)) {
+                            chat.remeasure_tool_detail(&row);
                         }
                     }
                     Ok(Reply::Created { chat: id }) => {
@@ -873,10 +853,7 @@ impl Chat {
                     Err(e) if !folder_current && !matches!(e, Failure::Link | Failure::Denied) => {}
                     // A retired or closed preview no longer owns an error
                     // notice. Link and access failures still go to lost().
-                    Err(e)
-                        if !matches!(e, Failure::Link | Failure::Denied)
-                            && matches!(&q, Query::Detail(watch, row)
-                                if !detail_current || !chat.open_tool_detail_is_live(*watch, row)) => {}
+                    Err(e) if stale_detail_error && !matches!(e, Failure::Link | Failure::Denied) => {}
                     Err(e) => {
                         let sending = matches!(q, Query::Do(Action::Send(..)));
                         if sending {

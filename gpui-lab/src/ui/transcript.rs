@@ -573,20 +573,23 @@ impl Chat {
             self.jump_latest();
         }
     }
-    pub(super) fn replace_tool_detail(&mut self, row: String, detail: wire::ToolDetail) {
-        let anchor = self.visible_anchor().map(|(at, _)| at);
-        let old = self.thread.detail.as_ref().map(|(id, _)| id.as_str());
-        let [previous, current] = self.thread.find_live_tool_rows(&self.items, [old, Some(&row)]);
-        self.thread.detail = Some((row, detail.into()));
-
-        // This changes content, not the transcript's rows. Replacing the
-        // one stored detail can resize its old and new virtual groups.
-        for index in [previous, current.filter(|&i| Some(i) != previous)]
-            .into_iter()
-            .flatten()
-        {
-            self.list.remeasure_items(index..index + 1);
+    pub(super) fn remeasure_tool_detail(&self, row: &str) {
+        // Only the receiving row (or its compact group) can change height.
+        // A late result must not move the reader to a different tool.
+        let Some(index) = self.thread.find_live_tool_row(&self.items, row) else { return };
+        if self.look.compact_tools && let Row::Tools(range, _) = &self.items[index] {
+            let group = format!("chain:{}", tool_chain(&self.thread.rows[range.start]));
+            if !self.thread.open.contains(&group)
+                && self.disclosures.progress(&group, false, Instant::now()).is_none()
+            {
+                // The group was folded during the read. Its header has not
+                // changed; reopening it will measure the cached contents.
+                return;
+            }
         }
+        self.list.pause_following_tail();
+        let anchor = self.visible_anchor().map(|(at, _)| at);
+        self.list.remeasure_items(index..index + 1);
         if let Some(at) = anchor {
             self.list.scroll_to(at);
         }
@@ -1105,7 +1108,7 @@ impl Chat {
                     if chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx)
                         && let Some(watch) = watch
                     {
-                        chat.request_tool_detail(watch, id.clone(), w, cx);
+                        chat.request_tool_detail(watch, &id, w, cx);
                     }
                 })));
             tool = tool.child(heading);
@@ -1113,7 +1116,7 @@ impl Chat {
             if expanded || progress.is_some() {
                 let mut details = col().min_w_0().w_full().pt_1();
                 let shell = matches!(m.tool_name.as_deref(), Some("exec_command" | "shell"));
-                if let Some((_, detail)) = self.thread.detail.as_ref().filter(|(id, _)| id == &m.id) {
+                if let Some(detail) = self.thread.tool_detail(&m.id) {
                     if !detail.subject.is_empty() {
                         details = details.child(self.tool_block(index, m, true, detail.subject.clone().into(), shell.then_some(&detail.syntax), cx));
                     }
