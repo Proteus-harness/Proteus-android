@@ -84,102 +84,6 @@ impl Geometry {
         None
     }
 }
-struct ModelFilter<'a> {
-    needle: String,
-    group: Option<&'a str>,
-    group_matches: bool,
-    cached_groups: [Option<(&'a str, bool)>; 8],
-    next_group: usize,
-    ascii: [u8; 128],
-}
-
-// Model catalogs commonly contain short ASCII labels. Preserve the full
-// Unicode fold for other labels without allocating for every common match.
-fn folded_contains(text: &str, needle: &str, ascii: &mut [u8]) -> bool {
-    if text.len() <= ascii.len() && text.is_ascii() {
-        if !needle.is_ascii() {
-            return false;
-        }
-        let buf = &mut ascii[..text.len()];
-        buf.copy_from_slice(text.as_bytes());
-        buf.make_ascii_lowercase();
-        let needle = needle.as_bytes();
-        if needle.is_empty() {
-            return true;
-        }
-        buf.windows(needle.len()).any(|candidate| candidate == needle)
-    } else {
-        text.to_lowercase().contains(needle)
-    }
-}
-
-impl<'a> ModelFilter<'a> {
-    fn new(query: &str) -> Self {
-        Self {
-            needle: query.trim().to_lowercase(),
-            group: None,
-            group_matches: false,
-            cached_groups: [None; 8],
-            next_group: 0,
-            ascii: [0; 128],
-        }
-    }
-
-    fn includes(&mut self, name: &str, group: Option<&'a str>) -> bool {
-        if self.needle.is_empty() {
-            return true;
-        }
-        // Preserve the adjacent-group fast path, but catalogs can alternate
-        // providers. Reuse a few recent results for this pass without owning
-        // the strings or growing storage with the catalog.
-        if self.group != group {
-            self.group = group;
-            self.group_matches = group.is_some_and(|group| {
-                if let Some((_, matches)) = self.cached_groups.iter().flatten()
-                    .find(|(cached, _)| *cached == group)
-                {
-                    return *matches;
-                }
-                let matches = folded_contains(group, &self.needle, &mut self.ascii);
-                self.cached_groups[self.next_group] = Some((group, matches));
-                self.next_group = (self.next_group + 1) % self.cached_groups.len();
-                matches
-            });
-        }
-        self.group_matches || folded_contains(name, &self.needle, &mut self.ascii)
-    }
-}
-
-#[cfg(test)]
-mod model_filter_tests {
-    use super::ModelFilter;
-
-    #[test]
-    fn interleaved_provider_labels_do_not_change_model_search_results() {
-        let mut search = ModelFilter::new("  тЕсТ ");
-        let provider = "Тестовый провайдер".to_string();
-        let same_provider = provider.clone();
-        for group in [provider.as_str(), same_provider.as_str()] {
-            assert!(search.includes("ASCII model", Some(group)));
-            assert!(!search.includes("ASCII model", Some("Другой провайдер")));
-            assert!(search.includes("Это тест", Some("Другой провайдер")));
-        }
-    }
-
-    #[test]
-    fn model_search_keeps_unicode_and_group_match_semantics() {
-        let mut search = ModelFilter::new("  тЕсТ ");
-        assert!(search.includes("ASCII model", Some("Тестовый провайдер")));
-        assert!(search.includes("Another model", Some("Тестовый провайдер")));
-        assert!(!search.includes("OpenAI", Some("Other")));
-        assert!(search.includes("Это тест", Some("Other")));
-
-        let mut search = ModelFilter::new("REVIEW");
-        assert!(search.includes("GPT Preview", None));
-        assert!(search.includes(&format!("{} Preview", "A".repeat(200)), None));
-        assert!(!search.includes("GPT Stable", None));
-    }
-}
 
 pub(super) struct Drag {
     widget: Widget,
@@ -191,7 +95,7 @@ fn fit_popup_height(
     safe_top: Pixels,
     keyboard_inset: Pixels,
     header: bool,
-) -> (Pixels, Pixels, Pixels, f32) {
+) -> (Pixels, Pixels, Pixels) {
     let safe_top = safe_top.min(height);
     let keyboard_inset = keyboard_inset.min(height - safe_top);
     let room = height - safe_top - keyboard_inset;
@@ -217,16 +121,7 @@ fn fit_popup_height(
             anchor_bottom.max(bottom_floor).min(bottom_floor + slack),
         )
     };
-    // The fitted panel may fill all usable space. Slide only if the
-    // entrance offset fits inside the margin on the side it moves toward.
-    let travel = if header && pad_bottom >= px(6.) {
-        6.
-    } else if !header && pad_top >= px(6.) {
-        -6.
-    } else {
-        0.
-    };
-    (top, bottom, (height - top - bottom).max(px(0.)), travel)
+    (top, bottom, (height - top - bottom).max(px(0.)))
 }
 
 impl Chat {
@@ -638,7 +533,6 @@ impl Chat {
     }
     fn model_list(&self, w: &Window, cx: &Context<Self>) -> Div {
         let view = self.options_view();
-        let visit = self.visit;
         let header = row()
             .flex_none()
             .child(
@@ -647,39 +541,7 @@ impl Chat {
                     .child(icon("chevron-left", 16., INK))
                     .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
             )
-            .map(|h| {
-                if self.show_search {
-                    h.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .rounded(self.corners() * 0.5)
-                            .bg(rgb(INPUT))
-                            .child(self.field(w, cx)),
-                    )
-                } else {
-                    h.child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Модель"),
-                    )
-                    .child(
-                        button("filter", "Поиск модели")
-                            .child(icon("search", 16., QUIET))
-                            .on_click(cx.listener(move |chat, _, w, cx| {
-                                if chat.visit == visit
-                                    && chat.panel == Some(Panel::ModelList)
-                                    && !chat.show_search
-                                {
-                                    chat.show_search = true;
-                                    chat.focus.focus(w, cx);
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                }
-            });
+            .child(self.catalog_header(Panel::ModelList, "Модель", w, cx));
         let mut list = col()
             .id("choices")
             .min_h_0()
@@ -687,7 +549,7 @@ impl Chat {
             .gap(px(1.));
         let mut group = None;
         let mut any = false;
-        let mut filter = ModelFilter::new(&self.search.text);
+        let mut filter = crate::catalog::CatalogFilter::new(&self.search.text);
         if let Some(f) = self.thread.settings.iter().find(|f| f.id == "model") {
             for (i, option) in f.options.iter().enumerate() {
                 if !filter.includes(&option.name, option.group.as_deref()) {
@@ -785,7 +647,7 @@ impl Chat {
         let left = (anchor.center().x - width * 0.5)
             .min(size.width - safe.right - width - px(8.))
             .max(safe.left + px(8.));
-        let (top, bottom, limit, travel) =
+        let (top, bottom, limit) =
             fit_popup_height(anchor, size.height, safe.top, inset, header);
         let body = match panel {
             Panel::Models => self.model_menu(cx),
@@ -837,7 +699,7 @@ impl Chat {
                     .occlude()
                     .on_click(cx.listener(|chat, _, w, cx| chat.dismiss(w, cx))),
             ))
-            .child(motion::surface(popup, frame, travel, cx))
+            .child(motion::surface(popup, frame, 0., cx))
             .into_any_element()
     }
 }

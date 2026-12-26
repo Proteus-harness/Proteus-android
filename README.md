@@ -1,19 +1,19 @@
 # Proteus для Android
 
 Клиент [Proteus Desktop](https://github.com/Proteus-harness/Proteus-desktop) на Rust и GPUI.
-Для телефона скачайте **`Proteus-GPUI-Lab-arm64-v8a.apk`** из
+Для телефона скачайте **`Proteus-arm64-v8a.apk`** из
 [GitHub Releases](https://github.com/Proteus-harness/Proteus-android/releases).
 Для эмуляторов и устройств x86_64 есть отдельная сборка. Требуются Android 10+ и Vulkan 1.1.
 
 ## Подключение и обновление
 
 В Desktop откройте **Настройки → Телефон**, включите доступ и создайте приглашение.
-В Proteus Lab вставьте одноразовый код или откройте QR. Приложение хранит привязку
+В Proteus на телефоне вставьте одноразовый код или откройте QR. Приложение хранит привязку
 на устройстве с помощью Android Keystore. Для работы оставьте Desktop запущенным.
 
-- Уже установлена **Proteus Lab** (`dev.proteus.gpuilab`)? Установите обновление поверх неё.
-- Пользовались прежним **Proteus** (`dev.proteus.remote`)? Lab устанавливается рядом.
-  Привязка отдельная: оставьте прежнее приложение до первого успешного подключения Lab.
+- Уже установлен **Proteus** (`dev.proteus.gpuilab`)? Установите обновление, не удаляя приложение.
+- Пользовались прежним **Proteus** (`dev.proteus.remote`)? Новый клиент устанавливается рядом.
+  Привязка отдельная: оставьте прежнее приложение до первого успешного подключения нового клиента.
   История чатов останется на компьютере. [Прежняя версия 0.2.6](https://github.com/Proteus-harness/Proteus-android/releases/tag/v0.2.6).
 
 ## Разработка
@@ -31,7 +31,7 @@
 В GitHub Actions собираются обе архитектуры. Публикация включается для тегов
 `gpui-lab-v<versionName>` переменной `LAB_SIGN_RELEASE=true` и секретами
 `LAB_KEYSTORE_BASE64`, `LAB_KEY_ALIAS`, `LAB_STORE_PASSWORD`, `LAB_KEY_PASSWORD`.
-Для обновления нужны прежняя подпись Lab и увеличенный `versionCode`.
+Для обновления нужны прежняя подпись приложения и увеличенный `versionCode`.
 Проверка с Android Build Tools в `PATH`: `python3 scripts/check_update.py new.apk previous.apk`.
 
 Код приложения распространяется на условиях [GPL-3.0-or-later](LICENSE-GPL).

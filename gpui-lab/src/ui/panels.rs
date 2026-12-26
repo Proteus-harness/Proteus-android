@@ -39,12 +39,13 @@ impl Chat {
     }
 
     fn sessions(&self, cx: &Context<Self>) -> Div {
-        let mut content = col().gap(px(3.)).child(
+        let searching = self.panel == Some(Panel::Sessions) && self.show_search;
+        let mut content = col().gap(px(3.)).when(!searching, |d| d.child(
             line("create", "Новый чат")
                 .child(icon("plus", 17., INK))
                 .child("Новый чат")
                 .on_click(cx.listener(|chat, _, w, cx| chat.new_panel(w, cx))),
-        );
+        ));
         if self.sessions.is_empty() {
             let label = if self.loading || self.queued_catalog == Some(CatalogRefresh::Sessions) {
                 "Проверяю список чатов…"
@@ -56,9 +57,17 @@ impl Chat {
         let visit = self.visit;
         // The watch changes badge/title data, not project membership or
         // row positions. Reuse the grouping until the catalog is replaced.
-        let groups = self.session_groups.get_or_init(|| session_groups(&self.sessions));
+        let groups = self.session_groups.get_or_init(|| crate::catalog::session_groups(&self.sessions));
+        let mut filter = crate::catalog::CatalogFilter::new(if searching { &self.search.text } else { "" });
+        let mut any = false;
         for group in groups {
-            let first = &self.sessions[group[0]];
+            let mut matches = group.iter().copied().filter(|&i| {
+                let chat = &self.sessions[i];
+                filter.includes(&chat.title, Some(&chat.workspace))
+            }).peekable();
+            let Some(&first) = matches.peek() else { continue; };
+            let first = &self.sessions[first];
+            any = true;
             content = content.child(
                 row()
                     .gap(px(8.))
@@ -67,7 +76,7 @@ impl Chat {
                     .child(icon("folder", 15., QUIET))
                     .child(small().truncate().child(first.workspace.clone())),
             );
-            for &i in group {
+            for i in matches {
                 let s = &self.sessions[i];
                 let id = s.id.clone();
                 let title = if s.title.is_empty() {
@@ -79,6 +88,9 @@ impl Chat {
                     line(("session", i), title)
                         .when(self.active.as_ref() == Some(&id), |d| d.bg(rgb(FIELD)))
                         .child(div().min_w_0().flex_1().truncate().child(title.to_owned()))
+                        .when(self.saved.contains_key(&id), |d| {
+                            d.child(small().text_color(rgb(QUIET)).child("Черновик"))
+                        })
                         .when(s.pending > 0, |d| {
                             d.child(
                                 small()
@@ -95,7 +107,7 @@ impl Chat {
                 );
             }
         }
-        content
+        content.when(!any, |d| d.child(small().p_2().child("Чаты не найдены")))
     }
     fn folders(&self, cx: &Context<Self>) -> Div {
         let mut content = col().gap(px(6.));
@@ -456,6 +468,7 @@ impl Chat {
         };
         let content = col()
             .id(("sheet-content", panel as usize))
+            .when(panel == Panel::Sessions, |d| d.track_scroll(&self.sessions_scroll))
             .overflow_y_scroll()
             .min_h_0()
             .gap(px(6.))
@@ -471,6 +484,8 @@ impl Chat {
             .min_h_0()
             .max_w(px(530.))
             .max_h(sheet_height)
+            // Keep the search field in place as the list narrows to zero hits.
+            .when(panel == Panel::Sessions && self.show_search, |d| d.h(sheet_height))
             .overflow_hidden()
             .px(px(14.))
             .pt(px(6.))
@@ -489,20 +504,29 @@ impl Chat {
                 row()
                     .flex_none()
                     .pl(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(18.))
-                            .child(title),
-                    )
+                    .map(|d| {
+                        if panel == Panel::Sessions {
+                            d.child(self.catalog_header(panel, title, window, cx))
+                        } else {
+                            d.child(div().flex_1().font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(18.)).child(title))
+                        }
+                    })
                     .when(self.loading || self.pending, |d| {
                         d.child(motion::spinner(17., DIM))
                     })
                     .child(
                         button("close", "Закрыть")
                             .child(icon("x", 19., DIM))
-                            .on_click(cx.listener(|chat, _, w, cx| chat.dismiss(w, cx))),
+                            .on_click(cx.listener(move |chat, _, w, cx| {
+                                if chat.panel == Some(panel) && chat.visit == visit {
+                                    if panel == Panel::Sessions && chat.show_search {
+                                        chat.back(w, cx);
+                                    } else {
+                                        chat.dismiss(w, cx);
+                                    }
+                                }
+                            })),
                     ),
             )
             .child(content);
@@ -536,42 +560,6 @@ fn fit_sheet(height: Pixels, safe_top: Pixels, inset: Pixels) -> (Pixels, Pixels
     // the whole room instead of moving the header under the system bar.
     let body = (room - px(12.)).max(px(120.)).min(room);
     (inset, body)
-}
-
-// The first appearance of a project determines its header and group order.
-fn session_groups(chats: &[wire::Chat]) -> Vec<Vec<usize>> {
-    let mut positions = HashMap::new();
-    let mut groups: Vec<Vec<_>> = Vec::new();
-    for (index, chat) in chats.iter().enumerate() {
-        let group = *positions.entry(chat.project).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[group].push(index);
-    }
-    groups
-}
-
-#[cfg(test)]
-mod session_group_tests {
-    use super::session_groups;
-    use crate::wire;
-
-    #[test]
-    fn groups_use_project_identity_and_preserve_original_indexes() {
-        let chats = [2u128, 1, 2, 3, 1].into_iter().enumerate().map(|(i, project)| {
-            wire::Chat {
-                id: format!("chat-{i}"),
-                title: format!("Title {i}"),
-                workspace: "same project title".into(),
-                project: uuid::Uuid::from_u128(project),
-                running: false,
-                pending: 0,
-                updated_at_ms: 0,
-            }
-        }).collect::<Vec<_>>();
-        assert_eq!(session_groups(&chats), [vec![0, 2], vec![1, 4], vec![3]]);
-    }
 }
 
 #[cfg(test)]

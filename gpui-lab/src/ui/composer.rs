@@ -97,6 +97,9 @@ impl Chat {
 
     pub(super) fn changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         w.notify_text_input_changed(&self.focus);
+        if self.panel == Some(Panel::Sessions) && self.show_search {
+            self.sessions_scroll.set_offset(Point::default());
+        }
         let input = self.input();
         // Follow typing at the tail without moving an in-place edit offscreen.
         if input.selection.end == input.text.len() {
@@ -155,7 +158,8 @@ impl Chat {
         let label = match target {
             InputTarget::Chat => "Сообщение для Proteus",
             InputTarget::Request => "Свой ответ",
-            InputTarget::Search => "Поиск Model",
+            InputTarget::Search if self.panel == Some(Panel::Sessions) => "Чат или проект",
+            InputTarget::Search => "Модель или провайдер",
         };
         let styled = StyledText::new(if empty {
             label.to_owned()

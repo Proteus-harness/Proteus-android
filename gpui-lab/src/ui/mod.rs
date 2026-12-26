@@ -89,6 +89,7 @@ pub struct Chat {
     active: Option<String>,
     sessions: Vec<wire::Chat>,
     session_groups: OnceCell<Vec<Vec<usize>>>,
+    sessions_scroll: ScrollHandle,
     folders_supported: bool,
     folders: Option<wire::Folders>,
     folder_revision: u64,
@@ -193,6 +194,7 @@ impl Chat {
             active: None,
             sessions: vec![],
             session_groups: OnceCell::new(),
+            sessions_scroll: ScrollHandle::default(),
             folders_supported: false,
             folders: None,
             folder_revision: 0,
@@ -370,6 +372,31 @@ impl Chat {
         self.apply_catalog_refresh(w, cx, true);
     }
 
+    fn catalog_header(&self, panel: Panel, title: &'static str, w: &Window, cx: &Context<Self>) -> Div {
+        let visit = self.visit;
+        let sessions = panel == Panel::Sessions;
+        let header = row().flex_1().min_w_0();
+        if self.show_search && self.panel == Some(panel) {
+            return header.child(div().flex_1().min_w_0().rounded(self.corners() * 0.5)
+                .bg(rgb(INPUT)).child(self.field(w, cx)));
+        }
+        header
+            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD)
+                .when(sessions, |d| d.text_size(px(18.))).child(title))
+            .child(button("filter", if sessions { "Поиск чатов" } else { "Поиск модели" })
+                .child(icon("search", if sessions { 18. } else { 16. }, QUIET))
+                .on_click(cx.listener(move |chat, _, w, cx| {
+                    if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search {
+                        chat.show_search = true;
+                        if sessions {
+                            chat.sessions_scroll.set_offset(Point::default());
+                        }
+                        chat.focus.focus(w, cx);
+                        cx.notify();
+                    }
+                })))
+    }
+
     fn header(&self, turn: Option<&wire::TurnInfo>, cx: &Context<Self>) -> AnyElement {
         let header = row()
             .text_size(px(14.))
@@ -449,22 +476,17 @@ impl Chat {
             d.on_click(cx.listener(|chat, _, w, cx| chat.show_sessions(w, cx)))
         });
         let visit = self.visit;
-        let tab = row()
+        let heading = row()
             .id("tail")
+            .flex_1()
             .min_w_0()
-            .relative()
-            .h(px(shared::BAR_HEIGHT))
-            .gap_2()
-            .px_3()
-            .max_w(px(240.))
-            .child(shared::tab_surface(self.corners() * 0.5).bg(rgb(TAB)))
-            .child(icon("message-square", 15., TAB_TEXT))
+            .h_full()
+            .gap(px(6.))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(14.))
-                    .text_color(rgb(TAB_TEXT))
+                    .text_size(px(15.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(title.to_owned()),
             )
@@ -479,8 +501,7 @@ impl Chat {
             .child(self.lane_bounds(Lane::Header))
             .child(top)
             .children(self.badges(Lane::Header, false, turn, cx))
-            .child(tab)
-            .child(div().flex_1())
+            .child(heading)
             .children(self.badges(Lane::Header, true, turn, cx))
             .when(connected, |r| {
                 r.child(
@@ -755,6 +776,14 @@ impl Chat {
         }
         if self.panel == Some(Panel::Appearance) && self.page != Page::Root {
             self.settings_page(Page::Root, cx);
+            return;
+        }
+        if self.panel == Some(Panel::Sessions) && self.show_search {
+            self.sessions_scroll.set_offset(Point::default());
+            self.search = Draft::default();
+            self.show_search = false;
+            self.root.focus(w, cx);
+            cx.notify();
             return;
         }
         if self.panel == Some(Panel::ModelList) {

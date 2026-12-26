@@ -13,6 +13,7 @@ cargo_inputs=$(sha256sum -- Cargo.toml Cargo.lock)
 apk_sources=(LabActivity.java Platform.java AndroidManifest.xml)
 apk_inputs=$(sha256sum -- "${apk_sources[@]}")
 resource_inputs() {
+    sha256sum -- ../branding/icon.png || return 1
     find res -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --
 }
 verify_apk_helpers() {
@@ -114,7 +115,11 @@ javac -encoding UTF-8 --release 11 -classpath "$android:$jar" -d "$work/classes"
     "$gp/src/android/java/dev/gpui/mobile/GpuiPlatformView.java" \
     "$gp/src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java" LabActivity.java Platform.java
 "$tools/d8" --lib "$android" --min-api 29 --release --output "$work/dex" "$jar" "$work"/classes/dev/gpui/mobile/*.class "$work"/classes/dev/proteus/gpuilab/*.class
-"$tools/aapt2" compile --dir res -o "$work/res.zip"
+# One source for both launcher shapes: the original transparent Desktop PNG.
+cp -R res "$work/res"
+mkdir -p "$work/res/drawable-nodpi"
+cp ../branding/icon.png "$work/res/drawable-nodpi/ic_proteus.png"
+"$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
 "$tools/aapt2" link -I "$android" --manifest AndroidManifest.xml -o "$work/base.apk" "$work/res.zip"
 python3 -X utf8 - "$work" "$abi" <<'PY'
 from pathlib import Path
@@ -135,8 +140,8 @@ with zipfile.ZipFile(p/'base.apk','a',zipfile.ZIP_DEFLATED) as z:
 PY
 verify_apk_inputs
 "$tools/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
-# CI may supply the Lab signing key. Never silently replace a missing release key.
-apk=$out/Proteus-GPUI-Lab-$abi.apk
+# CI may supply the signing key. Never silently replace a missing release key.
+apk=$out/Proteus-$abi.apk
 signed=$work/${apk##*/}
 if [[ -n ${PROTEUS_LAB_KEYSTORE:-} ]]; then
     "$tools/apksigner" sign --ks "$PROTEUS_LAB_KEYSTORE" --ks-key-alias "${KEY_ALIAS:?}" \
@@ -146,7 +151,7 @@ else
     if [[ ! -e $key ]]; then
         candidate=$work/lab-debug.keystore
         keytool -genkeypair -alias lab -keystore "$candidate" -storepass android -keypass android \
-            -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=Proteus Lab Debug'
+            -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=Proteus Debug'
         # Both ABI builds must use the first complete store, never replace it.
         if ! ln -T -- "$candidate" "$key" 2>"$work/key-link.err" && [[ ! -f $key ]]; then
             cat "$work/key-link.err" >&2

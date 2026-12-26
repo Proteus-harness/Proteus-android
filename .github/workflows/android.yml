@@ -46,14 +46,18 @@ jobs:
           ../scripts/forge test --locked --lib
           for abi in arm64-v8a x86_64; do
             ./apk.sh "$abi"
-            apk="build/Proteus-GPUI-Lab-$abi.apk"
+            apk="build/Proteus-$abi.apk"
             unzip -t "$apk" "lib/$abi/libproteus_lab.so" assets/licenses/NOTICES.txt
             aapt2 dump badging "$apk" | grep -F "package: name='dev.proteus.gpuilab'"
+            aapt2 dump badging "$apk" | grep -Fx "application-label:'Proteus'"
+            unzip -t "$apk" res/drawable-nodpi-v4/ic_proteus.png
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gpui-apks
-          path: gpui-lab/build/Proteus-GPUI-Lab-*.apk
+          path: |
+            gpui-lab/build/Proteus-arm64-v8a.apk
+            gpui-lab/build/Proteus-x86_64.apk
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
@@ -82,7 +86,7 @@ jobs:
         run: |
           previous=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '[.[].tagName | select(startswith("gpui-lab-v"))][0]')
           test -n "$previous"
-          gh release download "$previous" --pattern 'Proteus-GPUI-Lab-*.apk' --dir previous
+          gh release download "$previous" --pattern 'Proteus-*.apk' --dir previous
       - name: Sign and verify both updates
         env:
           KEYSTORE_BASE64: ${{ secrets.LAB_KEYSTORE_BASE64 }}
@@ -96,10 +100,13 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
           mkdir release
           for abi in arm64-v8a x86_64; do
-            apk="Proteus-GPUI-Lab-$abi.apk"
+            apk="Proteus-$abi.apk"
             apksigner sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "release/$apk" "artifacts/$apk"
             zipalign -c -P 16 4 "release/$apk"
-            python3 scripts/check_update.py "release/$apk" "previous/$apk"
+            # Up to 0.2.5 the same application was distributed as Proteus-GPUI-Lab.
+            prior="previous/$apk"
+            if [[ ! -f "$prior" ]]; then prior="previous/Proteus-GPUI-Lab-$abi.apk"; fi
+            python3 scripts/check_update.py "release/$apk" "$prior"
             version=$(aapt2 dump badging "release/$apk" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")
             test "$GITHUB_REF_NAME" = "gpui-lab-v$version"
           done
@@ -110,4 +117,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           sha256sum *.apk > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "Proteus GPUI Lab ${GITHUB_REF_NAME#gpui-lab-v}" --notes 'Android 10+ и Vulkan 1.1. Для телефона выберите arm64-v8a.' *.apk SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "Proteus Android ${GITHUB_REF_NAME#gpui-lab-v}" --notes 'Android 10+ и Vulkan 1.1. Для телефона выберите arm64-v8a.' *.apk SHA256SUMS

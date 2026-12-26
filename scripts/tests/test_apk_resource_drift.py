@@ -12,7 +12,11 @@ ROOT = Path(__file__).resolve().parents[2]
 class ApkResourceDrift(unittest.TestCase):
     def package(self, change, finish_packaging=False):
         with tempfile.TemporaryDirectory() as temp:
-            work = Path(temp)
+            work = Path(temp) / "gpui-lab"
+            work.mkdir()
+            icon = work.parent / "branding" / "icon.png"
+            icon.parent.mkdir()
+            icon.write_bytes(b"launcher")
             for name in ("apk.sh", "Cargo.toml", "Cargo.lock", "LabActivity.java",
                          "Platform.java", "AndroidManifest.xml"):
                 shutil.copy2(ROOT / "gpui-lab" / name, work / name)
@@ -45,6 +49,7 @@ else
 fi''')
             mutation = {
                 "unchanged": ":",
+                "launcher": 'printf changed >../branding/icon.png',
                 "modified": 'printf new >res/drawable/icon.xml',
                 "added": 'printf new >"res/drawable/extra file.xml"',
                 "removed": 'rm res/drawable/icon.xml',
@@ -62,7 +67,7 @@ fi''')
                 # run the real script through ZIP assembly and publication.
                 build = work / "build"
                 build.mkdir()
-                old_apk = build / "Proteus-GPUI-Lab-arm64-v8a.apk"
+                old_apk = build / "Proteus-arm64-v8a.apk"
                 old_apk.write_bytes(b"previous APK")
                 sidecar = old_apk.with_suffix(".apk.idsig")
                 sidecar.write_bytes(b"previous sidecar")
@@ -120,7 +125,7 @@ cp "$input" "$2"
         self.assertFalse(has_sidecar)
 
     def test_resource_changes_abort_before_android_packaging(self):
-        for change in ("modified", "added", "removed"):
+        for change in ("modified", "added", "removed", "launcher"):
             with self.subTest(change=change):
                 result = self.package(change)
                 self.assertEqual(result.returncode, 1)

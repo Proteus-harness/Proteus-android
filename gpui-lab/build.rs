@@ -29,7 +29,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("THUMB", "slider.thumb.background"),
         ("SLIDER", "slider.background"),
         ("INPUT", "input.background"),
-        ("TAB_TEXT", "tab.foreground"),
         ("POPOVER", "popover.background"),
         ("HOVER", "secondary.hover.background"),
         ("LINK", "link"),
@@ -37,7 +36,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("DIM", "chat.secondary.foreground"),
         ("QUIET", "muted.foreground"),
         ("EDGE", "border"),
-        ("TAB", "tab.active.background"),
         ("PRIMARY", "primary.background"),
         ("ON_PRIMARY", "primary.foreground"),
     ] {

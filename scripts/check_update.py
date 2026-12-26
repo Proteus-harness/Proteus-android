@@ -15,7 +15,7 @@ def inspect(apk):
     output = subprocess.check_output(["apksigner", "verify", "--print-certs", apk], encoding="utf-8")
     certs = re.findall(r"^Signer #\d+ certificate SHA-256 digest: (\w+)$", output, re.M)
     if certs != [LAB_CERT]:
-        raise SystemExit("Unexpected signer for Proteus Lab")
+        raise SystemExit("Unexpected signer for Proteus")
     metadata = subprocess.check_output(["aapt2", "dump", "badging", apk], encoding="utf-8")
     match = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", metadata, re.M)
     if not match or match[1] != APP:
@@ -24,7 +24,7 @@ def inspect(apk):
 
 
 def lab_abi(apk):
-    """Return the ABI of the single native Lab library in this split build."""
+    """Return the ABI of the single native Android library in this split build."""
     try:
         with ZipFile(apk) as archive:
             hits = [match[1] for name in archive.namelist()
@@ -32,7 +32,7 @@ def lab_abi(apk):
     except (OSError, BadZipFile) as error:
         raise SystemExit(f"Cannot inspect APK ABI for {apk}: {error}") from error
     if len(hits) != 1 or hits[0] not in ("arm64-v8a", "x86_64"):
-        raise SystemExit(f"Expected one supported Lab ABI in {apk}")
+        raise SystemExit(f"Expected one supported Android ABI in {apk}")
     return hits[0]
 
 

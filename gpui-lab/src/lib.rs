@@ -10,6 +10,8 @@ mod draft;
 mod submission;
 mod history;
 #[cfg(any(test, target_os = "android"))]
+mod catalog;
+#[cfg(any(test, target_os = "android"))]
 mod watch;
 #[cfg(any(test, target_os = "android"))]
 mod layout;
