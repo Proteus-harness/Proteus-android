@@ -202,7 +202,10 @@ impl Chat {
             .pt(px(10.))
             .pb(px(4.))
             .min_h(px(42.))
-            .when(empty, |d| d.text_color(rgb(QUIET)))
+            .when(empty, |d| {
+                let alpha = if target == InputTarget::Chat { 0.65 } else { 1. };
+                d.text_color(Hsla::from(rgb(QUIET)).opacity(alpha))
+            })
             .child(
                 div()
                     .relative()
@@ -426,7 +429,7 @@ impl Chat {
                 if self.demo {
                     body.child(
                         div()
-                            .text_color(rgb(QUIET))
+                            .text_color(Hsla::from(rgb(QUIET)).opacity(0.65))
                             .px(px(9.))
                             .pt(px(10.))
                             .min_h(px(42.))

@@ -1151,7 +1151,7 @@ mod tests {
         let mut thread = Thread::default();
         let mut next = page(25);
         thread.replace(next.clone());
-        next.context = Some(ContextUsage { used: 1000, max: Some(5000), trigger: None });
+        next.context = Some(ContextUsage { used: 1000, max: Some(5000), trigger: None, breakdown: None });
         assert_eq!(thread.identical_live_prefix(&next), 100);
         next.messages[99].text.push_str(" more");
         assert_eq!(thread.identical_live_prefix(&next), 99);

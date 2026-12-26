@@ -12,6 +12,8 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod prefetch;
+
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MAX_TEXT: usize = 32000;
 const MAX_LINK: usize = 2048;
@@ -448,6 +450,13 @@ impl Query {
         };
         encode_header(&data, &[])
     }
+    fn decode(&self, chat: &str, bytes: &[u8]) -> Result<Reply> {
+        let reply = parse_rpc(bytes)?;
+        if !self.accepts(chat, &reply) {
+            return Err(Failure::Protocol);
+        }
+        Ok(reply)
+    }
     fn accepts(&self, chat: &str, reply: &Reply) -> bool {
         match (self, reply) {
             (Self::List, Reply::Chats { .. }) => true,
@@ -522,10 +531,22 @@ fn read_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Ve
     Ok(bytes)
 }
 
-pub struct Link(Client);
+fn parse_rpc(bytes: &[u8]) -> Result<Reply> {
+    parse(bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?)
+}
+
+fn rpc(stream: &Stream, header: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+    stream.send_with_payload(header, payload).map_err(|_| Failure::Link)?;
+    read_rpc_bytes(|buffer| stream.read_into(buffer).map_err(|_| Failure::Link))
+}
+
+pub struct Link {
+    client: Client,
+    ahead: prefetch::ReadAhead,
+}
 impl Drop for Link {
     fn drop(&mut self) {
-        let client = std::mem::take(&mut self.0);
+        let client = std::mem::take(&mut self.client);
         client.cancel();
         std::thread::spawn(move || {
             let _ = client.shutdown();
@@ -534,8 +555,11 @@ impl Drop for Link {
 }
 impl Link {
     pub fn connect(identity: &Identity, code: Option<&str>, port: u16) -> Result<Self> {
-        let link = Self(Client::default());
-        link.0
+        let link = Self {
+            client: Client::default(),
+            ahead: prefetch::ReadAhead::default(),
+        };
+        link.client
             .connect(
                 SecretKey::from_bytes(&identity.key),
                 identity.peer,
@@ -550,33 +574,29 @@ impl Link {
             let data = Zeroizing::new(format!(
                 r#"{{"op":"pair","code":"{code}","name":"Proteus GPUI"}}"#
             ));
-            if !matches!(link.rpc(data.as_bytes(), &[])?, Reply::Paired) {
+            let stream = link.client.stream().map_err(|_| Failure::Link)?;
+            if !matches!(parse_rpc(&rpc(&stream, data.as_bytes(), &[])?)?, Reply::Paired) {
                 return Err(Failure::Protocol);
             }
         }
         Ok(link)
     }
-    fn rpc(&self, header: &[u8], payload: &[u8]) -> Result<Reply> {
-        let s = self.0.stream().map_err(|_| Failure::Link)?;
-        s.send_with_payload(header, payload).map_err(|_| Failure::Link)?;
-        let bytes = read_rpc_bytes(|buffer| s.read_into(buffer).map_err(|_| Failure::Link))?;
-        parse(bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?)
-    }
     pub fn query(&self, chat: &str, query: &Query) -> Result<Reply> {
         let request = query.encode(chat)?;
-        let reply = self.rpc(&request.header, request.payload)?;
-        if !query.accepts(chat, &reply) {
-            return Err(Failure::Protocol);
-        }
-        Ok(reply)
+        self.ahead.foreground(chat, query, || {
+            let stream = self.client.stream().map_err(|_| Failure::Link)?;
+            rpc(&stream, &request.header, request.payload)
+        })
     }
     pub fn cancel(&self) {
-        self.0.cancel()
+        self.stop_prefetch();
+        self.client.cancel()
     }
     /// Obtain the handle before sending. Navigation can cancel the watch
     /// even while the remote is still accepting its first request.
     pub fn watch_stream(&self) -> Result<Arc<Stream>> {
-        self.0.stream().map(Arc::new).map_err(|_| Failure::Link)
+        self.stop_prefetch();
+        self.client.stream().map(Arc::new).map_err(|_| Failure::Link)
     }
 
     pub fn start_watch(stream: &Stream, chat: &str) -> Result<()> {

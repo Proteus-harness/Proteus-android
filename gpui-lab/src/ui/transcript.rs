@@ -481,6 +481,7 @@ impl Chat {
         self.invalidate_scroll_preload();
         self.pager.stay_live();
         if self.thread.release_reading() {
+            self.prefetch_history();
             // Old disclosure clocks can pause following again on the first
             // frame after this jump. Rebuild settled rows for the new view.
             self.disclosures = Default::default();

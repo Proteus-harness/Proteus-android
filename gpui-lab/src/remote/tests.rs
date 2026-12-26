@@ -376,7 +376,7 @@ fn desktop_interop() {
         .unwrap()
         .parse()
         .unwrap();
-    let client = Link::connect(&ticket.identity, Some(&ticket.code), port).unwrap();
+    let client = Arc::new(Link::connect(&ticket.identity, Some(&ticket.code), port).unwrap());
     let Reply::Chats { chats, folders } = client.query("", &Query::List).unwrap() else {
         panic!()
     };
@@ -407,11 +407,18 @@ fn desktop_interop() {
     };
     let idle = until(|s| s.run_id.is_none());
     let mut c = idle.older.unwrap();
+    client.prefetch(id, Some(c), Some(c));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while client.prefetched_pages() != 2 {
+        assert!(std::time::Instant::now() < deadline, "history did not reach the first message");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
     for n in [100, 1] {
         let Reply::History { page, .. } = query(Query::History(c)) else {
             panic!()
         };
         assert_eq!(page.messages.len(), n);
+        assert_eq!(client.prefetched_pages(), usize::from(n > 1));
         if n > 1 {
             assert!(page.messages[0].outside_context);
             assert!(!page.messages[1].outside_context);
@@ -454,7 +461,13 @@ fn desktop_interop() {
     act(Send("Далее".into(), None));
     let active = until(|s| s.messages.len() == 3);
     assert!(!active.messages[1].outside_context);
-    assert_eq!(active.context.unwrap().used, 1200);
+    let context = active.context.as_ref().unwrap();
+    assert_eq!(context.used, 1200);
+    let parts = crate::context::parts(context).unwrap().0;
+    assert_eq!(parts[0].label, "история сообщений");
+    assert_eq!(parts[0].value, 1200.);
+    assert_eq!(parts[1].value, 6000.);
+    assert_eq!(parts[2].value, 800.);
     assert_eq!(active.live_usage.as_ref().unwrap().output_tokens, Some(80));
     act(Cancel(active.run_id.unwrap()));
     let done = until(|s| s.run_id.is_none());

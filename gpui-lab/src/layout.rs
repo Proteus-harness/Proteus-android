@@ -63,14 +63,6 @@ impl Layout {
             .expect("validated widget layout")
     }
 
-    /// Pinning blocks accidental drags, not an explicit placement choice in
-    /// Settings. Selecting the current position must not reorder its siblings.
-    pub fn set_position(&mut self, widget: Widget, lane: Lane, end: bool) {
-        let p = self.entry_mut(widget);
-        p.lane = lane;
-        p.end = end;
-    }
-
     pub fn place(&mut self, widget: Widget, lane: Lane, end: bool, before: Option<Widget>) {
         let from = self.0.iter().position(|p| p.widget == widget).unwrap();
         if self.0[from].pinned || before == Some(widget) {
@@ -104,25 +96,14 @@ impl Layout {
 mod tests {
     use super::{Lane::*, Widget::*, *};
     #[test]
-    fn choosing_a_position_does_not_toggle_pin_visibility_or_order() {
+    fn a_pin_blocks_drags_without_changing_visibility_or_order() {
         let mut layout = Layout::default();
         layout.place(Usage, Dock, false, Some(Model));
         layout.entry_mut(Usage).pinned = true;
         layout.entry_mut(Usage).visible = false;
         let before = layout;
-        layout.set_position(Usage, Dock, false);
-        assert_eq!(layout, before);
-        layout.set_position(Usage, Header, true);
         layout.place(Usage, Controls, false, None);
-        assert_eq!(
-            layout.entry(Usage),
-            Placement {
-                lane: Header,
-                end: true,
-                ..before.entry(Usage)
-            }
-        );
-        assert_eq!(layout.0.map(|p| p.widget), before.0.map(|p| p.widget));
+        assert_eq!(layout, before);
     }
 
     #[test]

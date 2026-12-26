@@ -85,29 +85,25 @@ def read_blobs(checkout, commit, paths):
     return blobs
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--from-desktop", type=Path, metavar="PATH", help="update from the specified local Desktop checkout")
-    parser.add_argument("--revision", help="Desktop ref when importing (default: HEAD), or exact commit when verifying")
-    args = parser.parse_args()
-    if args.from_desktop:
+def sync(checkout, revision, lock, repository, sources, parts):
+    if checkout:
         def git(*argv):
-            return subprocess.check_output(["git", "-C", args.from_desktop, *argv])
+            return subprocess.check_output(["git", "-C", checkout, *argv])
 
-        commit = git("rev-parse", "--verify", (args.revision if args.revision is not None else "HEAD") + "^{commit}").decode().strip()
-        paths = tuple(dict.fromkeys((*SOURCES, *(path for path, _ in PARTS.values()))))
-        source_blobs = read_blobs(args.from_desktop, commit, paths)
-        blobs = {name: source_blobs[name] for name in SOURCES}
-        for name, (path, sections) in PARTS.items():
+        commit = git("rev-parse", "--verify", (revision if revision is not None else "HEAD") + "^{commit}").decode().strip()
+        paths = tuple(dict.fromkeys((*sources, *(path for path, _ in parts.values()))))
+        source_blobs = read_blobs(checkout, commit, paths)
+        blobs = {name: source_blobs[name] for name in sources}
+        for name, (path, sections) in parts.items():
             blobs[name] = excerpt(path, source_blobs[path], sections)
         OUTPUT.mkdir(exist_ok=True)
         manifest = {
-            "repository": "https://github.com/Proteus-harness/Proteus-desktop",
+            "repository": f"https://github.com/Proteus-harness/{repository}",
             "commit": commit,
             "sha256": {name: hashlib.sha256(blob).hexdigest() for name, blob in blobs.items()},
         }
         files = {Path(name).name: blob for name, blob in blobs.items()}
-        files[LOCK.name] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+        files[lock.name] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
         changed = {}
         for name, blob in files.items():
             destination = OUTPUT / name
@@ -139,14 +135,29 @@ def main():
                         path.chmod(stat.S_IMODE(mode))
                 for name in changed:
                     (staging / name).replace(OUTPUT / name)
-    pinned = json.loads(LOCK.read_text(encoding="utf-8"))
-    if not args.from_desktop and args.revision is not None and pinned["commit"] != args.revision:
-        raise SystemExit(f"Desktop snapshot revision differs: expected {args.revision}, found {pinned['commit']}")
-    for name in (*SOURCES, *PARTS):
+    pinned = json.loads(lock.read_text(encoding="utf-8"))
+    if not checkout and revision is not None and pinned["commit"] != revision:
+        raise SystemExit(f"Desktop snapshot revision differs: expected {revision}, found {pinned['commit']}")
+    for name in (*sources, *parts):
         actual = hashlib.sha256((OUTPUT / Path(name).name).read_bytes()).hexdigest()
         if actual != pinned["sha256"][name]:
             raise SystemExit(f"Desktop snapshot differs for {name}")
-    print("Verified Desktop resources and shared sources", pinned["commit"])
+    print("Verified", repository, pinned["commit"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--from-desktop", type=Path, metavar="PATH", help="update from the specified local Desktop checkout")
+    parser.add_argument("--revision", help="Desktop ref when importing (default: HEAD), or exact commit when verifying")
+    parser.add_argument("--from-extensions", type=Path, metavar="PATH", help="update the shared context chart from the Desktop extensions checkout")
+    args = parser.parse_args()
+    if args.from_desktop or not args.from_extensions:
+        sync(args.from_desktop, args.revision, LOCK, "Proteus-desktop", SOURCES, PARTS)
+    if args.from_extensions or not args.from_desktop:
+        sync(args.from_extensions, None, OUTPUT / "extensions.json", "Proteus-desktop-extensions",
+             ("packages/context/src/context_map.rs",), {
+                "token_format.rs": ("sdk/src/format.rs", [("/// Compact token count:", "/// Lucide icon for a file")]),
+             })
 
 
 if __name__ == "__main__":

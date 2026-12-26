@@ -320,7 +320,18 @@ impl Chat {
         })
         .detach();
     }
+    pub(super) fn prefetch_history(&self) {
+        if self.ready && self.child.is_none() && !self.pager.stale
+            && let Some(link) = &self.link
+        {
+            link.prefetch(&self.thread.tail.chat, self.thread.previous(), self.thread.older);
+        }
+    }
+
     fn stop_visit(&mut self) {
+        if let Some(link) = &self.link {
+            link.stop_prefetch();
+        }
         self.child = None;
         self.watch = None;
         self.visit += 1;
@@ -470,6 +481,7 @@ impl Chat {
                             chat.ready = true;
                             chat.retry = 0;
                             if failure.is_none() {
+                                chat.prefetch_history();
                                 chat.apply_deferred(w, cx);
                             }
                         }
@@ -811,6 +823,7 @@ impl Chat {
                         let added = page.messages.len();
                         let anchor = (added != 0).then(|| chat.anchor_after_prepend(added)).flatten();
                         if chat.thread.prepend(cursor, page) {
+                            chat.prefetch_history();
                             if added == 0 {
                                 chat.refresh_empty_history_page(manual_history);
                             } else {

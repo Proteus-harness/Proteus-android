@@ -201,7 +201,7 @@ impl Chat {
                 format!("{direction}{count}").into()
             }
             Widget::Context => {
-                let Some(usage) = self.thread.tail.context else { return body; };
+                let Some(usage) = self.thread.tail.context.as_ref() else { return body; };
                 if let Some(max) = usage.max.filter(|&n| n > 0) {
                     let fraction = usage.used as f64 / max as f64;
                     body = body.child(metric::ring(usage, fraction as f32, scale));
@@ -269,7 +269,7 @@ impl Chat {
                     )
                     .active(|d| d.bg(rgb(HOVER)))
                     .rounded(self.corners() * 0.5)
-                    .when(active, |d| d.bg(rgb(FIELD)))
+                    .when(active, |d| d.bg(choice_fill()))
                     .child(measure(self.geometry.badges[id as usize].clone()))
                     .child(self.badge_face(id, compact, turn))
                     .on_click(cx.listener(move |chat, _, w, cx| {
@@ -568,19 +568,19 @@ impl Chat {
                         );
                     }
                 }
+                let selected = option.value == self.thread.selected(f);
                 list =
                     list.child(
                         line(("choice", i), &option.name)
                             .min_h(px(36.))
                             .px_1()
                             .rounded(self.corners() * 0.5)
-                            .when(option.value == self.thread.selected(f), |d| {
-                                d.bg(rgb(FIELD))
-                            })
-                            .child(col().min_w_0().child(option.name.clone()).when_some(
+                            .when(selected, |d| d.bg(choice_fill()))
+                            .child(col().min_w_0().flex_1().child(option.name.clone()).when_some(
                                 option.description.as_ref().filter(|s| !s.is_empty()),
                                 |d, v| d.child(small().child(v.clone())),
                             ))
+                            .when(selected, |d| d.child(icon("check", 15., BLUE)))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 chat.choose_option(view, "model", i, w, cx)
                             })),
@@ -594,7 +594,7 @@ impl Chat {
     }
     fn metrics(&self, turn: Option<&wire::TurnInfo>) -> Div {
         if self.popup_widget == Widget::Context {
-            return metric::popup(self.thread.tail.context);
+            return metric::popup(self.thread.tail.context.as_ref(), self.corners());
         }
         let speed_fallback = self.popup_widget == Widget::Speed && turn.is_none_or(|t| t.tps.is_none());
         let live = !speed_fallback && self.thread.tail.live_usage.is_some();
@@ -643,7 +643,8 @@ impl Chat {
             .max(px(gpui_mobile::keyboard_height() / w.scale_factor()));
         let anchor = self.popup_anchor.unwrap_or_default();
         let header = self.look.widgets.entry(self.popup_widget).lane == Lane::Header;
-        let width = px(282.).min((size.width - safe.left - safe.right - px(16.)).max(px(0.)));
+        let map = panel == Panel::Metrics && self.popup_widget == Widget::Context;
+        let width = px(if map { 296. } else { 282. }).min((size.width - safe.left - safe.right - px(16.)).max(px(0.)));
         let left = (anchor.center().x - width * 0.5)
             .min(size.width - safe.right - width - px(8.))
             .max(safe.left + px(8.));
@@ -672,7 +673,7 @@ impl Chat {
             .text_size(px(14.))
             .line_height(px(20.))
             .occlude()
-            .when(panel != Panel::ModelList, |d| d.overflow_y_scroll())
+            .when(panel != Panel::ModelList && !map, |d| d.overflow_y_scroll())
             .when_some(self.notice, |d, n| {
                 d.child(small().text_color(rgb(RED)).child(n))
             })
@@ -680,7 +681,12 @@ impl Chat {
                 motion::PageTransition::new(
                     "widget-page",
                     page,
-                    body.max_h((limit - px(18.)).max(px(0.))).into_any_element(),
+                    body.max_h((limit - px(18.)).max(px(0.)))
+                        .map(|d| if map {
+                            d.id("context-scroll").overflow_y_scroll().into_any_element()
+                        } else {
+                            d.into_any_element()
+                        }),
                 )
                 .resize(true),
             );

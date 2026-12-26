@@ -4,6 +4,9 @@ include!(concat!(env!("OUT_DIR"), "/palette.rs"));
 pub(super) const GREEN: u32 = 0x40dc85;
 pub(super) const RED: u32 = 0xf68682;
 pub(super) const BLUE: u32 = LINK;
+pub(super) fn choice_fill() -> Hsla {
+    Hsla::from(rgb(BLUE)).opacity(0.22)
+}
 pub(super) fn icon(name: &str, size: f32, color: u32) -> Svg {
     let source = match name {
         "archive" => include_bytes!("../../assets/archive.svg").as_slice(),

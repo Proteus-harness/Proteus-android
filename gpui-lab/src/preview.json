@@ -1,5 +1,9 @@
 {
-  "chat":"local-example", "context":{"used":126274,"max":200000,"trigger":175000}, "title":"Проверь, как работает история на телефоне", "messages":[
+  "chat":"local-example", "context":{"used":126274,"max":200000,"trigger":175000,
+    "breakdown":{"estimated":false,"categories":[
+      {"name":"instructions","tokens":2800},{"name":"messages","tokens":39404},
+      {"name":"tool_calls","tokens":7240},{"name":"tool_results","tokens":68930},
+      {"name":"tool_schemas","tokens":7900}]}}, "title":"Проверь, как работает история на телефоне", "messages":[
     {"id":"question","role":"user","text":"Проверь, как работает история на телефоне","streaming":false},
     {"id":"history","outside_context":true,"role":"tool","tool_name":"shell","tool_status":"completed","tool_layout":{"chain":"preview"},"text":"cargo test history\n\nrunning 14 tests\ntest history::prepend ... ok\ntest history::scroll ... ok\ntest history::retry ... ok\ntest history::first_row ... ok\ntest history::list ... ok\ntest history::wrap ... ok\ntest history::copy ... ok\ntest history::stream ... ok\ntest history::restore ... ok\ntest history::append ... ok\ntest history::older ... ok\ntest history::release ... ok\ntest history::prefix ... ok\ntest history::jump ... ok\n\ntest result: ok. 14 passed","streaming":false},
     {"id":"sessions","role":"tool","tool_name":"shell","tool_status":"completed","tool_layout":{"chain":"preview"},"text":"cargo test session\n\ntest result: ok","streaming":false},

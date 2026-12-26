@@ -3,6 +3,11 @@ extern crate gpui as gpui_kit;
 #[cfg(any(test, target_os = "android"))]
 mod animation;
 #[cfg(any(test, target_os = "android"))]
+#[path = "../../branding/context_map.rs"]
+mod context_map;
+#[cfg(any(test, target_os = "android"))]
+mod context;
+#[cfg(any(test, target_os = "android"))]
 mod appearance;
 #[cfg(any(test, target_os = "android"))]
 mod draft;
