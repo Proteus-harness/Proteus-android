@@ -1,4 +1,4 @@
-//! One feature list; only the caption editor needs a separate page.
+//! One feature list with details for the caption and individual widgets.
 mod widgets;
 use super::*;
 use crate::appearance::{Motion, tick};
@@ -35,6 +35,7 @@ const MOTIONS: [(Motion, &str); 3] = [
 pub(super) enum Page {
     Root,
     Caption,
+    Widget(Widget),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
@@ -466,6 +467,7 @@ impl Chat {
         let (title, body) = match self.page {
             Page::Root => ("Настройки", self.settings_home(cx)),
             Page::Caption => ("Подпись ответа", self.caption_options(cx)),
+            Page::Widget(widget) => (widgets::name(widget), self.widget_preferences(widget, cx)),
         };
         let scroll = &self.settings_scroll[usize::from(self.page != Page::Root)];
         let content = col()

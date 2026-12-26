@@ -7,12 +7,14 @@ use settings::Control;
 use std::{cell::Cell, rc::Rc};
 
 mod metric;
+mod quota;
+use crate::indicators::Usage;
 
 type Rect = Bounds<Pixels>;
 #[derive(Default, Clone)]
 pub(super) struct Geometry {
     lanes: [Rc<Cell<Option<Rect>>>; 3],
-    badges: [Rc<Cell<Option<Rect>>>; 4],
+    badges: [Rc<Cell<Option<Rect>>>; crate::layout::Layout::COUNT],
 }
 fn measure(target: Rc<Cell<Option<Rect>>>) -> impl IntoElement {
     canvas(
@@ -151,11 +153,14 @@ impl Chat {
         }
         match p.widget {
             Widget::Model => true,
-            Widget::Context => self.thread.tail.context.is_some(),
-            Widget::Usage => turn.is_some_and(|t| {
+            Widget::Context => !self.look.indicators.hide_empty_context || self.thread.tail.context.is_some(),
+            Widget::Quota => !self.look.indicators.hide_empty_quota || self.thread.tail.quota.as_ref().is_some_and(|q| {
+                crate::indicators::quota::visible(q, self.look.indicators.hide_zero_credits)
+            }),
+            Widget::Usage => matches!(self.look.indicators.usage, Usage::Title | Usage::Icon) || turn.is_some_and(|t| {
                 t.input_tokens.is_some() || t.output_tokens.is_some()
             }),
-            Widget::Speed => self.speed().is_some(),
+            Widget::Speed => !self.look.indicators.hide_empty_speed || self.speed().is_some(),
         }
     }
     pub(super) fn has_widgets(&self, lane: Lane, turn: Option<&wire::TurnInfo>) -> bool {
@@ -170,7 +175,7 @@ impl Chat {
             .or_else(|| self.thread.last_turn().and_then(|t| t.tps))
     }
 
-    fn badge_face(&self, id: Widget, turn: Option<&wire::TurnInfo>) -> Div {
+    pub(super) fn badge_face(&self, id: Widget, turn: Option<&wire::TurnInfo>) -> Div {
         let scale = self.widget_scale();
         let mut body = row()
             .min_w_0()
@@ -185,33 +190,30 @@ impl Chat {
                 self.thread.caption().into()
             }
             Widget::Usage => {
-                let Some(turn) = turn else { return body; };
-                if let Some(value) = crate::context::cache_percent(turn) {
-                    value.into()
-                } else {
-                    let (direction, count) = match (turn.output_tokens, turn.input_tokens) {
-                        (Some(n), _) => ("↑", n),
-                        (_, Some(n)) => ("↓", n),
-                        _ => return body,
-                    };
-                    let count = u32::try_from(count).map(metric::count).unwrap_or_else(|_| count.to_string());
-                    format!("{direction}{count}").into()
+                if matches!(self.look.indicators.usage, Usage::Icon | Usage::Title) {
+                    body = body.child(icon("chart-column", 15. * scale, QUIET));
+                    if self.look.indicators.usage == Usage::Icon {return body;}
                 }
+                self.look.indicators.tokens(turn).into()
             }
+            Widget::Quota => return body.child(quota::face(self,scale)),
             Widget::Context => {
-                let Some(usage) = self.thread.tail.context.as_ref() else { return body; };
+                let Some(usage) = self.thread.tail.context.as_ref() else {
+                    return body.child(icon("database", 15. * scale, QUIET));
+                };
                 if let Some(max) = usage.max.filter(|&n| n > 0) {
+                    let color = match usage.trigger.filter(|&limit| limit > 0) {
+                        Some(limit) if usage.used >= limit => RED,
+                        Some(limit) if u64::from(usage.used) * 5 >= u64::from(limit) * 4 => 0xeab96a,
+                        _ => QUIET,
+                    };
                     let fraction = usage.used as f64 / max as f64;
-                    return body.child(metric::ring(usage, fraction as f32, scale));
-                } else {
-                    body = body.child(icon("database", 14. * scale, QUIET));
-                    metric::count(usage.used).into()
+                    return body.child(metric::ring(fraction as f32, scale, color, self.look.indicators.context));
                 }
+                body = body.child(icon("database", 14. * scale, QUIET));
+                metric::count(usage.used).into()
             }
-            Widget::Speed => self.speed()
-                .map(|rate| if rate > 0. && rate < 1. { "<1 TPS".into() } else { format!("{rate:.0} TPS") })
-                .unwrap_or_default()
-                .into(),
+            Widget::Speed => self.look.indicators.speed(self.speed()).into(),
         };
         body.child(div().min_w_0().truncate().child(label))
     }
@@ -239,6 +241,7 @@ impl Chat {
                 let title = match id {
                     Widget::Model => "Модель и рассуждения",
                     Widget::Context => "Контекст",
+                    Widget::Quota => "Лимиты модели",
                     Widget::Usage => "Cache hit и токены",
                     Widget::Speed => "Скорость последнего ответа",
                 };
@@ -257,7 +260,7 @@ impl Chat {
                     .justify_center()
                     .max_w(px(if compact { 148. } else { 260. }))
                     .px(px(4.))
-                    .when(id != Widget::Model, |d| d.flex_none())
+                    .when(!matches!(id, Widget::Model | Widget::Usage), |d| d.flex_none())
                     .when(
                         self.dragging.as_ref().is_some_and(|drag| drag.widget == id),
                         |d| d.opacity(0.42),
@@ -554,6 +557,9 @@ impl Chat {
         if self.popup_widget == Widget::Context {
             return metric::popup(self, cx);
         }
+        if self.popup_widget == Widget::Quota {
+            return quota::popup(self);
+        }
         let speed_fallback = self.popup_widget == Widget::Speed && turn.is_none_or(|t| t.tps.is_none());
         let live = !speed_fallback && self.thread.tail.live_usage.is_some();
         let turn = if speed_fallback { self.thread.last_turn() } else { turn };
@@ -561,6 +567,9 @@ impl Chat {
             div().font_weight(FontWeight::SEMIBOLD)
                 .child(if live { "Последний запрос" } else { "Последний ответ" }),
         );
+        if self.popup_widget == Widget::Speed {
+            return body.child(self.look.indicators.speed(self.speed()));
+        }
         if let Some(t) = turn {
             if !t.model.is_empty() {
                 body = body.child(small().child(t.model.clone()));
@@ -602,7 +611,8 @@ impl Chat {
         let anchor = self.popup_anchor.unwrap_or_default();
         let header = self.look.widgets.entry(self.popup_widget).lane == Lane::Header;
         let map = panel == Panel::Metrics && self.popup_widget == Widget::Context;
-        let width = px(if map { 296. } else { 282. }).min((size.width - safe.left - safe.right - px(16.)).max(px(0.)));
+        let quota = panel == Panel::Metrics && self.popup_widget == Widget::Quota;
+        let width = px(if map { 296. } else if quota { 360. } else { 282. }).min((size.width - safe.left - safe.right - px(16.)).max(px(0.)));
         let left = (anchor.center().x - width * 0.5)
             .min(size.width - safe.right - width - px(8.))
             .max(safe.left + px(8.));
@@ -629,7 +639,7 @@ impl Chat {
             .text_size(px(14.))
             .line_height(px(20.))
             .occlude()
-            .when(panel != Panel::ModelList && !map, |d| d.overflow_y_scroll())
+            .when(panel != Panel::ModelList && !map && !quota, |d| d.overflow_y_scroll())
             .when_some(self.notice, |d, n| {
                 d.child(small().text_color(rgb(RED)).child(n))
             })
@@ -638,8 +648,8 @@ impl Chat {
                     "widget-page",
                     page,
                     body.max_h((limit - px(16.)).max(px(0.)))
-                        .map(|d| if map {
-                            d.id("context-scroll").overflow_y_scroll().into_any_element()
+                        .map(|d| if map || quota {
+                            d.id(if quota { "quota-scroll" } else { "context-scroll" }).overflow_y_scroll().into_any_element()
                         } else {
                             d.into_any_element()
                         }),

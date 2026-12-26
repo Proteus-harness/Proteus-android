@@ -10,6 +10,8 @@ mod context;
 #[cfg(any(test, target_os = "android"))]
 mod appearance;
 #[cfg(any(test, target_os = "android"))]
+mod indicators;
+#[cfg(any(test, target_os = "android"))]
 mod draft;
 #[cfg(any(test, target_os = "android"))]
 mod submission;

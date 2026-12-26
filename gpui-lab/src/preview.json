@@ -1,4 +1,9 @@
 {
+  "quota":{"observed_at":1803978000,"plan":"Pro","buckets":[
+    {"id":"shared","name":"Общий лимит","windows":[
+      {"id":"rolling","duration_seconds":18000,"used_percent":58,"resets_at":1803981600},
+      {"id":"weekly","duration_seconds":604800,"used_percent":32,"resets_at":1804582800}]}],
+    "credits":{"available":false,"unlimited":false,"balance":"0"}},
   "chat":"local-example", "context":{"used":126274,"max":200000,"trigger":175000,
     "breakdown":{"estimated":false,"categories":[
       {"name":"instructions","tokens":2800},{"name":"messages","tokens":39404},

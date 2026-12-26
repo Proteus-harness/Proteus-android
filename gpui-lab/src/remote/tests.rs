@@ -461,6 +461,8 @@ fn desktop_interop() {
     act(Send("Далее".into(), None));
     let active = until(|s| s.messages.len() == 3);
     assert!(!active.messages[1].outside_context);
+    let quota = active.quota.as_ref().unwrap();
+    assert_eq!(crate::indicators::quota::left(quota), Some(42.));
     let context = active.context.as_ref().unwrap();
     assert_eq!(context.used, 1200);
     let parts = crate::context::parts(context).unwrap().0;

@@ -31,6 +31,7 @@ pub struct Appearance {
     pub show_cache: bool,
     pub order: [TurnField; 6],
     pub widgets: Layout,
+    pub indicators: crate::indicators::Preferences,
     pub motion: Motion,
 }
 
@@ -50,6 +51,7 @@ impl Default for Appearance {
             show_cache: false,
             order: TurnField::DEFAULT,
             widgets: Layout::default(),
+            indicators: Default::default(),
             motion: Motion::Full,
         }
     }
@@ -61,12 +63,14 @@ impl Appearance {
             return Self::default();
         };
         if let Some(o) = value.as_object_mut() {
-            // 0.2.5 saved exactly three placements. Append the new context
-            // meter without resetting a user's custom lanes, order or pins.
-            if let Some(a) = o.get_mut("widgets").and_then(|v| v.as_array_mut())
-                && a.len() == 3
-            {
-                a.push(serde_json::to_value(Layout::default().entry(Widget::Context)).unwrap());
+            // 0.2.5 had three slots, 0.2.6 added context. Append missing
+            // indicators without moving or unpinning any existing entries.
+            if let Some(a) = o.get_mut("widgets").and_then(|v| v.as_array_mut()) {
+                for (len, widget) in [(3, Widget::Context), (4, Widget::Quota)] {
+                    if a.len() == len {
+                        a.push(serde_json::to_value(Layout::default().entry(widget)).unwrap());
+                    }
+                }
             }
             // Keep a damaged or differently typed scalar from resetting other
             // preferences. Leave correctly typed values and migrations alone.
@@ -78,6 +82,7 @@ impl Appearance {
                 // Drop an unsupported widget layout before applying legacy
                 // defaults, not the independent appearance preferences.
                 "widgets" => Layout::deserialize(&*value).is_ok(),
+                "indicators" => crate::indicators::Preferences::deserialize(&*value).is_ok(),
                 _ => true,
             });
             // An older client may read preferences saved by a newer one.
@@ -224,11 +229,17 @@ mod tests {
         a.widgets.place(Widget::Usage, crate::layout::Lane::Header, true, None);
         a.widgets.entry_mut(Widget::Usage).pinned = true;
         a.widgets.entry_mut(Widget::Model).visible = false;
-        let old: Vec<_> = a.widgets.0.iter().filter(|p| p.widget != Widget::Context).collect();
+        let old: Vec<_> = a.widgets.0.iter().filter(|p| !matches!(p.widget, Widget::Context | Widget::Quota)).collect();
         let v = serde_json::json!({"widgets":old});
         let b = Appearance::load(&v.to_string());
         assert_eq!(&b.widgets.0[..3], old.into_iter().copied().collect::<Vec<_>>());
         assert!(b.widgets.entry(Widget::Context).visible);
+        assert!(b.widgets.entry(Widget::Quota).visible);
+        a.widgets.entry_mut(Widget::Context).visible = false;
+        let old: Vec<_> = a.widgets.0.iter().filter(|p| p.widget != Widget::Quota).collect();
+        let b = Appearance::load(&serde_json::json!({"widgets": old}).to_string());
+        assert_eq!(&b.widgets.0[..4], old.into_iter().copied().collect::<Vec<_>>());
+        assert_eq!(b.widgets.0[4], Layout::default().entry(Widget::Quota));
     }
 
     #[test]
@@ -336,7 +347,7 @@ mod tests {
         let model = saved.widgets.entry(Widget::Model);
         let usage = saved.widgets.entry(Widget::Usage);
         let pinned_usage = crate::layout::Placement { pinned: true, ..usage };
-        saved.widgets.0 = [usage, model, pinned_usage, saved.widgets.entry(Widget::Context)];
+        saved.widgets.0 = [usage, model, pinned_usage, saved.widgets.entry(Widget::Context), saved.widgets.entry(Widget::Quota)];
 
         let loaded = Appearance::load(&serde_json::to_string(&saved).unwrap());
         assert!(loaded.widgets.valid());
@@ -350,7 +361,7 @@ mod tests {
             widget: Widget::Speed,
             ..usage
         };
-        saved.widgets.0 = [usage, speed, pinned_usage, saved.widgets.entry(Widget::Context)];
+        saved.widgets.0 = [usage, speed, pinned_usage, saved.widgets.entry(Widget::Context), saved.widgets.entry(Widget::Quota)];
         let loaded = Appearance::load(&serde_json::to_string(&saved).unwrap());
         assert!(loaded.widgets.valid());
         assert_eq!(loaded.widgets.entry(Widget::Speed), speed);

@@ -1,0 +1,256 @@
+//! Widget display settings belong to the phone, never to the Desktop session.
+use crate::wire::TurnInfo;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ring {
+    #[default]
+    RingNumber,
+    Ring,
+    Number,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Usage {
+    Title,
+    Icon,
+    #[default]
+    Cache,
+    Input,
+    Output,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub context: Ring,
+    pub quota: Ring,
+    pub hide_empty_context: bool,
+    pub hide_empty_quota: bool,
+    pub hide_empty_speed: bool,
+    pub hide_zero_credits: bool,
+    pub decimal_speed: bool,
+    pub usage: Usage,
+    pub exact_tokens: bool,
+    pub bare_tokens: bool,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            context: Ring::default(),
+            quota: Ring::default(),
+            hide_empty_context: false,
+            hide_empty_quota: false,
+            hide_empty_speed: true,
+            hide_zero_credits: true,
+            decimal_speed: false,
+            usage: Usage::Cache,
+            exact_tokens: false,
+            bare_tokens: false,
+        }
+    }
+}
+
+include!("../../branding/usage_format.rs");
+include!("../../branding/speed_format.rs");
+
+impl Preferences {
+    pub fn speed(&self, rate: Option<f64>) -> String {
+        let n = match rate {
+            None => "—".to_owned(),
+            Some(n) if self.decimal_speed => decimal(n),
+            Some(n) if n > 0. && n < 0.5 => "<1".to_owned(),
+            Some(n) => format!("{:.0}", n.round()),
+        };
+        format!("{n} TPS")
+    }
+    pub fn tokens(&self, turn: Option<&TurnInfo>) -> String {
+        let count = |value: Option<u64>| {
+            let Some(n) = value else {
+                return "—".to_string();
+            };
+            let Ok(n) = i64::try_from(n) else {
+                return n.to_string();
+            };
+            if self.exact_tokens {
+                crate::context::format::exact(Some(n))
+            } else {
+                compact_tokens(Some(n))
+            }
+        };
+        let cache = || {
+            turn.and_then(crate::context::cache_percent)
+                .unwrap_or_else(|| "—".into())
+        };
+        let input = || count(turn.and_then(|t| t.input_tokens));
+        let output = || count(turn.and_then(|t| t.output_tokens));
+        match self.usage {
+            Usage::Icon => String::new(),
+            Usage::Title => "Объём".to_owned(),
+            Usage::Input => input(),
+            Usage::Output => output(),
+            Usage::Cache => cache(),
+            Usage::All if self.bare_tokens => format!("{} · {} · {}", cache(), input(), output()),
+            Usage::All => format!("Cache hit {} · Вх {} · Вых {}", cache(), input(), output()),
+        }
+    }
+}
+
+pub(crate) mod quota {
+    use crate::wire::{Quota, QuotaBucket, QuotaCredits, QuotaWindow};
+    use std::borrow::Cow;
+    include!("../../branding/quota_format.rs");
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    pub enum Notice {
+        Unavailable,
+        Exhausted,
+    }
+
+    pub fn notice(bucket: &QuotaBucket) -> Option<Notice> {
+        if bucket.limit_reached == Some(true) {
+            Some(Notice::Exhausted)
+        } else if bucket.allowed == Some(false) {
+            Some(Notice::Unavailable)
+        } else {
+            None
+        }
+    }
+    pub fn warning(data: &Quota) -> Option<Notice> {
+        data.buckets
+            .iter()
+            .filter(|b| !b.informational)
+            .filter_map(notice)
+            .max()
+    }
+    pub fn left(data: &Quota) -> Option<f64> {
+        let mut minimum = None;
+        for b in &data.buckets {
+            for w in &b.windows {
+                if w.used_percent.is_finite() && w.used_percent >= 0. {
+                    include_window(&mut minimum, remaining(w.used_percent), b.informational);
+                }
+            }
+        }
+        minimum
+    }
+    pub fn credit(c: &QuotaCredits, hide_zero: bool) -> Option<&str> {
+        if c.unlimited {
+            return Some("без ограничений");
+        }
+        if let Some(balance) = &c.balance {
+            let trimmed = balance.trim();
+            let significand = trimmed.split(['e', 'E']).next().unwrap_or_default();
+            if hide_zero
+                && !significand.bytes().any(|b| matches!(b, b'1'..=b'9'))
+                && trimmed.parse::<f64>().ok() == Some(0.)
+            {
+                return None;
+            }
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        Some(if c.available {
+            "доступны"
+        } else {
+            "нет доступных"
+        })
+    }
+    pub fn visible(data: &Quota, hide_zero: bool) -> bool {
+        data.buckets.iter().any(|b| {
+            b.informational
+                || b.allowed.is_some()
+                || b.limit_reached.is_some()
+                || !b.windows.is_empty()
+        }) || data
+            .credits
+            .as_ref()
+            .and_then(|c| credit(c, hide_zero))
+            .is_some()
+    }
+    pub fn line(w: &QuotaWindow, now: u64) -> (f32, String) {
+        let left = remaining(w.used_percent);
+        let period = duration(
+            w.duration_seconds.and_then(|s| i64::try_from(s).ok()),
+            &w.id,
+        );
+        let reset = match w.resets_at {
+            None => "Время сброса не указано".into(),
+            Some(t) if t <= now => "Время сброса прошло · ожидаем новые данные".into(),
+            Some(t) => countdown((t - now) as f64),
+        };
+        (
+            left as f32 / 100.,
+            format!(
+                "{period} · осталось {}%{} · {reset}",
+                remaining_number(left),
+                overage(w.used_percent)
+            ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{appearance::Appearance, wire::State};
+    fn demo() -> State {
+        serde_json::from_str(include_str!("preview.json")).unwrap()
+    }
+    #[test]
+    fn applied_quota_is_the_tightest_non_informational_window() {
+        let mut q = demo().quota.unwrap();
+        assert_eq!(quota::left(&q), Some(42.));
+        assert_eq!(
+            quota::line(&q.buckets[0].windows[0], q.observed_at).1,
+            "5 ч · осталось 42% · сброс через 1 ч"
+        );
+        let mut info = q.buckets[0].clone();
+        info.informational = true;
+        info.limit_reached = Some(true);
+        info.windows[0].used_percent = 110.;
+        q.buckets.push(info);
+        assert_eq!(quota::left(&q), Some(42.));
+        assert_eq!(quota::warning(&q), None);
+        q.buckets[0].windows[1].used_percent = 99.99;
+        assert!(quota::line(&q.buckets[0].windows[1], 0).1.contains("<0,1%"));
+        q.buckets[0].allowed = Some(false);
+        assert_eq!(quota::warning(&q), Some(quota::Notice::Unavailable));
+        q.buckets.remove(0);
+        assert_eq!(quota::left(&q), None);
+        q.buckets.clear();
+        assert!(!quota::visible(&q, true));
+        assert!(quota::visible(&q, false));
+        q.credits.as_mut().unwrap().unlimited = true;
+        assert!(quota::visible(&q, true));
+    }
+    #[test]
+    fn independent_display_settings_round_trip_and_format_measurements() {
+        let mut a = Appearance::default();
+        a.indicators = Preferences {
+            context: Ring::Number,
+            quota: Ring::Ring,
+            decimal_speed: true,
+            usage: Usage::All,
+            bare_tokens: true,
+            ..Default::default()
+        };
+        let b = Appearance::load(&serde_json::to_string(&a).unwrap());
+        assert_eq!(b.indicators, a.indicators);
+        assert_eq!(b.indicators.speed(Some(1.21)), "1,2 TPS");
+        let t = serde_json::from_str(
+            r#"{"input_tokens":23000000,"cached_input_tokens":11500000,"output_tokens":521}"#,
+        )
+        .unwrap();
+        assert_eq!(b.indicators.tokens(Some(&t)), "50% · 23m · 521");
+        assert_eq!(Preferences::default().tokens(None), "—");
+        assert_eq!(Preferences::default().speed(Some(0.02)), "<1 TPS");
+        let bad = Appearance::load(r#"{"corners":5,"indicators":{"quota":"unknown"}}"#);
+        assert_eq!(bad.corners, 5.);
+        assert_eq!(bad.indicators, Preferences::default());
+    }
+}

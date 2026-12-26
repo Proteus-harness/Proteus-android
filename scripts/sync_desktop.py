@@ -159,6 +159,13 @@ def main():
     if args.from_extensions or not args.from_desktop:
         sync(args.from_extensions, None, OUTPUT / "extensions.json", "Proteus-desktop-extensions",
              ("packages/context/src/context_map.rs",), {
+                "quota_format.rs": ("packages/quota/src/describe.rs", [
+                    ("pub const INFORMATIONAL_SCOPE:", "/// Give the same stable title"),
+                    ("/// Replace the first decimal point", "pub(crate) fn measured_percent"),
+                    ("/// Informational windows never", "fn reset_label("),
+                    ("fn countdown(", "/// No timestamp means")]),
+                "usage_format.rs": ("packages/usage/src/badge.rs", [("fn compact_tokens(", "#[cfg(test)]")]),
+                "speed_format.rs": ("packages/tps/src/sample.rs", [("pub fn decimal(", "#[cfg(test)]")]),
                 "token_format.rs": ("sdk/src/format.rs", [("/// Compact token count:", "/// Lucide icon for a file")]),
              })
 

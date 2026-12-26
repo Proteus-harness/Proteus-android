@@ -1,4 +1,5 @@
 use super::*;
+use crate::indicators::Ring;
 use std::sync::LazyLock;
 include!("../../../../branding/ring_label.rs");
 
@@ -12,18 +13,12 @@ impl RenderOnce for Digits {
 }
 include!("../../../../branding/metric_count.rs");
 
-// Same 18px, 12%-stroke ProgressCircle as Desktop's horizontal badges.
-// gpui-pre has PathBuilder but no gpui-component registry on Android.
-pub(super) fn ring(
-    usage: &wire::ContextUsage,
-    fraction: f32,
-    scale: f32,
-) -> impl IntoElement + use<> {
-    let color = match usage.trigger.filter(|&limit| limit > 0) {
-        Some(limit) if usage.used >= limit => RED,
-        Some(limit) if u64::from(usage.used) * 5 >= u64::from(limit) * 4 => 0xeab96a,
-        _ => QUIET,
-    };
+// Reserve the same square on both hosts; only the number-only mode is text.
+pub(super) fn ring(fraction: f32, scale: f32, color: u32, display: Ring) -> Div {
+    let fraction = fraction.clamp(0., 1.);
+    if display == Ring::Number {
+        return div().child(format!("{:.0}%", 100. * fraction));
+    }
     let diameter = px(STRIP_DIAMETER * scale);
     let percent = fraction.clamp(0., 1.) * 100.;
     let arc = canvas(
@@ -61,7 +56,9 @@ pub(super) fn ring(
         .size(diameter)
         .flex_none()
         .child(arc)
-        .child(Digits(format!("{percent:.0}").into(), diameter))
+        .when(display == Ring::RingNumber, |d| {
+            d.child(Digits(format!("{percent:.0}").into(), diameter))
+        })
 }
 
 fn shade(part: &crate::context_map::Part) -> u32 {

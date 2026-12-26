@@ -3,6 +3,9 @@
   "commit": "c6ba55a64a6223b0f271997085456e48e72d32a0",
   "sha256": {
     "packages/context/src/context_map.rs": "05384924d253432b0184dbf5c598bc930cb1f1ec4e1338106ee382f23de5f48a",
+    "quota_format.rs": "865b77524b13e16c1c0c5ab3a49dd1d030c49f95456fd64eac3768ec8253063f",
+    "usage_format.rs": "e4ddf17bc3278c0abee2e044dded0caaec5c903fc48a97c1423386b5e77fbba8",
+    "speed_format.rs": "dced64be9db2849b6a10be47023b7c0ba8ee18da40c245bfe44fbe890cfe69d4",
     "token_format.rs": "eea0e115e7a45d8c9d5ad512fbc30bf81dabd53087777f748b54b553bbf3002e"
   }
 }

@@ -9,6 +9,7 @@ pub enum Widget {
     Usage,
     Speed,
     Context,
+    Quota,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,23 +27,29 @@ pub struct Placement {
     pub pinned: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Layout(pub [Placement; 4]);
+pub struct Layout(pub [Placement; Self::COUNT]);
 impl Default for Layout {
     fn default() -> Self {
         Self(
-            [Widget::Model, Widget::Usage, Widget::Speed, Widget::Context].map(|widget| {
-                Placement {
-                    widget,
-                    lane: Lane::Dock,
-                    end: matches!(widget, Widget::Speed | Widget::Context),
-                    visible: true,
-                    pinned: false,
-                }
+            [
+                Widget::Model,
+                Widget::Usage,
+                Widget::Speed,
+                Widget::Context,
+                Widget::Quota,
+            ]
+            .map(|widget| Placement {
+                widget,
+                lane: Lane::Dock,
+                end: matches!(widget, Widget::Speed | Widget::Context | Widget::Quota),
+                visible: true,
+                pinned: false,
             }),
         )
     }
 }
 impl Layout {
+    pub const COUNT: usize = 5;
     pub fn valid(&self) -> bool {
         Self::default()
             .0
@@ -115,18 +122,27 @@ mod tests {
         layout.place(Model, Dock, false, Some(Usage));
         assert_eq!(layout, Layout::default());
         layout.place(Usage, Dock, false, Some(Model));
-        assert_eq!(layout.0.map(|p| p.widget), [Usage, Model, Speed, Context]);
+        assert_eq!(
+            layout.0.map(|p| p.widget),
+            [Usage, Model, Speed, Context, Quota]
+        );
     }
 
     #[test]
     fn reorders_across_hosts_without_losing_hidden_or_pinned_widgets() {
         let mut layout = Layout::default();
         layout.place(Usage, Dock, false, Some(Model));
-        assert_eq!(layout.0.map(|p| p.widget), [Usage, Model, Speed, Context]);
+        assert_eq!(
+            layout.0.map(|p| p.widget),
+            [Usage, Model, Speed, Context, Quota]
+        );
         layout.0[0].visible = false;
         layout.place(Model, Controls, true, None);
         layout.place(Speed, Controls, true, Some(Model));
-        assert_eq!(layout.0.map(|p| p.widget), [Usage, Context, Speed, Model]);
+        assert_eq!(
+            layout.0.map(|p| p.widget),
+            [Usage, Context, Quota, Speed, Model]
+        );
         assert!(!layout.entry(Usage).visible);
         layout.entry_mut(Speed).pinned = true;
         layout.place(Speed, Header, false, None);
