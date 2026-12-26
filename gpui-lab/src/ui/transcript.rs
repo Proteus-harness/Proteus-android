@@ -945,27 +945,29 @@ impl Chat {
             let id = message.id.clone();
             let k = key(&id, usize::MAX);
             let visit = self.visit;
-            body = body.child(
-                row()
-                    .ml(px(-10.))
-                    .mt(px(1.))
-                    .child(
-                        button(("copy", k), "Скопировать текст ответа")
-                            .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                                icon("check", 16., GREEN)
-                            } else {
-                                icon("copy", 16., DIM)
-                            })
-                            .on_click(cx.listener(move |chat, _, _, cx| {
-                                chat.copy_visible_answer(visit, end, &id, cx);
-                            })),
-                    )
-                    .child(small().flex_1().min_w_0().child(if self.copied == Some((k, true)) {
-                        "Скопирована часть ответа".to_owned()
-                    } else {
-                        caption
-                    })),
-            );
+            let copyable = self.thread.has_answer(end);
+            if copyable || !caption.is_empty() {
+                body = body.child(
+                    row()
+                        .mt(px(1.))
+                        .when(copyable, |d| d.ml(px(-10.)).child(
+                            button(("copy", k), "Скопировать текст ответа")
+                                .child(if self.copied.is_some_and(|(id, _)| id == k) {
+                                    icon("check", 16., GREEN)
+                                } else {
+                                    icon("copy", 16., DIM)
+                                })
+                                .on_click(cx.listener(move |chat, _, _, cx| {
+                                    chat.copy_visible_answer(visit, end, &id, cx);
+                                })),
+                        ))
+                        .child(small().flex_1().min_w_0().child(if self.copied == Some((k, true)) {
+                            "Скопирована часть ответа".to_owned()
+                        } else {
+                            caption
+                        })),
+                );
+            }
         }
         body.into_any_element()
     }
@@ -1078,7 +1080,9 @@ impl Chat {
             let watch = layout.and_then(|l| l.watch);
             let id = m.id.clone();
             let k = key(&id, 0);
-            let expanded = self.thread.open.contains(&id);
+            let inline = crate::session::inline_tool_body(m);
+            let expandable = inline || watch.is_some();
+            let expanded = expandable && self.thread.open.contains(&id);
             let name = match m.tool_name.as_deref() {
                 Some("exec_command") => "shell",
                 Some(n) => n,
@@ -1096,30 +1100,35 @@ impl Chat {
                         .child(small().text_color(rgb(RED)).child(format!("−{b}")))
                 })
                 .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)))
-                .child(motion::chevron("tool-chevron", expanded, 13., cx))
+                .when(expandable, |d| d.child(motion::chevron("tool-chevron", expanded, 13., cx))
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx)
                         && let Some(watch) = watch
                     {
                         chat.request_tool_detail(watch, id.clone(), w, cx);
                     }
-                }));
+                })));
             tool = tool.child(heading);
             let progress = self.disclosures.progress(&m.id, expanded, now);
             if expanded || progress.is_some() {
                 let mut details = col().min_w_0().w_full().pt_1();
-                if let Some((_, detail)) = self.thread.detail.as_ref().filter(|(id, _)| id == &m.id)
-                {
-                    for (n, text) in [&detail.subject, &detail.output].into_iter().enumerate() {
-                        if !text.is_empty() {
-                            details = details.child(self.tool_block(index, m, n == 0, text.into(), cx));
-                        }
+                let shell = matches!(m.tool_name.as_deref(), Some("exec_command" | "shell"));
+                if let Some((_, detail)) = self.thread.detail.as_ref().filter(|(id, _)| id == &m.id) {
+                    if !detail.subject.is_empty() {
+                        details = details.child(self.tool_block(index, m, true, detail.subject.clone().into(), shell.then_some(&detail.syntax), cx));
+                    }
+                    if !detail.output.is_empty() {
+                        details = details.child(self.tool_block(index, m, false, detail.output.clone().into(), None, cx));
                     }
                     if detail.truncated {
                         details = details.child(small().child("Вывод сокращён"));
                     }
-                } else {
-                    details = details.child(self.tool_block(index, m, false, m.text.as_str().into(), cx));
+                } else if self.demo && shell && let Some((cmd, output)) = m.text.split_once("\n\n") {
+                    // Only the built-in example stores a command and its output inline.
+                    details = details.child(self.tool_block(index, m, true, cmd.into(), Some(&Default::default()), cx))
+                        .child(self.tool_block(index, m, false, output.into(), None, cx));
+                } else if inline {
+                    details = details.child(self.tool_block(index, m, false, m.text.as_str().into(), None, cx));
                 }
                 tool = tool.child(motion::reveal(("details", k), progress, details));
             }
@@ -1139,11 +1148,29 @@ impl Chat {
         message: &Message,
         subject: bool,
         source: SharedString,
+        syntax: Option<&crate::shell_syntax::Cache>,
         cx: &Context<Self>,
     ) -> Div {
         let k = key(&message.id, usize::from(!subject));
+        let surface = col().w_full().min_w_0().mb(px(6.)).rounded(self.corners()).bg(rgb(SURFACE))
+            .when(!subject && matches!(message.tool_status.as_deref(), Some("failed" | "denied")), |d| {
+                d.border_1().border_color(Hsla::from(rgb(RED)).opacity(0.5))
+            });
+        let command = |text: SharedString, preview| {
+            let spans = syntax.map_or(&[][..], |parser| parser.spans(&text, preview));
+            let styles = spans.iter().filter_map(|(range, name)| {
+                Some((range.clone(), HighlightStyle {
+                    color: Some(rgb(syntax_color(name)?).into()),
+                    ..Default::default()
+                }))
+            }).collect();
+            self.selectable(k, text, styles, cx)
+                .text_size(px(13.))
+                .line_height(px(19.))
+                .when_some(self.mono.clone(), |d, f| d.font_family(f))
+        };
         let Some(peek) = crate::tool_preview::preview(&source) else {
-            return self.code(k, "", source, cx);
+            return surface.px_3().py_2().child(command(source, false));
         };
         let member = message.id.clone();
         let id = format!("{}:{member}", if subject { "subject" } else { "output" });
@@ -1155,34 +1182,24 @@ impl Chat {
             peek.label.as_str()
         };
         let visit = self.visit;
-        let block = |text: String| {
-            col().w_full().min_w_0().px_3().pt_2().pb_1().child(
-                self.selectable(k, text, vec![], cx)
-                    .text_size(px(13.))
-                    .line_height(px(19.))
-                    .when_some(self.mono.clone(), |d, f| d.font_family(f)),
-            )
+        let block = |text: String, preview| {
+            col().w_full().min_w_0().px_3().pt_2().pb_1().child(command(text.into(), preview))
         };
         let content = motion::preview(
             id.clone().into(),
             open,
             progress,
             || {
-                block(peek.text)
+                block(peek.text, true)
                     .relative()
                     .max_h(px(crate::tool_preview::PREVIEW_ROWS as f32 * 19. + 12.))
                     .overflow_hidden()
                     .child(fades::bottom(rgb(SURFACE).into(), rems(3.5)).max_h(relative(1.)))
             },
-            || block(crate::tool_preview::expanded(&source)),
+            || block(crate::tool_preview::expanded(&source), false),
         );
         let clipboard = source;
-        col()
-            .w_full()
-            .min_w_0()
-            .mb(px(6.))
-            .rounded(self.corners())
-            .bg(rgb(SURFACE))
+        surface
             .child(content)
             .child(
                 row()

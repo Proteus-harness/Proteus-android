@@ -46,6 +46,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or_else(|| format!("Proteus Graphite: expected #RRGGBB for color {key:?}"))?;
         out.push_str(&format!("pub(super) const {name}:u32=0x{hex};\n"));
     }
+    // The phone renders the same tree-sitter captures as the desktop.
+    out.push_str("pub(super) fn syntax_color(name: &str) -> Option<u32> { match name {\n");
+    for (name, style) in theme["highlight"]["syntax"]
+        .as_object()
+        .ok_or("Graphite syntax palette")?
+    {
+        if let Some(color) = style["color"].as_str() {
+            let hex = color.strip_prefix('#').ok_or("expected a syntax color")?;
+            let rgb = u32::from_str_radix(hex, 16)?;
+            out.push_str(&format!("{name:?} => Some({rgb}),\n"));
+        }
+    }
+    out.push_str("_ => None, } }\n");
     fs::write(
         Path::new(&env::var_os("OUT_DIR").unwrap()).join("palette.rs"),
         out,

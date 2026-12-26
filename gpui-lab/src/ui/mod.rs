@@ -144,6 +144,7 @@ pub struct Chat {
     disclosures: crate::animation::Disclosures,
     archived_tool_status: crate::session::ArchivedToolStatus,
     popup_widget: Widget,
+    context_cell: Option<usize>,
     popup_anchor: Option<Bounds<Pixels>>,
     geometry: widgets::Geometry,
     dragging: Option<widgets::Drag>,
@@ -254,6 +255,7 @@ impl Chat {
             disclosures: Default::default(),
             archived_tool_status: Default::default(),
             popup_widget: Widget::Model,
+            context_cell: None,
             popup_anchor: None,
             geometry: widgets::Geometry::default(),
             dragging: None,
@@ -301,6 +303,7 @@ impl Chat {
             self.folder_revision = self.folder_revision.wrapping_add(1);
         }
         self.panel = None;
+        self.context_cell = None;
         self.folders = None;
         self.folder_parent = None;
         self.queued_folder = false;
@@ -318,7 +321,7 @@ impl Chat {
     }
     fn open(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         // The model list and its parent are two views of the same catalog.
-        // Don't lose an explicit refresh just because navigation resets the
+        // Don't lose a queued refresh just because navigation resets the
         // old sheet before an in-flight action completes.
         let model_refresh = self.queued_catalog.filter(|refresh| {
             *refresh == CatalogRefresh::Models
@@ -383,6 +386,15 @@ impl Chat {
         header
             .child(div().flex_1().font_weight(FontWeight::SEMIBOLD)
                 .when(sessions, |d| d.text_size(px(18.))).child(title))
+            .when(sessions, |d| d.child(
+                button("new-session", "Новый чат")
+                    .child(icon("plus", 18., INK))
+                    .on_click(cx.listener(|chat, _, w, cx| {
+                        if chat.panel == Some(Panel::Sessions) && !chat.show_search {
+                            chat.new_panel(w, cx);
+                        }
+                    })),
+            ))
             .child(button("filter", if sessions { "Поиск чатов" } else { "Поиск модели" })
                 .child(icon("search", if sessions { 18. } else { 16. }, QUIET))
                 .on_click(cx.listener(move |chat, _, w, cx| {
@@ -430,11 +442,7 @@ impl Chat {
                 .child(div().flex_1())
                 .child(
                     button("copy-select", "Копировать")
-                        .text_color(rgb(BLUE))
-                        .px(px(8.))
-                        .gap(px(6.))
                         .child(icon("copy", 17., BLUE))
-                        .child("Копировать")
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(s) = this.selected.take() {
                                 this.copy(s.text[s.range].to_owned(), s.target, false, cx);
@@ -446,7 +454,7 @@ impl Chat {
         let connected = self.link.is_some();
         let title = self.thread.tail.title.as_str();
         let title = if self.demo {
-            "Пример · без подключения"
+            "Пример чата"
         } else if title.is_empty() {
             if connected { "Сессии" } else { "Proteus" }
         } else {
@@ -499,11 +507,11 @@ impl Chat {
         header
             .relative()
             .child(self.lane_bounds(Lane::Header))
-            .child(top)
+            .when(connected || self.demo, |d| d.child(top))
             .children(self.badges(Lane::Header, false, turn, cx))
             .child(heading)
             .children(self.badges(Lane::Header, true, turn, cx))
-            .when(connected, |r| {
+            .when(connected && self.panel != Some(Panel::Sessions), |r| {
                 r.child(
                     button("new", "Новый чат")
                         .child(icon("plus", 18., INK))
@@ -547,15 +555,14 @@ impl Chat {
                 .into_any_element();
         }
         screen.id("connect-scroll").overflow_y_scroll().justify_start().child(col().flex_none().my_auto().py(px(12.)).w_full().max_w(px(430.)).gap(px(14.))
-            .child(icon("monitor",29.,QUIET))
             .child(div().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child("Подключить компьютер"))
-            .child(div().text_color(rgb(QUIET)).child("В Proteus Desktop откройте «Настройки → Телефон» и включите доступ. Вставьте одноразовый код или откройте изображение QR."))
+            .child(div().text_color(rgb(QUIET)).child("В Proteus Desktop включите доступ в «Настройки → Телефон»."))
             .child(primary("paste-link","Вставить код").on_click(cx.listener(|chat,_,w,cx|{
                 let text=cx.read_from_clipboard().and_then(|item|item.text()).unwrap_or_default();chat.pair(zeroize::Zeroizing::new(text),w,cx);
             })))
-            .child(action("qr","Открыть QR из файла").bg(rgb(FIELD)).on_click(cx.listener(|chat,_,w,cx|chat.pick(52,w,cx))))
-            .child(action("scan","Снять QR камерой").bg(rgb(FIELD)).on_click(cx.listener(|chat,_,w,cx|chat.pick(53,w,cx))))
-            .child(action("example","Посмотреть пример чата").text_color(rgb(QUIET)).on_click(cx.listener(|chat,_,w,cx|chat.preview(w,cx))))).into_any_element()
+            .child(action("qr","QR из файла").bg(rgb(FIELD)).on_click(cx.listener(|chat,_,w,cx|chat.pick(52,w,cx))))
+            .child(action("scan","Сканировать QR").bg(rgb(FIELD)).on_click(cx.listener(|chat,_,w,cx|chat.pick(53,w,cx))))
+            .child(action("example","Пример чата").text_color(rgb(QUIET)).on_click(cx.listener(|chat,_,w,cx|chat.preview(w,cx))))).into_any_element()
     }
     fn preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.picking || self.connecting {

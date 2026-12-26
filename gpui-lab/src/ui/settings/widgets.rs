@@ -5,7 +5,7 @@ use crate::layout::Layout;
 fn name(widget: Widget) -> &'static str {
     match widget {
         Widget::Model => "Модель",
-        Widget::Usage => "Токены",
+        Widget::Usage => "Cache hit и токены",
         Widget::Speed => "Скорость",
         Widget::Context => "Контекст",
     }

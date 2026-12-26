@@ -40,19 +40,13 @@ impl Chat {
 
     fn sessions(&self, cx: &Context<Self>) -> Div {
         let searching = self.panel == Some(Panel::Sessions) && self.show_search;
-        let mut content = col().gap(px(3.)).when(!searching, |d| d.child(
-            line("create", "Новый чат")
-                .child(icon("plus", 17., INK))
-                .child("Новый чат")
-                .on_click(cx.listener(|chat, _, w, cx| chat.new_panel(w, cx))),
-        ));
+        let mut content = col().gap(px(3.));
         if self.sessions.is_empty() {
-            let label = if self.loading || self.queued_catalog == Some(CatalogRefresh::Sessions) {
-                "Проверяю список чатов…"
-            } else {
-                "Нет открытых чатов"
-            };
-            return content.child(small().px(px(10.)).child(label));
+            // The sheet header already indicates the in-flight read.
+            if self.loading || self.queued_catalog == Some(CatalogRefresh::Sessions) {
+                return content;
+            }
+            return content.child(small().px(px(10.)).child("Нет открытых чатов"));
         }
         let visit = self.visit;
         // The watch changes badge/title data, not project membership or
@@ -80,13 +74,13 @@ impl Chat {
                 let s = &self.sessions[i];
                 let id = s.id.clone();
                 let title = if s.title.is_empty() {
-                    "Новая сессия"
+                    "Новый чат"
                 } else {
                     &s.title
                 };
                 content = content.child(
                     line(("session", i), title)
-                        .when(self.active.as_ref() == Some(&id), |d| d.bg(rgb(FIELD)))
+                        .when(self.active.as_ref() == Some(&id), |d| d.bg(choice_fill()))
                         .child(div().min_w_0().flex_1().truncate().child(title.to_owned()))
                         .when(self.saved.contains_key(&id), |d| {
                             d.child(small().text_color(rgb(QUIET)).child("Черновик"))
@@ -122,7 +116,7 @@ impl Chat {
         }
         let Some(page) = &self.folders else {
             if self.loading || self.pending || self.queued_folder {
-                return content.child(small().child("Загрузка…"));
+                return content;
             }
             let revision = self.folder_revision;
             let parent = self.folder_parent;
@@ -160,8 +154,6 @@ impl Chat {
                 .child(primary("start", "Создать чат здесь").on_click(cx.listener(
                     move |chat, _, w, cx| chat.create_in_folder(id, revision, w, cx),
                 )));
-        } else {
-            content = content.child(small().pl(px(10.)).child("Выберите проект на компьютере"));
         }
         for (i, f) in page.folders.iter().enumerate() {
             let id = f.id;
@@ -304,7 +296,7 @@ impl Chat {
                                         d.child(small().child(option.description.clone()))
                                     }),
                             )
-                            .when(picked, |d| d.bg(rgb(FIELD)).child(icon("check", 16., INK)))
+                            .when(picked, |d| d.bg(choice_fill()).child(icon("check", 16., BLUE)))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 let Some(q) = chat.current_question(&view) else {
                                     return;
@@ -459,7 +451,7 @@ impl Chat {
         }
         let visit = self.visit;
         let (title,body)=match panel {
-            Panel::Appearance|Panel::Models|Panel::ModelList|Panel::Metrics=>unreachable!("separate surfaces"),Panel::Sessions=>("Сессии",self.sessions(cx)),Panel::Request=>("Запрос",self.request(window,cx)),Panel::New=>("Новый чат",self.folders(cx)),
+            Panel::Appearance|Panel::Models|Panel::ModelList|Panel::Metrics=>unreachable!("separate surfaces"),Panel::Sessions=>("Сессии",self.sessions(cx)),Panel::Request=>("Запрос",self.request(window,cx)),Panel::New=>(if self.folders_supported && self.folders.as_ref().is_none_or(|p| p.current.is_none()) { "Проекты" } else { "Новый чат" },self.folders(cx)),
             Panel::Attach=>("Добавить",col().gap(px(8.)).child(line("file","Прикрепить файл").child(icon("file",17.,INK)).child("Файл до 5 МБ").on_click(cx.listener(|chat,_,w,cx|chat.pick(51,w,cx))))
                 .child(line("paste","Вставить").child(icon("clipboard-paste",17.,INK)).child("Вставить из буфера").on_click(cx.listener(move |chat,_,w,cx|chat.paste_from_clipboard(visit,w,cx))))),
             Panel::Forget=>("Отвязать устройство?",col().gap(px(12.)).child("Черновики и ключ этого устройства будут удалены с телефона. Переписка останется на компьютере.")

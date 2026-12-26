@@ -22,6 +22,9 @@ SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
 # Desktop's window manager or gpui-component. Keep the original text and
 # record the exact revision and hash, just as for whole shared files.
 PARTS = {
+    "ring_label.rs": ("src/ui/extensions/declarative/badge/metric.rs", [
+        ("const STRIP_DIAMETER:", "/// Keep the narrow rail"),
+        ("// Shared GPUI label:", "#[cfg(test)]")]),
     "metric_count.rs": ("src/ui/extensions/declarative/badge/metric.rs", [
         ("/// Keep the narrow rail label", "#[derive(Clone, Copy, Debug,")]),
     "scroll_fades.rs": ("src/ui/wheel/fades.rs", [

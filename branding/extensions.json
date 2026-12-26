@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/Proteus-harness/Proteus-desktop-extensions",
-  "commit": "d3e1c9f14322ac37c2d009d2b7f6b72b0abc3799",
+  "commit": "c6ba55a64a6223b0f271997085456e48e72d32a0",
   "sha256": {
     "packages/context/src/context_map.rs": "05384924d253432b0184dbf5c598bc930cb1f1ec4e1338106ee382f23de5f48a",
     "token_format.rs": "eea0e115e7a45d8c9d5ad512fbc30bf81dabd53087777f748b54b553bbf3002e"

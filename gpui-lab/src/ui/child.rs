@@ -12,6 +12,7 @@ pub(super) struct Document {
     active: bool,
     depth: usize,
     poll: Option<Task<()>>,
+    retry: bool,
 }
 
 impl Chat {
@@ -43,6 +44,7 @@ impl Chat {
                 active: false,
                 depth,
                 poll: None,
+                retry: false,
             });
             view.read_document(None, w, cx);
             view
@@ -128,10 +130,11 @@ impl Chat {
         let Some(link) = doc.transport.clone() else {
             return;
         };
+        let retry = std::mem::take(&mut doc.retry);
         let root = doc.root.clone();
         let query = Query::Child(doc.handle.watch, doc.handle.id, earlier.map(|at| at.before));
         self.loading = true;
-        let repaint = self.notice.take().is_some() || !self.ready || earlier.is_some();
+        let repaint = self.notice.take().is_some() || retry || !self.ready || earlier.is_some();
         let revision = self.scroll_revision.get();
         if let Some(cursor) = earlier {
             self.pager.begin(cursor);
@@ -185,6 +188,10 @@ impl Chat {
                         if let Some(at) = earlier {
                             chat.pager.failed = Some(at);
                             chat.pager.stale = e == Failure::Stale;
+                        } else if let Some(doc) = chat.document.as_mut() {
+                            // Paging has its own retry on the earlier row. A failed
+                            // initial read/poll must remain retryable after dismissal.
+                            doc.retry = true;
                         }
                         chat.notice = Some(e.label());
                     }
@@ -273,7 +280,6 @@ impl Chat {
                         .child(icon("chevron-left", 19., INK))
                         .on_click(cx.listener(|chat, _, w, cx| chat.close_document(w, cx))),
                 )
-                .child(icon("messages-square", 16., DIM))
                 .child(
                     div()
                         .flex_1()
@@ -285,11 +291,11 @@ impl Chat {
                 .when(doc.active, |d| {
                     d.child(div().size(px(6.)).rounded_full().bg(rgb(GREEN)))
                 })
-                .child(
-                    button("reload-child", "Обновить")
+                .when(doc.retry, |d| d.child(
+                    button("reload-child", "Повторить загрузку")
                         .child(icon("rotate-cw", 17., DIM))
                         .on_click(cx.listener(|chat, _, w, cx| chat.read_document(None, w, cx))),
-                )
+                ))
                 .into_any_element()
         };
         col().size_full().child(header).child(

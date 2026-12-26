@@ -170,7 +170,7 @@ impl Chat {
             .or_else(|| self.thread.last_turn().and_then(|t| t.tps))
     }
 
-    fn badge_face(&self, id: Widget, compact: bool, turn: Option<&wire::TurnInfo>) -> Div {
+    fn badge_face(&self, id: Widget, turn: Option<&wire::TurnInfo>) -> Div {
         let scale = self.widget_scale();
         let mut body = row()
             .min_w_0()
@@ -185,28 +185,24 @@ impl Chat {
                 self.thread.caption().into()
             }
             Widget::Usage => {
-                body = body.child(icon("chart-column", 15. * scale, QUIET));
-                if compact {
-                    return body;
+                let Some(turn) = turn else { return body; };
+                if let Some(value) = crate::context::cache_percent(turn) {
+                    value.into()
+                } else {
+                    let (direction, count) = match (turn.output_tokens, turn.input_tokens) {
+                        (Some(n), _) => ("↑", n),
+                        (_, Some(n)) => ("↓", n),
+                        _ => return body,
+                    };
+                    let count = u32::try_from(count).map(metric::count).unwrap_or_else(|_| count.to_string());
+                    format!("{direction}{count}").into()
                 }
-                // Token usage, not window occupancy. The popup has the exact
-                // input/cache/output breakdown. Avoid a static title taking
-                // space alongside the model and speed on a small screen.
-                let (direction, count) = match turn {
-                    Some(wire::TurnInfo { output_tokens: Some(n), .. }) => ("↑", n),
-                    Some(wire::TurnInfo { input_tokens: Some(n), .. }) => ("↓", n),
-                    _ => return body,
-                };
-                let count = u32::try_from(*count).map(metric::count).unwrap_or_else(|_| count.to_string());
-                format!("{direction}{count}").into()
             }
             Widget::Context => {
                 let Some(usage) = self.thread.tail.context.as_ref() else { return body; };
                 if let Some(max) = usage.max.filter(|&n| n > 0) {
                     let fraction = usage.used as f64 / max as f64;
-                    body = body.child(metric::ring(usage, fraction as f32, scale));
-                    if compact { return body; }
-                    format!("{:.0}%", 100. * fraction).into()
+                    return body.child(metric::ring(usage, fraction as f32, scale));
                 } else {
                     body = body.child(icon("database", 14. * scale, QUIET));
                     metric::count(usage.used).into()
@@ -243,11 +239,10 @@ impl Chat {
                 let title = match id {
                     Widget::Model => "Модель и рассуждения",
                     Widget::Context => "Контекст",
-                    Widget::Usage => "Токены",
+                    Widget::Usage => "Cache hit и токены",
                     Widget::Speed => "Скорость последнего ответа",
                 };
-                let compact = lane == Lane::Header || (lane == Lane::Controls && count >= 3)
-                    || (lane == Lane::Dock && count >= 4 && id == Widget::Usage);
+                let compact = lane == Lane::Header || (lane == Lane::Controls && count >= 3);
                 let active = match self.panel {
                     Some(Panel::Models | Panel::ModelList) => id == Widget::Model,
                     Some(Panel::Metrics) => self.popup_widget == id,
@@ -271,14 +266,16 @@ impl Chat {
                     .rounded(self.corners() * 0.5)
                     .when(active, |d| d.bg(choice_fill()))
                     .child(measure(self.geometry.badges[id as usize].clone()))
-                    .child(self.badge_face(id, compact, turn))
+                    .child(self.badge_face(id, turn))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         chat.popup_widget = id;
                         chat.popup_anchor = chat.geometry.badges[id as usize].get();
                         if id == Widget::Model {
                             chat.open(Panel::Models, w, cx);
-                            if chat.thread.settings.is_empty() {
-                                chat.refresh_models(chat.visit, w, cx);
+                            // Keep cached choices interactive while Desktop refreshes the catalog.
+                            if !chat.demo && chat.active.is_some() && chat.link.is_some() {
+                                chat.queued_catalog = Some(CatalogRefresh::Models);
+                                chat.apply_catalog_refresh(w, cx, true);
                             }
                         } else {
                             chat.open(Panel::Metrics, w, cx);
@@ -383,7 +380,7 @@ impl Chat {
                     .bg(rgb(HOVER))
                     .border_1()
                     .border_color(rgb(if target.is_some() { BLUE } else { EDGE }))
-                    .child(self.badge_face(drag.widget, false, turn)),
+                    .child(self.badge_face(drag.widget, turn)),
             )
     }
     pub(super) fn options_view(&self) -> OptionsView {
@@ -429,21 +426,6 @@ impl Chat {
         }
         cx.notify();
     }
-    fn refresh_models(&mut self, visit: u64, w: &mut Window, cx: &mut Context<Self>) {
-        if visit == self.visit
-            && self.panel == Some(Panel::Models)
-            && !self.demo
-            && self.active.is_some()
-            && self.link.is_some()
-        {
-            self.queued_catalog = Some(CatalogRefresh::Models);
-            self.apply_catalog_refresh(w, cx, false);
-            if self.queued_catalog.is_some() {
-                cx.notify();
-            }
-        }
-    }
-
     fn model_menu(&self, cx: &Context<Self>) -> Div {
         let mut body = col().w_full().gap_1();
         let model = self.thread.settings.iter().find(|f| f.id == "model");
@@ -452,6 +434,9 @@ impl Chat {
             .settings
             .iter()
             .find(|f| f.id == "reasoning_effort");
+        if model.is_none() && self.loading {
+            return body.child(row().min_h(px(36.)).justify_center().child(motion::spinner(14., QUIET)));
+        }
         if let Some(f) = model {
             let name = f
                 .options
@@ -473,8 +458,8 @@ impl Chat {
         if self.thread.deferred.is_some() {
             body = body.child(small().child("Выбор применится после ответа"));
         }
-        if let Some(field) = effort.filter(|_| {
-            !self
+        if let Some(field) = effort.filter(|field| {
+            field.options.len() > 1 && !self
                 .thread
                 .deferred
                 .as_ref()
@@ -491,45 +476,21 @@ impl Chat {
                 .map_or("Уровень выбирает провайдер", |v| {
                     v.name.as_str()
                 });
-            if field.options.len() == 1 {
-                let view = self.options_view();
-                body = body.child(button("effort", "Уровень рассуждений").child(label.to_owned()).on_click(
-                    cx.listener(move |chat, _, w, cx| {
-                        chat.choose_option(view, "reasoning_effort", 0, w, cx)
-                    }),
-                ));
-            } else {
-                body = body
-                    .child(
-                        small()
-                            .text_center()
-                            .text_color(rgb(INK))
-                            .child(label.to_owned()),
-                    )
-                    .child(row().w_full().child(self.track(
-                        Control::Effort,
-                        selected,
-                        field.options.len(),
-                        cx,
-                    )));
-            }
-        }
-        // Desktop can change its model/catalog while this phone keeps a
-        // usable old list. Refresh explicitly without reopening the session.
-        let visit = self.visit;
-        body.when(!self.demo, |d| {
-            d.child(
-                action(
-                    "reload-options",
-                    if self.loading || self.queued_catalog == Some(CatalogRefresh::Models) {
-                        "Загрузка…"
-                    } else {
-                        "Обновить список моделей"
-                    },
+            body = body
+                .child(
+                    small()
+                        .text_center()
+                        .text_color(rgb(INK))
+                        .child(label.to_owned()),
                 )
-                .on_click(cx.listener(move |chat, _, w, cx| chat.refresh_models(visit, w, cx))),
-            )
-        })
+                .child(row().w_full().child(self.track(
+                    Control::Effort,
+                    selected,
+                    field.options.len(),
+                    cx,
+                )));
+        }
+        body
     }
     fn model_list(&self, w: &Window, cx: &Context<Self>) -> Div {
         let view = self.options_view();
@@ -576,10 +537,7 @@ impl Chat {
                             .px_1()
                             .rounded(self.corners() * 0.5)
                             .when(selected, |d| d.bg(choice_fill()))
-                            .child(col().min_w_0().flex_1().child(option.name.clone()).when_some(
-                                option.description.as_ref().filter(|s| !s.is_empty()),
-                                |d, v| d.child(small().child(v.clone())),
-                            ))
+                            .child(div().min_w_0().flex_1().truncate().child(option.name.clone()))
                             .when(selected, |d| d.child(icon("check", 15., BLUE)))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 chat.choose_option(view, "model", i, w, cx)
@@ -592,9 +550,9 @@ impl Chat {
         }
         col().min_h_0().max_h(px(356.)).child(header).child(list)
     }
-    fn metrics(&self, turn: Option<&wire::TurnInfo>) -> Div {
+    fn metrics(&self, turn: Option<&wire::TurnInfo>, cx: &Context<Self>) -> Div {
         if self.popup_widget == Widget::Context {
-            return metric::popup(self.thread.tail.context.as_ref(), self.corners());
+            return metric::popup(self, cx);
         }
         let speed_fallback = self.popup_widget == Widget::Speed && turn.is_none_or(|t| t.tps.is_none());
         let live = !speed_fallback && self.thread.tail.live_usage.is_some();
@@ -653,7 +611,7 @@ impl Chat {
         let body = match panel {
             Panel::Models => self.model_menu(cx),
             Panel::ModelList => self.model_list(w, cx),
-            _ => self.metrics(turn),
+            _ => self.metrics(turn, cx),
         };
         let page = match panel {
             Panel::Models => "model",
@@ -668,8 +626,6 @@ impl Chat {
             .p_2()
             .bg(rgb(POPOVER))
             .rounded(self.corners())
-            .border_1()
-            .border_color(rgb(EDGE))
             .text_size(px(14.))
             .line_height(px(20.))
             .occlude()
@@ -681,7 +637,7 @@ impl Chat {
                 motion::PageTransition::new(
                     "widget-page",
                     page,
-                    body.max_h((limit - px(18.)).max(px(0.)))
+                    body.max_h((limit - px(16.)).max(px(0.)))
                         .map(|d| if map {
                             d.id("context-scroll").overflow_y_scroll().into_any_element()
                         } else {

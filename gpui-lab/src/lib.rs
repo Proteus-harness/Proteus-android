@@ -29,6 +29,8 @@ mod geometry;
 #[cfg(any(test, target_os = "android"))]
 mod tool_preview;
 #[cfg(any(test, target_os = "android"))]
+mod shell_syntax;
+#[cfg(any(test, target_os = "android"))]
 mod markup;
 #[cfg(target_os = "android")]
 mod platform;

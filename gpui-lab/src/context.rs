@@ -26,11 +26,39 @@ pub(crate) fn parts(sample: &ContextUsage) -> Option<(Vec<Part>, f64)> {
     )
 }
 
+/// Always use a complete pair from one request, even during streaming.
+pub(crate) fn cache_percent(turn: &crate::wire::TurnInfo) -> Option<String> {
+    let percent =
+        crate::turn_caption::cache_hit_percent(turn.cached_input_tokens?, turn.input_tokens?)?;
+    Some(format!("{percent}%"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::context_map::CELLS;
     use crate::wire::State;
+
+    #[test]
+    fn cache_badge_never_turns_unknown_or_partial_hits_into_zero_or_full() {
+        let mut turn: crate::wire::TurnInfo =
+            serde_json::from_str(r#"{"input_tokens":10000,"output_tokens":51}"#).unwrap();
+        assert_eq!(cache_percent(&turn), None);
+        for (hit, expected) in [
+            (0, Some("0%")),
+            (1, Some("<0,1%")),
+            (9721, Some("97,2%")),
+            (9999, Some(">99,9%")),
+            (10000, Some("100%")),
+            (10001, None),
+        ] {
+            turn.cached_input_tokens = Some(hit);
+            assert_eq!(cache_percent(&turn).as_deref(), expected);
+        }
+        turn.input_tokens = Some(0);
+        turn.cached_input_tokens = Some(0);
+        assert_eq!(cache_percent(&turn), None);
+    }
 
     #[test]
     fn preview_and_live_context_use_the_desktop_chart() {

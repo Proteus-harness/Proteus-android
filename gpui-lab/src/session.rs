@@ -33,6 +33,8 @@ pub(crate) struct ReopeningInput {
 // closed, instead of copying the full remote output on every repaint.
 pub(crate) struct DisplayToolDetail {
     pub(crate) subject: Arc<str>,
+    #[cfg(target_os = "android")]
+    pub(crate) syntax: crate::shell_syntax::Cache,
     pub(crate) output: Arc<str>,
     pub(crate) truncated: bool,
 }
@@ -41,6 +43,8 @@ impl From<ToolDetail> for DisplayToolDetail {
     fn from(detail: ToolDetail) -> Self {
         Self {
             subject: detail.subject.into(),
+            #[cfg(target_os = "android")]
+            syntax: Default::default(),
             output: detail.output.into(),
             truncated: detail.truncated,
         }
@@ -741,6 +745,14 @@ impl Thread {
     pub fn last_turn(&self) -> Option<&TurnInfo> {
         self.rows.get(self.last_turn_index?)?.turn.as_ref()
     }
+    /// The copy action is only useful when this particular block contains
+    /// answer text. Never walk back into a previous turn or allocate a copy.
+    pub fn has_answer(&self, end: usize) -> bool {
+        self.rows.range(..=end).rev()
+            .take_while(|m| !matches!(m.role, Role::User))
+            .any(|m| matches!(m.role, Role::Assistant) && !m.text.trim_start().is_empty())
+    }
+
     pub fn answer_with_coverage<'a>(&'a self, end: usize) -> (String, bool) {
         // The reverse scan already visits this turn to locate its User
         // boundary. Size the clipboard text during that pass, including
@@ -987,6 +999,16 @@ impl Thread {
 
 fn disclosure_owner(key: &str) -> &str {
     key.strip_prefix("subject:").or_else(|| key.strip_prefix("output:")).unwrap_or(key)
+}
+
+/// A Desktop status label isn't an extra output block. Older clients may
+/// still supply useful inline text instead of a detail handle.
+pub(crate) fn inline_tool_body(m: &Message) -> bool {
+    if m.text.is_empty() { return false; }
+    let Some(name) = m.tool_name.as_deref() else { return true; };
+    m.text != name && !m.text.split_once(" · ").is_some_and(|(label, status)| {
+        name == label && m.tool_status.as_deref() == Some(status)
+    })
 }
 
 pub(crate) fn tool_chain(first: &Message) -> &str {
@@ -2188,6 +2210,24 @@ mod sparse_clipboard_tests {
         serde_json::from_value(serde_json::json!({
             "id": id, "role": role, "text": text, "streaming": false
         })).unwrap()
+    }
+
+    #[test]
+    fn tool_only_block_has_no_copy_action_or_duplicate_status() {
+        let mut thread = Thread::default();
+        thread.rows.push_back(row("last".into(), "assistant", "earlier"));
+        thread.rows.push_back(row("ask".into(), "user", "question"));
+        thread.rows.push_back(row("placeholder".into(), "assistant", "  "));
+        let mut tool = row("call".into(), "tool", "shell · completed");
+        tool.tool_name = Some("shell".into());
+        tool.tool_status = Some("completed".into());
+        assert!(!super::inline_tool_body(&tool));
+        tool.text.push_str("\nactual output");
+        assert!(super::inline_tool_body(&tool));
+        thread.rows.push_back(tool);
+        assert!(!thread.has_answer(3));
+        thread.rows[2].text = "done".into();
+        assert!(thread.has_answer(3));
     }
 
     #[test]

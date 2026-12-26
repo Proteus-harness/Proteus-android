@@ -1,4 +1,15 @@
 use super::*;
+use std::sync::LazyLock;
+include!("../../../../branding/ring_label.rs");
+
+#[derive(IntoElement)]
+struct Digits(SharedString, Pixels);
+
+impl RenderOnce for Digits {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        ring_label(self.0, self.1, rgb(INK).into(), window)
+    }
+}
 include!("../../../../branding/metric_count.rs");
 
 // Same 18px, 12%-stroke ProgressCircle as Desktop's horizontal badges.
@@ -13,10 +24,12 @@ pub(super) fn ring(
         Some(limit) if u64::from(usage.used) * 5 >= u64::from(limit) * 4 => 0xeab96a,
         _ => QUIET,
     };
-    canvas(
+    let diameter = px(STRIP_DIAMETER * scale);
+    let percent = fraction.clamp(0., 1.) * 100.;
+    let arc = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let width = bounds.size.width * 0.12;
+            let width = bounds.size.width * STROKE_RATIO;
             let radius = (bounds.size.width - width) * 0.5;
             let center = bounds.center();
             let ink: Hsla = rgb(color).into();
@@ -41,17 +54,27 @@ pub(super) fn ring(
             }
         },
     )
-    .size(px(18. * scale))
-    .flex_none()
+    .absolute()
+    .inset_0();
+    div()
+        .relative()
+        .size(diameter)
+        .flex_none()
+        .child(arc)
+        .child(Digits(format!("{percent:.0}").into(), diameter))
 }
 
 fn shade(part: &crate::context_map::Part) -> u32 {
     u32::from_str_radix(part.color.trim_start_matches('#'), 16).unwrap_or(QUIET)
 }
 
-// One draw node, not 96 hit targets. A touch screen has no persistent hover,
-// so the complete legend follows the chart in the same scrollable popup.
-fn grid(parts: &[crate::context_map::Part], corners: Pixels) -> impl IntoElement + use<> {
+// One hit region, shared by all cells. Touch selects the nearest square;
+// there is no permanent legend or separate row of touch targets.
+fn grid(
+    parts: &[crate::context_map::Part],
+    corners: Pixels,
+    cx: &Context<Chat>,
+) -> impl IntoElement + use<> {
     use crate::context_map::{CELLS, COLUMNS};
     let mut colors = [QUIET; CELLS as usize];
     let mut start = 0;
@@ -60,13 +83,16 @@ fn grid(parts: &[crate::context_map::Part], corners: Pixels) -> impl IntoElement
         colors[start..end].fill(shade(part));
         start = end;
     }
-    canvas(
+    let geometry = Rc::new(Cell::new(None));
+    let saved = geometry.clone();
+    let grid = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let pitch = ((bounds.size.width + px(3.)) / f32::from(COLUMNS)).min(px(17.));
             let side = (pitch - px(3.)).max(px(1.));
             let radius = (corners * 0.5).min(side * 0.25);
             let x = bounds.center().x - (pitch * f32::from(COLUMNS) - px(3.)) * 0.5;
+            saved.set(Some((point(x, bounds.top()), pitch)));
             for (i, color) in colors.into_iter().enumerate() {
                 let at = point(
                     x + pitch * (i % COLUMNS as usize) as f32,
@@ -78,12 +104,33 @@ fn grid(parts: &[crate::context_map::Part], corners: Pixels) -> impl IntoElement
             }
         },
     )
-    .w_full()
-    .h(px(f32::from(CELLS / COLUMNS) * 17. - 3.))
-    .flex_none()
+    .size_full();
+    div()
+        .id("context-map")
+        .w_full()
+        .h(px(f32::from(CELLS / COLUMNS) * 17. - 3.))
+        .flex_none()
+        .child(grid)
+        .on_click(cx.listener(move |chat, event: &ClickEvent, _, cx| {
+            let Some((start, pitch)) = geometry.get() else {
+                return;
+            };
+            let at = event.position() - start;
+            let col = ((at.x + px(1.5)) / pitch).floor();
+            let row = ((at.y + px(1.5)) / pitch).floor();
+            if !(0.0..f32::from(COLUMNS)).contains(&col)
+                || !(0.0..f32::from(CELLS / COLUMNS)).contains(&row)
+            {
+                return;
+            }
+            let index = row as usize * usize::from(COLUMNS) + col as usize;
+            chat.context_cell = (chat.context_cell != Some(index)).then_some(index);
+            cx.notify();
+        }))
 }
 
-pub(super) fn popup(value: Option<&wire::ContextUsage>, corners: Pixels) -> Div {
+pub(super) fn popup(chat: &Chat, cx: &Context<Chat>) -> Div {
+    let value = chat.thread.tail.context.as_ref();
     use crate::context::{
         format::{exact, tokens},
         parts,
@@ -108,53 +155,58 @@ pub(super) fn popup(value: Option<&wire::ContextUsage>, corners: Pixels) -> Div 
             .font_weight(FontWeight::SEMIBOLD)
             .child(headline),
     );
-    if let Some(n) = max {
-        let mut headroom = format!(
-            "Свободно {}",
-            exact(Some(n.saturating_sub(value.used).into()))
-        );
-        if let Some(at) = value.trigger.filter(|&n| n > 0) {
-            headroom.push_str(&format!(" · Автокомпакт {}", exact(Some(at.into()))));
+    let chart = parts(value);
+    let detail = chart.as_ref().and_then(|(segments, basis)| {
+        let mut at = chat.context_cell?;
+        for part in segments {
+            if at < usize::from(part.cells) {
+                let amount = tokens(Some(part.value.round()));
+                let prefix = if part.estimated { "≈ " } else { "" };
+                return Some(format!(
+                    "{} · {prefix}{amount} · {prefix}{:.1}%",
+                    part.label,
+                    part.value * 100. / basis
+                ));
+            }
+            at -= usize::from(part.cells);
         }
-        body = body.child(small().flex_none().child(headroom));
+        None
+    });
+    if let Some(label) = detail {
+        body = body.child(small().flex_none().child(label));
     } else {
-        body = body.child(
-            small()
-                .flex_none()
-                .child("Размер окна неизвестен. Показаны только занятые токены."),
-        );
+        if max.is_none() {
+            let note = if chart.is_some() {
+                "Размер окна контекста неизвестен. Карта показывает только занятые токены."
+            } else {
+                "Размер окна контекста неизвестен."
+            };
+            body = body.child(small().flex_none().child(note));
+        }
+        let free = max.map(|n| {
+            format!(
+                "Свободно {}",
+                exact(Some(n.saturating_sub(value.used).into()))
+            )
+        });
+        let trigger = value
+            .trigger
+            .filter(|&at| at > 0)
+            .map(|at| format!("Автокомпакт {}", exact(Some(at.into()))));
+        let headroom = [free, trigger]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !headroom.is_empty() {
+            body = body.child(small().flex_none().child(headroom));
+        }
     }
     if value.breakdown.as_ref().is_some_and(|b| b.estimated) {
         body = body.child(small().flex_none().child("Локальная оценка"));
     }
-    let Some((segments, basis)) = parts(value) else {
-        return body;
-    };
-    body.child(grid(&segments, corners))
-        .children(segments.into_iter().map(|part| {
-            let amount = tokens(Some(part.value.round()));
-            let prefix = if part.estimated { "≈ " } else { "" };
-            let percent = format!("{:.1}%", part.value * 100. / basis);
-            row()
-                .gap(px(6.))
-                .flex_none()
-                .text_size(px(13.))
-                .line_height(px(18.))
-                .child(
-                    div()
-                        .size(px(9.))
-                        .rounded_full()
-                        .bg(rgb(shade(&part)))
-                        .flex_none(),
-                )
-                .child(div().flex_1().min_w_0().child(part.label.into_owned()))
-                .child(div().flex_none().child(format!("{prefix}{amount}")))
-                .child(
-                    small()
-                        .flex_none()
-                        .min_w(px(46.))
-                        .text_right()
-                        .child(percent),
-                )
-        }))
+    if let Some((segments, _)) = chart {
+        body = body.child(grid(&segments, chat.corners(), cx));
+    }
+    body
 }

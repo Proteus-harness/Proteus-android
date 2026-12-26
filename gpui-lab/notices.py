@@ -6,12 +6,13 @@ import subprocess
 import sys
 
 
-# These MIT-only archives omit the text. Copyright attributions for Taffy and
-# HarfRust come from LICENSE at their .cargo_vcs_info.json revisions; SeaHash
+# These MIT-only archives omit the text. Taffy, tree-sitter-bash and HarfRust
+# attributions come from LICENSE at their .cargo_vcs_info.json revisions; SeaHash
 # lists its authors in Cargo.toml. The permission notice is shared below.
 MIT = {
     'dlopen2-0.8.2': 'Copyright (c) Szymon Wieloch and dlopen2 contributors',
     'harfrust-0.5.2': 'Copyright (c) HarfBuzz developers\nCopyright (c) 2020 Yevhenii Reizner',
+    'tree-sitter-bash-0.23.3': 'Copyright (c) 2017 Max Brunsfeld',
     'taffy-0.15.1': 'Copyright (c) 2018 Visly Inc.\nCopyright (c) 2026 Taffy Authors',
     'seahash-4.1.0': 'Copyright (c) ticki, Tom Almeida and SeaHash contributors',
 }
