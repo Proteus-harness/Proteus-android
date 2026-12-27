@@ -232,6 +232,34 @@ impl ArchivedAnswerEdge {
             .find_map(|(index, row)| answer_edge(row).map(|answer| Self::Found { index, answer }))
             .unwrap_or(Self::Absent)
     }
+
+    // Traverse at most the two physical slices of a wide archived prefix.
+    // Only a user/assistant can end the probe; tools need no call to
+    // answer_edge or Unicode normalization.
+    #[inline(never)]
+    fn scan_archive(rows: &VecDeque<Message>, end: usize) -> Self {
+        let (front, back) = rows.as_slices();
+        let seam = front.len().min(end);
+        Self::scan_slice(&back[..end - seam], seam)
+            .or_else(|| Self::scan_slice(&front[..seam], 0))
+            .unwrap_or(Self::Absent)
+    }
+
+    fn scan_slice(rows: &[Message], start: usize) -> Option<Self> {
+        let mut answer = false;
+        let index = rows.iter().rposition(|row| match row.role {
+            Role::User => {
+                answer = false;
+                true
+            }
+            Role::Assistant => {
+                answer = answer_edge(row).is_some();
+                answer
+            }
+            _ => false,
+        })?;
+        Some(Self::Found { index: start + index, answer })
+    }
 }
 
 fn answer_edge(row: &Message) -> Option<bool> {
@@ -943,6 +971,30 @@ impl Thread {
             }
             return;
         }
+        if self.open.len() <= 4 {
+            // A few open cards can check the bounded live tail directly
+            // instead of indexing every tool and group before closing them.
+            let before = self.open.len();
+            let tool = |row: &Message| matches!(row.role, Role::Tool);
+            if let Some(first) = self.rows.iter().position(tool) {
+                // Do not rescan all the prose before and after the tools.
+                let last = self.rows.iter().rposition(tool).unwrap_or(first);
+                let rows = self.rows.range(first..=last);
+                self.open.retain(|key| {
+                    let owner = disclosure_owner(key);
+                    let chain = key.strip_prefix("chain:");
+                    rows.clone().any(|row| {
+                        tool(row) && (row.id == owner || chain == Some(tool_chain(row)))
+                    })
+                });
+            } else {
+                self.open.clear();
+            }
+            if self.open.len() < before {
+                self.open.shrink_to_fit();
+            }
+            return;
+        }
         let mut tools = HashSet::new();
         let mut groups = HashSet::new();
         for row in self.rows.iter().filter(|row| matches!(row.role, Role::Tool)) {
@@ -1103,7 +1155,18 @@ impl Thread {
         use ArchivedAnswerEdge::*;
         let edge = match self.archived_answer_edge.get() {
             Unchecked => {
-                let checked = ArchivedAnswerEdge::scan(self.rows.range(..self.start));
+                // A visible old footer can prove its own answer without
+                // scanning newer archived tools or certifying their edge.
+                if self.start.saturating_sub(end) >= 512
+                    && let Some(answer) = self.nearby_answer_edge(end)
+                {
+                    return answer;
+                }
+                let checked = if self.start >= 512 {
+                    ArchivedAnswerEdge::scan_archive(&self.rows, self.start)
+                } else {
+                    ArchivedAnswerEdge::scan(self.rows.range(..self.start))
+                };
                 self.archived_answer_edge.set(checked);
                 checked
             }
@@ -1115,6 +1178,24 @@ impl Thread {
             // An older footer predates the latest archived turn boundary.
             Found { .. } => self.rows.range(..=end).rev().find_map(answer_edge).unwrap_or(false),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn nearby_answer_edge(&self, end: usize) -> Option<bool> {
+        const ROWS: usize = 16;
+        const TEXT_BYTES: usize = 64;
+        for row in self.rows.range(end.saturating_sub(ROWS - 1)..=end).rev() {
+            if matches!(row.role, Role::Assistant) && row.text.len() > TEXT_BYTES {
+                // Avoid scanning a wide whitespace run just for the probe.
+                // Don't walk past an undecided row: the old path resolves it.
+                return row.text.chars().next().filter(|ch| !ch.is_whitespace()).map(|_| true);
+            }
+            if let Some(answer) = answer_edge(row) {
+                return Some(answer);
+            }
+        }
+        None
     }
 
     pub fn answer_with_coverage<'a>(&'a self, end: usize) -> (String, bool) {
@@ -1348,14 +1429,22 @@ impl Thread {
         if at == 0 && self.has_earlier_row() {
             emit(Row::Earlier);
         }
+        // The archive already records its first queued row on admission.
+        // Until then we need not inspect text keys merely to place Activity.
+        let mut queue_from = if activity {
+            self.first_archived_queue.unwrap_or(self.start).max(at)
+        } else {
+            end
+        };
         while at < end {
             let start = at;
             let tool_end = preserved_tool_end.take();
             let row = &self.rows[at];
             at += 1;
-            if activity && row.id.starts_with("queued-") {
+            if start >= queue_from && row.id.starts_with("queued-") {
                 emit(Row::Activity);
                 activity = false;
+                queue_from = end;
             }
             if matches!(row.role, Role::Tool) {
                 if compact_tools
@@ -1490,17 +1579,49 @@ impl ToolGroup {
         Self::default().extend(rows)
     }
 
-    fn extend<'a>(mut self, rows: impl ExactSizeIterator<Item = &'a Message>) -> Self {
-        // Keep the scan to one counter. Collapse each segment to flags
-        // only after it has been scanned, then merge with the saved prefix.
-        let len = rows.len();
-        let mut excluded = 0;
-        for row in rows {
-            self.status = self.status.max(ToolStatus::for_message(row));
-            excluded += usize::from(row.outside_context);
+    fn extend<'a>(mut self, mut rows: impl Iterator<Item = &'a Message>) -> Self {
+        if self.status == ToolStatus::Failed {
+            return self.finish_failed_coverage(rows);
         }
-        self.included |= excluded < len;
-        self.excluded |= excluded != 0;
+        // These two bits are existence flags, not counts. They can be
+        // merged at failure without counting, revisiting or sizing rows.
+        let mut coverage = 0;
+        let mut running = self.status == ToolStatus::Running;
+        while let Some(row) = rows.next() {
+            coverage |= 1 + u8::from(row.outside_context);
+            match ToolStatus::for_message(row) {
+                ToolStatus::Done => {}
+                ToolStatus::Running => running = true,
+                ToolStatus::Failed => {
+                    self.status = ToolStatus::Failed;
+                    self.included |= coverage & 1 != 0;
+                    self.excluded |= coverage & 2 != 0;
+                    return self.finish_failed_coverage(rows);
+                }
+            }
+        }
+        self.status = if running { ToolStatus::Running } else { ToolStatus::Done };
+        self.included |= coverage & 1 != 0;
+        self.excluded |= coverage & 2 != 0;
+        self
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_failed_coverage<'a>(mut self, mut rows: impl Iterator<Item = &'a Message>) -> Self {
+        if !self.included && !self.excluded {
+            if let Some(first) = rows.next() {
+                self.included = !first.outside_context;
+                self.excluded = first.outside_context;
+            }
+        }
+        // The final status is already known. Look for the only fact the
+        // group can still gain, then stop touching old tool payloads.
+        if self.included && !self.excluded {
+            self.excluded = rows.any(|row| row.outside_context);
+        } else if self.excluded && !self.included {
+            self.included = rows.any(|row| !row.outside_context);
+        }
         self
     }
 }
@@ -2201,6 +2322,30 @@ mod tests {
     }
 
     #[test]
+    fn distant_footer_uses_its_local_answer_without_certifying_a_later_edge() {
+        let make = |i| text(&format!("row-{i}"), Role::Tool, "");
+        let mut t = Thread {
+            rows: (0..1200).map(make).collect(),
+            start: 1190,
+            ..Thread::default()
+        };
+        t.rows[20] = text("user", Role::User, "question");
+        t.rows[21] = text("answer", Role::Assistant, "answer");
+        t.rows[1180] = text("new-user", Role::User, "new question");
+        assert!(t.has_answer(22));
+        assert!(matches!(t.archived_answer_edge.get(), ArchivedAnswerEdge::Unchecked));
+
+        // Neither a wide unknown edge nor a blank assistant can hide a
+        // more recent answer from the ordinary reverse scan.
+        let wide = " ".repeat(70) + "answer";
+        t.rows[19] = text("wide", Role::Assistant, &wide);
+        assert!(t.has_answer(19));
+        assert!(matches!(t.archived_answer_edge.get(), ArchivedAnswerEdge::Found { index: 1180, answer: false }));
+        assert!(!t.has_answer(20));
+        assert!(!t.has_answer(1180));
+    }
+
+    #[test]
     fn answer_visibility_matches_the_full_scan_across_archive_changes() {
         fn compare(thread: &Thread) {
             for end in 0..thread.rows.len() {
@@ -2409,6 +2554,30 @@ mod tests {
         assert!(!thread.activity_may_precede(201));
         assert!(thread.release_reading());
         assert!(!thread.activity_may_precede(0));
+    }
+
+    #[test]
+    fn returning_to_live_retains_sparse_tool_owners_and_chain_keys() {
+        let mut visible = text("visible", Role::Tool, "result");
+        visible.tool_layout = Some(ToolLayout {chain: Some("visible-group".into()), ..Default::default()});
+        let mut thread = Thread {
+            rows: [
+                text("archive-only", Role::Tool, "old"),
+                visible,
+                text("non-tool", Role::User, "question"),
+                text("chain:literal-id", Role::Tool, "result"),
+            ].into(),
+            open: ["subject:visible", "chain:visible-group", "chain:literal-id", "output:archive-only"]
+                .into_iter().map(str::to_owned).collect(),
+            start: 1,
+            reading: true,
+            ..Default::default()
+        };
+        assert!(thread.release_reading());
+        assert_eq!(thread.open, ["subject:visible", "chain:visible-group", "chain:literal-id"]
+            .into_iter().map(str::to_owned).collect());
+        assert_eq!(thread.rows.len(), 3);
+        assert_eq!(thread.retained_history_rows(), 0);
     }
 
     #[test]
@@ -2799,6 +2968,32 @@ mod tests {
     }
 
     #[test]
+    fn failed_tool_group_still_finds_the_last_missing_context_flag() {
+        for excluded in [false, true] {
+            let mut rows = (0..200).map(|i| {
+                let mut row = text(&format!("tool-{i}"), Role::Tool, "");
+                row.tool_status = Some(if i == 1 { "cancelled" } else { "completed" }.into());
+                row.outside_context = excluded;
+                row
+            }).collect::<VecDeque<_>>();
+            let same = ToolGroup::collect(rows.iter());
+            assert_eq!(same.status, ToolStatus::Failed);
+            assert_eq!(same.has_excluded(), excluded);
+            assert_eq!(same.all_excluded(), excluded);
+            rows.back_mut().unwrap().outside_context = !excluded;
+            let mixed = ToolGroup::collect(rows.iter());
+            assert_eq!(mixed.status, ToolStatus::Failed);
+            assert!(mixed.has_excluded());
+            assert!(!mixed.all_excluded());
+
+            // The archived part's failure and coverage carry over through
+            // a later append, even when the appended rows all ran.
+            let prior = ToolGroup::collect(rows.range(..199));
+            assert_eq!(prior.extend(rows.range(199..)), mixed);
+        }
+    }
+
+    #[test]
     fn compact_tool_group_memoizes_priority_only_after_observation() {
         let mut thread = Thread::default();
         let mut state = page(100);
@@ -2900,6 +3095,34 @@ mod tests {
             let first_queued = fresh[activity + 1].first_raw().unwrap();
             assert_eq!(thread.rows[first_queued].id, "queued-older");
         }
+    }
+
+    #[test]
+    fn activity_projection_keeps_visible_queue_order_after_prepend_and_release() {
+        let mut thread = Thread::default();
+        let mut live = page(201);
+        live.run_id = Some("run".into());
+        live.messages[4] = text("queued-live", Role::User, "tail");
+        thread.replace(live);
+        let mut older = ordinary_page(101);
+        older.messages[6].id = "queued-inside-tool-group".into();
+        older.messages[37] = text("queued-visible", Role::User, "archive");
+        assert!(thread.prepend(cursor(201), older));
+        assert_eq!(thread.first_archived_queue, Some(6));
+        assert!(thread.thinking());
+
+        let before = |thread: &Thread, at, compact| {
+            let mut rows = Vec::new();
+            thread.for_each_display_row_from(at, true, compact, None, |row| rows.push(row));
+            let activity = rows.iter().position(|r| matches!(r, Row::Activity)).unwrap();
+            rows.get(activity + 1).and_then(Row::first_raw)
+        };
+        assert_eq!(before(&thread, 0, false), Some(6));
+        assert_eq!(before(&thread, 0, true), Some(37));
+        assert_eq!(before(&thread, 38, true), Some(104));
+        assert!(thread.release_reading());
+        assert_eq!(thread.first_archived_queue, None);
+        assert_eq!(before(&thread, 0, true), Some(4));
     }
 
     #[test]

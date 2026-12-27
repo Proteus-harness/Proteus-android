@@ -96,10 +96,56 @@ pub(crate) fn expanded(source: &str) -> Cow<'_, str> {
     // For in-limit LF output the shared formatter would only trim the end.
     // Keep the live/shared buffer intact instead of building another block.
     if source.len() <= FULL_CHARS
-        && !source.contains('\r')
-        && source.lines().nth(FULL_LINES).is_none()
+        && if source.len() > PEEK_CHARS {
+            if let Some(first_cr) = memchr::memchr(b'\r', source.as_bytes()) {
+                return expanded_with_cr(source, first_cr);
+            }
+            true
+        } else {
+            !source.contains('\r')
+        }
     {
-        Cow::Borrowed(source.trim_end())
+        let Some(first_hidden) = source.lines().nth(FULL_LINES) else {
+            return Cow::Borrowed(source.trim_end());
+        };
+        if let Some(clipped) = expand_clipped_lf(source, first_hidden) {
+            return Cow::Owned(clipped);
+        }
+    }
+    Cow::Owned(format::clip_block(source, FULL_LINES, FULL_CHARS))
+}
+
+#[inline(never)]
+fn expand_clipped_lf(source: &str, first_hidden: &str) -> Option<String> {
+    // Lines already found the first omitted row in this exact string.
+    // With no CR and the byte budget satisfied, the visible prefix is
+    // already in its final form. Reuse it instead of rebuilding 400 lines.
+    let offset = first_hidden.as_ptr().addr().checked_sub(source.as_ptr().addr())?;
+    let (prefix, tail) = source.split_at_checked(offset)?;
+    if !prefix.ends_with('\n') || tail.is_empty() {
+        return None;
+    }
+    // Ask the shared formatter for only its omitted-row suffix, using an
+    // exact bulk count. A zero visible budget leaves the entire tail.
+    let mut clipped = format::clip_block_counting(tail, 0, 0, |_| line_count(tail) - 1);
+    clipped.reserve_exact(prefix.len());
+    clipped.insert_str(0, prefix);
+    Some(clipped)
+}
+
+#[inline(never)]
+fn expanded_with_cr(source: &str, first_cr: usize) -> Cow<'_, str> {
+    // Bare CR from terminal progress is preserved by the formatter.
+    // CRLF in a trimmed suffix also needs no copy; count all original
+    // lines so trailing whitespace never changes the clipping decision.
+    // For clipped output don't decode a long invisible whitespace tail.
+    if line_count(source) > FULL_LINES {
+        return Cow::Owned(format::clip_block(source, FULL_LINES, FULL_CHARS));
+    }
+    let trimmed = source.trim_end();
+    let with_cr = trimmed.as_bytes().get(first_cr..).unwrap_or_default();
+    if memchr::memmem::find(with_cr, b"\r\n").is_none() {
+        Cow::Borrowed(trimmed)
     } else {
         Cow::Owned(format::clip_block(source, FULL_LINES, FULL_CHARS))
     }
@@ -180,6 +226,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wide_progress_preserves_bare_cr_and_the_original_line_cap() {
+        let progress = "compiling dependencies\r".repeat(130) + "ready";
+        let with_trimmed_end = format!("{progress}\u{2003} \r\n");
+        for source in [&progress, &with_trimmed_end] {
+            assert!(matches!(expanded(source), Cow::Borrowed(text) if text == progress));
+            assert_eq!(expanded(source), format::clip_block(source, FULL_LINES, FULL_CHARS));
+        }
+
+        // CRLF followed by display text must still be normalized; the
+        // original input (including CR) remains available for copying.
+        let raw = format!("{progress}\r\nnext step");
+        let detail = ToolText::new(raw.as_str());
+        assert!(matches!(expanded(&raw), Cow::Owned(text) if text == progress.clone() + "\nnext step"));
+        assert_eq!(detail.original().as_ref(), raw);
+
+        // Invisible CRLF at the end still counts as original lines.
+        let over_lines = format!("{progress}{}", "\r\n".repeat(FULL_LINES + 1));
+        assert!(matches!(expanded(&over_lines), Cow::Owned(_)));
+        assert_eq!(expanded(&over_lines), format::clip_block(&over_lines, FULL_LINES, FULL_CHARS));
+        let clipped = format!("\r\n{}{}", "x\n".repeat(FULL_LINES - 1), "\u{2003}".repeat(2048));
+        assert!(clipped.len() <= FULL_CHARS);
+        assert_eq!(expanded(&clipped), format::clip_block(&clipped, FULL_LINES, FULL_CHARS));
+    }
+
+    #[test]
+    fn line_clipping_reuses_the_raw_lf_prefix_and_keeps_the_shared_suffix() {
+        for row in ["", "ok", "résultat 🧪", "длинная запись", "tail \u{2003}", "NUL\0value"] {
+            for count in [399, 400, 401, 402, 640] {
+                let visible = format!("{row}\n").repeat(count);
+                for end in ["", "last line", "\n", "\n\nlast line", " \u{2003}\n", "a\r\nmixed tail"] {
+                    let source = visible.clone() + end;
+                    assert_eq!(
+                        expanded(&source),
+                        format::clip_block(&source, FULL_LINES, FULL_CHARS),
+                        "row {row:?}, {count} lines, tail {end:?}",
+                    );
+                }
+            }
+        }
+        // An existing suffix can already be the exact truncation caption.
+        // Keep the original source allocation when the displayed bytes do.
+        let source = "step completed\n".repeat(FULL_LINES) + "Ещё строк: 1";
+        let t = ToolText::new(source);
+        assert!(Arc::ptr_eq(&t.original(), &t.expanded()));
     }
 
     #[test]

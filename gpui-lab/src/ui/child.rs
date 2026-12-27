@@ -2,7 +2,22 @@
 //! a session address or a composer. The root remains mounted behind the reader.
 use super::*;
 use crate::remote::{Failure, Reply};
-use wire::{ChildLink, ChildPage, HistoryCursor, HistoryPage};
+use std::collections::VecDeque;
+use wire::{ChildLink, ChildPage, HistoryCursor, HistoryPage, Message};
+
+// While an open child streams, the new text or final indicator is usually
+// on the last row. Reject a changed page without comparing its settled prefix
+// first. The full comparison still owns every positive no-change decision.
+fn same_document_rows(current: &VecDeque<Message>, incoming: &[Message]) -> bool {
+    if incoming.len() >= 8
+        && current.len() == incoming.len()
+        && let Some((old, new)) = current.back().zip(incoming.last())
+        && (old.text.len() != new.text.len() || old.streaming != new.streaming)
+    {
+        return false;
+    }
+    current.iter().eq(incoming.iter())
+}
 
 // The background task also owns the transport handle. Retiring the view
 // must cancel before dropping its copy, not wait for the task's deadline.
@@ -224,7 +239,7 @@ impl Chat {
                             && chat.thread.previous().map(|c| c.before) == page.older
                             && chat.thread.tail.truncated == page.clipped
                             && chat.thread.retained_history_rows() == 0
-                            && chat.thread.rows.iter().eq(page.messages.iter())
+                            && same_document_rows(&chat.thread.rows, &page.messages)
                         {
                             chat.poll_document(w, cx);
                             return;
@@ -371,5 +386,53 @@ impl Chat {
                 })
                 .child(self.transcript(jump, cx)),
         )
+    }
+}
+
+#[cfg(test)]
+mod document_row_tests {
+    use super::*;
+    use crate::wire::Role;
+
+    fn sample(index: usize) -> Message {
+        Message {
+            id: index.to_string(), role: Role::Assistant, text: "x 🦀".into(), streaming: true,
+            outside_context: false, prefix: None, child: None, timestamp_ms: None,
+            tool_name: None, tool_status: None, tool_layout: None, turn: None,
+        }
+    }
+
+    #[test]
+    fn child_poll_uses_full_equality_for_stable_tail_shape() {
+        for len in [0, 1, 7, 8, 9, 100] {
+            let rows: Vec<_> = (0..len).map(sample).collect();
+            let mut current = VecDeque::from(rows.clone());
+            if len > 2 {
+                for _ in 0..len / 2 {
+                    let row = current.pop_front().unwrap();
+                    current.push_back(row);
+                }
+                assert!(!current.as_slices().1.is_empty());
+            }
+            let page: Vec<_> = current.iter().cloned().collect();
+            assert!(same_document_rows(&current, &page));
+            if len == 0 { continue; }
+            for at in [0, len / 2, len - 1] {
+                let changed = [
+                    |m: &mut Message| m.text.push('!'),
+                    |m: &mut Message| m.text.replace_range(0..1, "z"),
+                    |m: &mut Message| m.streaming = false,
+                    |m: &mut Message| m.outside_context = true,
+                    |m: &mut Message| m.timestamp_ms = Some(17),
+                    |m: &mut Message| m.id.push('x'),
+                ];
+                for f in changed {
+                    let mut incoming = page.clone();
+                    f(&mut incoming[at]);
+                    assert!(!same_document_rows(&current, &incoming));
+                }
+            }
+            assert!(!same_document_rows(&current, &page[1..]));
+        }
     }
 }

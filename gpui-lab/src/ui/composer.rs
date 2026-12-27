@@ -20,6 +20,19 @@ pub(super) fn draft_display(text: &str, empty: &'static str) -> SharedString {
     }
 }
 
+fn has_send_text(text: &str) -> bool {
+    // A non-whitespace scalar at either edge is enough. Do not walk
+    // a pasted prefix or suffix just to enable Send. Keep the existing
+    // Unicode blankness check when neither edge settles it.
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    !first.is_whitespace()
+        || chars.next_back().is_some_and(|last| !last.is_whitespace())
+        || !text.trim().is_empty()
+}
+
 fn retained_draft_caption(text: &str) -> SharedString {
     // Preserve the former 200 Unicode-scalar limit, including a boundary
     // inside a multi-scalar glyph, without collecting a second string.
@@ -183,7 +196,7 @@ impl Chat {
             && !self.pending
             && !self.unconfirmed
             && !self.picking
-            && (self.attachment.is_some() || !self.editor.text.trim().is_empty())
+            && (self.attachment.is_some() || has_send_text(&self.editor.text))
     }
     fn send(&mut self, visit: u64, w: &mut Window, cx: &mut Context<Self>) {
         if self.visit != visit {
@@ -687,6 +700,21 @@ impl EntityInputHandler for Chat {
 #[cfg(test)]
 mod draft_display_tests {
     use super::*;
+
+    #[test]
+    fn send_text_matches_unicode_blankness_at_either_edge() {
+        for text in [
+            String::new(),
+            "\u{2003}\u{85}\t\r\n".repeat(1400),
+            format!("{}\u{00a0}", " ".repeat(4100)),
+            format!("{}visible", "\u{2003}".repeat(1400)),
+            format!("Ж{}", " ".repeat(4100)),
+            format!("{}🪶{}", " ".repeat(4100), "\u{2003}".repeat(4)),
+            "\0".to_owned(),
+        ] {
+            assert_eq!(has_send_text(&text), !text.trim().is_empty());
+        }
+    }
 
     #[test]
     fn active_and_passive_drafts_keep_exact_text() {

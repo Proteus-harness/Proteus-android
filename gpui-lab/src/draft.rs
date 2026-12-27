@@ -13,6 +13,23 @@ pub struct Draft {
 // Inspect long ASCII runs in machine-word-sized batches inside is_ascii;
 // only the first mixed block needs a byte-by-byte search.
 fn ascii_prefix(bytes: &[u8]) -> usize {
+    if bytes.len() >= 4 * 1024 {
+        return ascii_prefix_bulk(bytes);
+    }
+    ascii_prefix_blocks(bytes)
+}
+
+#[inline(never)]
+fn ascii_prefix_bulk(bytes: &[u8]) -> usize {
+    const LARGE: usize = 1024;
+    let (blocks, tail) = bytes.as_chunks::<LARGE>();
+    if let Some(block) = blocks.iter().position(|block| !block.is_ascii()) {
+        return block * LARGE + ascii_prefix_blocks(&blocks[block]);
+    }
+    blocks.len() * LARGE + ascii_prefix_blocks(tail)
+}
+
+fn ascii_prefix_blocks(bytes: &[u8]) -> usize {
     const BLOCK: usize = 256;
     for (block, chunk) in bytes.chunks(BLOCK).enumerate() {
         if !chunk.is_ascii() {
@@ -38,9 +55,14 @@ fn utf16_len_words(text: &str) -> usize {
     let (words, tail) = text.as_bytes().as_chunks::<8>();
     let whole = words.iter().fold(0, |units, word| {
         let w = u64::from_ne_bytes(*word);
-        let continuation = w & !(w << 1) & HIGH; // 10......
-        let supplementary = w & (w << 1) & (w << 2) & (w << 3) & HIGH; // 1111....
-        units + 8 - continuation.count_ones() as usize + supplementary.count_ones() as usize
+        let pairs = w & (w << 1);
+        // The high bit marks a leader (anything but 10......).
+        // A four-byte leader has two adjacent pairs of ones, 1111....
+        // Mark its extra unit in the next bit down so the two sets can
+        // use one population count without overlapping.
+        let leads = (!w | pairs) & HIGH;
+        let extra = ((pairs >> 1) & (pairs << 1)) & (HIGH >> 1);
+        units + (leads | extra).count_ones() as usize
     });
     whole + tail.iter().map(|&b| {
         usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0)
@@ -161,6 +183,12 @@ fn from_utf16(text: &str, units: Range<usize>, editing: bool) -> Range<usize> {
     from_utf16_ranges(text, units, editing).0
 }
 
+// Two printable ASCII scalars always have a grapheme break between
+// them. CR/LF, controls and any Unicode edge keep Unicode segmentation.
+fn plain_grapheme_byte(byte: u8) -> bool {
+    (b' '..=b'~').contains(&byte)
+}
+
 impl Draft {
     pub fn text_revision(&self) -> u64 {
         self.text_revision
@@ -234,9 +262,29 @@ impl Draft {
             })
             .unwrap_or(end..end);
     }
-    pub fn paste(&mut self, text: String) {
+    pub fn paste(&mut self, mut text: String) {
         let replaced = self.marked.as_ref().unwrap_or(&self.selection);
         if replaced.start != 0 || replaced.end != self.text.len() {
+            // A large paste at the front only needs the small remaining
+            // suffix. Grow the clipboard buffer exactly and append that
+            // suffix instead of growing the old draft while both are live.
+            if replaced.start == 0
+                && text.len() >= 16 * 1024
+                && let Some(suffix) = self.text.get(replaced.end..)
+                && suffix.len() <= 4 * 1024
+                && let Some(total) = text.len().checked_add(suffix.len())
+                && self.text.capacity() < total
+                && text.capacity() <= total
+            {
+                let caret = text.len();
+                text.reserve_exact(suffix.len());
+                text.push_str(suffix);
+                self.text = text;
+                self.text_revision = self.text_revision.wrapping_add(1);
+                self.marked = None;
+                self.selection = caret..caret;
+                return;
+            }
             self.edit(None, &text, false, None);
             return;
         }
@@ -251,6 +299,22 @@ impl Draft {
     }
 
     fn adjacent_grapheme(&self, at: usize, forward: bool) -> usize {
+        let bytes = self.text.as_bytes();
+        if forward && at < bytes.len() {
+            let next = at + 1;
+            if plain_grapheme_byte(bytes[at])
+                && (next == bytes.len() || plain_grapheme_byte(bytes[next]))
+            {
+                return next;
+            }
+        } else if !forward && at > 0 && at <= bytes.len() {
+            let prev = at - 1;
+            if plain_grapheme_byte(bytes[prev])
+                && (prev == 0 || plain_grapheme_byte(bytes[prev - 1]))
+            {
+                return prev;
+            }
+        }
         let mut cursor = GraphemeCursor::new(at, self.text.len(), true);
         let boundary = if forward {
             cursor.next_boundary(&self.text, 0)
@@ -261,6 +325,12 @@ impl Draft {
     }
 
     fn inside_grapheme(&self, at: usize) -> bool {
+        let bytes = self.text.as_bytes();
+        if at == 0 || at == bytes.len()
+            || (at < bytes.len() && plain_grapheme_byte(bytes[at - 1]) && plain_grapheme_byte(bytes[at]))
+        {
+            return false;
+        }
         GraphemeCursor::new(at, self.text.len(), true)
             .is_boundary(&self.text, 0)
             .is_ok_and(|boundary| !boundary)
@@ -366,6 +436,39 @@ fn word_restart(text: &str, at: usize) -> usize {
     0
 }
 
+#[inline]
+fn selection_word_restart(text: &str, at: usize) -> usize {
+    if at < WORD_LOOKBEHIND {
+        return 0;
+    }
+    let boundary = word_restart(text, at);
+    if boundary == 0 {
+        compact_word_restart(text.as_bytes(), at)
+    } else {
+        boundary
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn compact_word_restart(bytes: &[u8], at: usize) -> usize {
+    // Only try this for a long prefix with no ordinary restart. Look near
+    // the caret for a separator in a compact path or source line, without
+    // another full scan if the input really is one long word.
+    const PROBE: usize = 64;
+    let start = at.saturating_sub(PROBE);
+    for (i, pair) in bytes[start..at].windows(2).enumerate().rev() {
+        // Word_Break=Other cannot join an ASCII letter/digit to the left.
+        // Period, colon, quotes and other joiners stay with the Unicode walk.
+        if matches!(pair[0], b'\t' | b'(' | b')' | b'/' | b'=' | b'[' | b'\\' | b']' | b'{' | b'}')
+            && pair[1].is_ascii_alphanumeric()
+        {
+            return start + i + 1;
+        }
+    }
+    0
+}
+
 fn word_bounds_at(text: &str, restart: usize, at: usize) -> Range<usize> {
     for (offset, word) in text[restart..].split_word_bound_indices() {
         let start = restart + offset;
@@ -377,14 +480,47 @@ fn word_bounds_at(text: &str, restart: usize, at: usize) -> Range<usize> {
     text.len()..text.len()
 }
 
+// ASCII letters and digits form one word between ASCII spaces/newlines
+// (or a true text edge). Don't guess at punctuation or other Unicode word
+// boundaries, and keep rejections of huge identifiers cheap.
+#[inline]
+fn space_delimited_ascii_word(bytes: &[u8], at: usize) -> Option<Range<usize>> {
+    const PROBE: usize = 48;
+    let left = &bytes[..at];
+    let right = &bytes[at + 1..];
+    let start = match left.iter().rev().take(PROBE).position(|b| !b.is_ascii_alphanumeric()) {
+        Some(n) if matches!(left[at - 1 - n], b' ' | b'\n') => at - n,
+        None if left.len() <= PROBE => 0,
+        _ => return None,
+    };
+    let end = match right.iter().take(PROBE).position(|b| !b.is_ascii_alphanumeric()) {
+        Some(n) if matches!(right[n], b' ' | b'\n') => at + 1 + n,
+        None if right.len() <= PROBE => bytes.len(),
+        _ => return None,
+    };
+    Some(start..end)
+}
+
 // Expand on word boundaries in either direction. A long press on punctuation
 // should still select something, including when it lands at the very end.
 pub fn words(text: &str, first: usize, last: usize) -> Range<usize> {
     let limit = text.len().saturating_sub(1);
     let (a, b) = (first.min(last).min(limit), first.max(last).min(limit));
-    let start_at = word_restart(text, a);
+    let bytes = text.as_bytes();
+    if bytes.get(b).is_some_and(u8::is_ascii_alphanumeric)
+        && bytes[a].is_ascii_alphanumeric()
+        && let Some(first) = space_delimited_ascii_word(bytes, a)
+    {
+        if b < first.end {
+            return first;
+        }
+        if let Some(last) = space_delimited_ascii_word(bytes, b) {
+            return first.start..last.end;
+        }
+    }
+    let start_at = selection_word_restart(text, a);
     if b - a >= WORD_LOOKBEHIND {
-        let end_at = word_restart(text, b);
+        let end_at = selection_word_restart(text, b);
         if end_at > a {
             // The two ends have independent, proven boundaries. Avoid
             // segmenting the entire middle again on every drag update.
@@ -408,6 +544,23 @@ pub fn words(text: &str, first: usize, last: usize) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_compact_words_restart_after_proven_ascii_separators() {
+        let prefix = "internal".repeat(550);
+        for separator in ['\t', '(', ')', '/', '=', '[', '\\', ']', '{', '}'] {
+            let text = format!("{prefix}{separator}module.version");
+            let begin = prefix.len() + separator.len_utf8();
+            assert_eq!(selection_word_restart(&text, begin + 3), begin);
+            assert_eq!(words(&text, begin + 3, begin + 10), begin..text.len());
+        }
+        for joined in [".", "_", "'", ":", ",", ";"] {
+            let text = format!("{prefix}{joined}suffix");
+            assert_eq!(selection_word_restart(&text, text.len() - 1), 0);
+        }
+        let text = format!("{prefix}/a\u{301}b");
+        assert_eq!(words(&text, prefix.len() + 2, text.len()), prefix.len() + 1..text.len());
+    }
+
     #[test]
     fn utf16_ranges_match_the_scalar_conversion() {
         fn scalar(text: &str, range: Range<usize>) -> Range<usize> {
@@ -496,6 +649,34 @@ mod tests {
         assert_eq!(draft.text.as_ptr(), pointer);
         assert_eq!(draft.text, "Новый черновик");
         assert_eq!(draft.text_revision(), 2);
+    }
+
+    #[test]
+    fn large_front_paste_keeps_suffix_and_the_original_ime_edit_outcome() {
+        let text = "Строка с 🦀\n".repeat(2048);
+        let first = "выбор 💡";
+        let old = format!("{first} e\u{301} и остаток");
+        for (selection, marked, end) in [
+            (0..0, None, 0),
+            (0..first.len(), None, first.len()),
+            (old.len()..old.len(), Some(0..first.len()), first.len()),
+        ] {
+            let mut pasted = Draft {
+                text: old.clone(), selection: selection.clone(), marked: marked.clone(),
+                text_revision: u64::MAX, ..Draft::default()
+            };
+            let mut edited = Draft {
+                text: old.clone(), selection, marked,
+                text_revision: u64::MAX, ..Draft::default()
+            };
+            pasted.paste(text.clone());
+            edited.edit(None, &text, false, None);
+            assert_eq!(pasted.text, edited.text);
+            assert_eq!(pasted.selection, text.len()..text.len());
+            assert_eq!(pasted.text_revision(), edited.text_revision());
+            assert_eq!(pasted.marked, None);
+            assert!(pasted.text.ends_with(&old[end..]));
+        }
     }
 
     #[test]
@@ -631,6 +812,25 @@ mod tests {
         assert_eq!(d.selection, 1..1);
     }
     #[test]
+    fn hardware_navigation_preserves_clusters_next_to_ascii() {
+        for (text, at, forward, expected) in [
+            ("ab", 1, false, 0),
+            ("ab", 1, true, 2),
+            ("a\u{301}b", 0, true, 3),
+            ("\u{0600}ab", 3, false, 0),
+            ("a\r\nb", 1, true, 3),
+            ("a👨‍💻b", 1, true, 12),
+        ] {
+            let mut draft = Draft::default();
+            draft.edit(None, text, false, None);
+            draft.selection = at..at;
+            draft.move_caret(forward);
+            assert_eq!(draft.selection, expected..expected, "{text:?}");
+            assert_eq!(draft.text, text);
+        }
+    }
+
+    #[test]
     fn hardware_arrow_collapses_an_ime_selection_to_the_edge_of_a_glyph() {
         let text = "a👨‍💻e\u{301}z";
         let family_end = "a👨‍💻".len();
@@ -740,7 +940,7 @@ mod tests {
         assert_eq!(word_restart(&text, at), 0);
 
         let text = "я".repeat(3000) + " " + &"\u{301}".repeat(1200);
-        assert_eq!(word_restart(&text, text.len() - 1), 0);
+        assert_eq!(selection_word_restart(&text, text.len() - 1), 0);
 
     }
 
@@ -759,6 +959,44 @@ mod tests {
         // One uninterrupted word has no restart near the far end.
         let single = "x".repeat(9000);
         assert_eq!(words(&single, 5, 8990), 0..single.len());
+    }
+
+    #[test]
+    fn ascii_drag_endpoints_require_proven_delimiters_and_keep_the_exact_range() {
+        fn reference(text: &str, anchor: usize, cursor: usize) -> Range<usize> {
+            let limit = text.len().saturating_sub(1);
+            let a = anchor.min(cursor).min(limit);
+            let b = anchor.max(cursor).min(limit);
+            let mut selected = 0..text.len();
+            for (start, word) in text.split_word_bound_indices() {
+                if start <= a {
+                    selected.start = start;
+                }
+                if start + word.len() > b {
+                    selected.end = start + word.len();
+                    break;
+                }
+            }
+            selected
+        }
+        for text in [
+            String::new(),
+            "alpha beta12 gamma9".into(),
+            " \n10a  a2z \nZ89\n".into(),
+            "👩\u{200d}🔬e\u{301} abc99 DEF42 \u{2060} 🇧🇷".into(),
+            "a-b a_b a.b a:b a'b 1.25 A1a2 a🦀b  a\u{200d}b\r\n".into(),
+            format!("{} {} last", "A".repeat(48), "z".repeat(49)),
+            format!("abc {} def", "e\u{301}👨\u{200d}🔧\n".repeat(4096)),
+        ] {
+            let len = text.len();
+            let offsets = (0..len.min(115))
+                .chain([len / 2, len.saturating_sub(2), len, usize::MAX]);
+            for a in offsets.clone() {
+                for b in offsets.clone() {
+                    assert_eq!(words(&text, a, b), reference(&text, a, b), "{a}..{b}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -897,6 +1135,19 @@ fn utf16_word_lanes_and_skip_boundaries_match_scalar_coordinates() {
             let (end, end_units) = boundaries[(i + i % 133).min(boundaries.len() - 1)];
             assert_eq!(utf16_len(&text[byte..end]), end_units - units);
             assert_eq!(draft.utf16(byte..end), units..end_units);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn utf16_unit_bits_keep_scalars_straddling_words() {
+    for prefix in [0, 7, 15, 31, 55, 61, 62, 63, 64, 65] {
+        for scalar in ['🦀', '中', 'я', '\u{10ffff}', 'a', '\0'] {
+            for count in [1, 17, 32, 64, 128] {
+                let text = "a".repeat(prefix) + &scalar.to_string().repeat(count) + "🧪Z";
+                assert_eq!(utf16_len(&text), text.encode_utf16().count());
+            }
         }
     }
 }

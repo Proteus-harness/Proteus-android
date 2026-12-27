@@ -56,13 +56,14 @@ where
         .into_iter()
         .map(|chat| {
             let project = chat.project;
+            // An identical adjacent caption is already the previous
+            // entry. Reuse it without replacing that owner again.
+            if let Some((last, workspace)) = &previous
+                && *last == project && workspace.as_ref() == chat.workspace
+            {
+                return SessionEntry::with_workspace(chat, |_| workspace.clone());
+            }
             let entry = SessionEntry::with_workspace(chat, |label| {
-                // Adjacent cards also share labels beyond the map budget.
-                if let Some((last, workspace)) = &previous
-                    && *last == project && workspace.as_ref() == label
-                {
-                    return workspace.clone();
-                }
                 if let Some(current) = workspaces.get(&project) {
                     if current.as_ref() == label {
                         return current.clone();
@@ -104,18 +105,23 @@ where
         projects_changed |= card.project != chat.project;
         card.project = chat.project;
 
-        let workspace_changed = card.workspace.as_ref() != chat.workspace;
-        if workspace.as_ref() != chat.workspace {
-            workspace = if workspace_changed {
-                chat.workspace.into()
-            } else {
-                card.workspace.clone()
-            };
-        }
-        // Continue sharing consecutive workspace captions, including when
-        // the new order joins two runs with identical text.
-        if workspace_changed || card.workspace.as_ref().as_ptr() != workspace.as_ref().as_ptr() {
-            card.workspace = workspace.clone();
+        let old_workspace = card.workspace.as_ref();
+        let previous_label = workspace.as_ref();
+        let workspace_changed = old_workspace != chat.workspace;
+        let same_label = std::ptr::eq(old_workspace, previous_label);
+        if workspace_changed || !same_label {
+            if same_label || previous_label != chat.workspace {
+                workspace = if workspace_changed {
+                    chat.workspace.into()
+                } else {
+                    card.workspace.clone()
+                };
+            }
+            // Continue sharing consecutive workspace captions, including
+            // when a changed catalog joins two runs with identical text.
+            if workspace_changed || card.workspace.as_ref().as_ptr() != workspace.as_ref().as_ptr() {
+                card.workspace = workspace.clone();
+            }
         }
         labels_changed |= workspace_changed;
 
@@ -260,6 +266,29 @@ mod tests {
         apply_watch_summary(&mut replaced, &renamed, None);
         assert_eq!(replaced[0].id.as_ref(), "B");
         assert_eq!(replaced[1].title.as_ref(), renamed.title);
+    }
+
+    #[test]
+    fn shared_caption_runs_keep_identity_and_split_on_a_real_label_change() {
+        let row = |id: &str, workspace: &str| Chat {
+            id: id.into(), title: "Test".into(), workspace: workspace.into(),
+            project: Uuid::from_u128(1), running: false, pending: 0, updated_at_ms: 0,
+        };
+        let a = "/long/workspace/path/with-a-shared-caption";
+        let b = "/long/workspace/path/with-a-different-caption";
+        let input = [row("a", a), row("b", a), row("c", a)];
+        let mut cards = prepare_catalog::<Arc<str>>(input.to_vec());
+        let held = cards[0].workspace.clone();
+        assert!(Arc::ptr_eq(&held, &cards[2].workspace));
+        assert_eq!(refresh_session_cards(&mut cards, input.to_vec(), None), (false, false));
+        assert!(Arc::ptr_eq(&held, &cards[2].workspace));
+        let mut split = input.to_vec();
+        split[1].workspace = b.into();
+        assert_eq!(refresh_session_cards(&mut cards, split, None), (false, true));
+        assert_eq!(cards[1].workspace.as_ref(), b);
+        assert!(Arc::ptr_eq(&held, &cards[2].workspace));
+        assert_eq!(refresh_session_cards(&mut cards, input.to_vec(), None), (false, true));
+        assert!(cards.iter().all(|row| Arc::ptr_eq(&held, &row.workspace)));
     }
 
     #[test]

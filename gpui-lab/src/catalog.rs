@@ -1,6 +1,6 @@
 //! Local search only: the UI always selects an original Desktop-issued ID.
 use crate::wire;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 pub(crate) struct CatalogFilter<'a> {
     needle: String,
@@ -145,6 +145,47 @@ struct PreparedModelRows {
 
 impl ModelProjection {
     pub(crate) const EAGER_ROWS: usize = 32;
+    const MAX_CHOICES: usize = 4_096;
+
+    #[inline(never)]
+    fn unfiltered_rows(options: &[wire::SettingChoice]) -> std::rc::Rc<[ModelLine]> {
+        let group = options[0].group.as_deref();
+        let run = options[1..].iter().position(|option| option.group.as_deref() != group)
+            .map_or(options.len(), |i| i + 1);
+        let header = usize::from(group.is_some());
+        if run == options.len() {
+            // Build an exactly sized shared slice without a second array.
+            return (0..run + header).map(|row| {
+                if row < header {
+                    ModelLine::Provider(0)
+                } else {
+                    ModelLine::Choice((row - header) as u16)
+                }
+            }).collect();
+        }
+
+        // Keep the old builder for mixed providers. Its already verified
+        // leading group needs no second string comparison.
+        let capacity = (run + header).max(4).next_power_of_two();
+        let mut result = Vec::with_capacity(capacity);
+        if group.is_some() {
+            result.push(ModelLine::Provider(0));
+        }
+        result.extend((0..run).map(|i| ModelLine::Choice(i as u16)));
+        let mut group = group;
+        for (index, option) in options[run..].iter().enumerate() {
+            let index = (run + index) as u16;
+            let provider = option.group.as_deref();
+            if group != provider {
+                group = provider;
+                if provider.is_some() {
+                    result.push(ModelLine::Provider(index));
+                }
+            }
+            result.push(ModelLine::Choice(index));
+        }
+        result.into()
+    }
 
     pub(crate) fn rows(
         &mut self,
@@ -155,7 +196,7 @@ impl ModelProjection {
         let query = query.trim();
         // Keep the old path for small catalogs or a query/catalog outside
         // the compact plan budget. No persistent cache of arbitrary input.
-        if !(Self::EAGER_ROWS + 1..=4_096).contains(&options.len()) || query.len() > 256 {
+        if !(Self::EAGER_ROWS + 1..=Self::MAX_CHOICES).contains(&options.len()) || query.len() > 256 {
             *self = Self::default();
             return None;
         }
@@ -165,6 +206,13 @@ impl ModelProjection {
         {
             return Some((plan.rows.clone(), false));
         }
+        if query.is_empty() && options.len() >= 256 {
+            let rows = Self::unfiltered_rows(options);
+            self.cached = Some(PreparedModelRows {
+                view, query: String::new(), rows: rows.clone(),
+            });
+            return Some((rows, true));
+        }
         let mut result = Vec::new();
         let mut group = None;
         let mut filter = CatalogFilter::new(query);
@@ -173,7 +221,7 @@ impl ModelProjection {
             if !filter.includes(&option.name, provider) {
                 continue;
             }
-            let index = index as u16; // window bounded above to 4,096
+            let index = index as u16; // window bounded by MAX_CHOICES
             if group != provider {
                 group = provider;
                 if provider.is_some() {
@@ -199,6 +247,38 @@ mod virtual_model_tests {
             value: format!("opaque-{i}"),
             group: provider.map(str::to_owned),
             description: None,
+        }
+    }
+
+    #[test]
+    fn unfiltered_plan_keeps_provider_reentry_and_original_choice_positions() {
+        for n in [255, 256, 257, 1024, 4096] {
+            let values: Vec<_> = (0..n).map(|i| choice(i, match i {
+                0..=63 | 129..=199 => Some("Повторяющаяся группа"),
+                65 | 127 | 128 | 255 | 256 => Some("Другой провайдер"),
+                _ => None,
+            })).collect();
+            let mut expected = Vec::new();
+            let mut group = None;
+            for (i, option) in values.iter().enumerate() {
+                let provider = option.group.as_deref();
+                if group != provider {
+                    group = provider;
+                    if provider.is_some() {
+                        expected.push(ModelLine::Provider(i as u16));
+                    }
+                }
+                expected.push(ModelLine::Choice(i as u16));
+            }
+            let mut plan = ModelProjection::default();
+            let (result, changed) = plan.rows((3, 7), "  ", &values).unwrap();
+            assert!(changed);
+            assert_eq!(result.as_ref(), &expected);
+            let (same, changed) = plan.rows((3, 7), "", &values).unwrap();
+            assert!(!changed && Rc::ptr_eq(&result, &same));
+            let (next, changed) = plan.rows((3, 8), "", &values).unwrap();
+            assert!(changed && !Rc::ptr_eq(&result, &next));
+            assert_eq!(next.as_ref(), &expected);
         }
     }
 
@@ -310,19 +390,26 @@ pub(crate) enum SessionGroup {
 }
 
 impl SessionGroup {
-    fn append(&mut self, index: usize) {
+    // Runs are maximal, so each later run of this project is separated
+    // from the previous one by at least one row in another group.
+    fn append_separated(&mut self, next: std::ops::Range<usize>) {
         match self {
-            Self::Contiguous(range) if index == range.end => range.end += 1,
             Self::Contiguous(range) => {
-                // Match the old vector's geometric capacity at this
-                // size instead of growing a shifted series (e.g. 9, 18…).
-                let capacity = (range.len() + 1).max(4).next_power_of_two();
+                // Match the same geometric capacity as appending each index.
+                let capacity = (range.len() + next.len()).max(4).next_power_of_two();
                 let mut indices = Vec::with_capacity(capacity);
                 indices.extend(range.clone());
-                indices.push(index);
+                indices.extend(next);
                 *self = Self::Scattered(indices);
             }
-            Self::Scattered(indices) => indices.push(index),
+            Self::Scattered(indices) if next.len() == 1 => indices.push(next.start),
+            Self::Scattered(indices) => {
+                let required = indices.len() + next.len();
+                if required > indices.capacity() {
+                    indices.reserve_exact(required.max(4).next_power_of_two() - indices.len());
+                }
+                indices.extend(next);
+            }
         }
     }
 
@@ -356,22 +443,39 @@ impl SessionRow for wire::Chat {
 // The first appearance of a project determines its header and group order.
 pub(crate) fn session_groups(chats: &[impl SessionRow]) -> Vec<SessionGroup> {
     let Some(first) = chats.first() else { return Vec::new() };
-    let end = chats.iter().take_while(|chat| chat.project() == first.project()).count();
-    let mut groups = vec![SessionGroup::Contiguous(0..end)];
+    let project = first.project();
+    let end = chats.iter().take_while(|chat| chat.project() == project).count();
+    let groups = vec![SessionGroup::Contiguous(0..end)];
     if end == chats.len() {
         return groups;
     }
 
-    let mut positions = HashMap::from([(first.project(), 0)]);
-    let mut current = (first.project(), 0);
-    for (index, chat) in chats.iter().enumerate().skip(end) {
-        if current.0 != chat.project() {
-            current = (chat.project(), *positions.entry(chat.project()).or_insert_with(|| {
-                groups.push(SessionGroup::Contiguous(index..index));
-                groups.len() - 1
-            }));
+    append_project_runs(chats, end, project, groups)
+}
+
+#[inline(never)]
+fn append_project_runs(
+    chats: &[impl SessionRow],
+    mut start: usize,
+    first_project: uuid::Uuid,
+    mut groups: Vec<SessionGroup>,
+) -> Vec<SessionGroup> {
+    let mut positions = HashMap::from([(first_project, 0)]);
+    // Keep adjacent project rows as whole ranges, even after the first
+    // group. Each run needs one lookup and one append, not one per row.
+    while let Some(chat) = chats.get(start) {
+        let project = chat.project();
+        let end = start + 1
+            + chats[start + 1..].iter().take_while(|chat| chat.project() == project).count();
+        let range = start..end;
+        match positions.entry(project) {
+            Entry::Occupied(at) => groups[*at.get()].append_separated(range),
+            Entry::Vacant(at) => {
+                at.insert(groups.len());
+                groups.push(SessionGroup::Contiguous(range));
+            }
         }
-        groups[current.1].append(index);
+        start = end;
     }
     groups
 }
@@ -418,26 +522,87 @@ impl SessionSearch {
             return SessionFilter::Fresh(CatalogFilter::new(query));
         }
         if self.query != query || self.count != chats.len() {
-            self.query.clear();
-            self.query.reserve_exact(query.len());
-            self.query.push_str(query);
-            self.count = chats.len();
-            let words = chats.len().div_ceil(64);
-            self.hits.clear();
-            self.hits.reserve_exact(words);
-            self.hits.resize(words, 0);
-            let mut search = CatalogFilter::new(query);
-            // Match in the same order as the drawer, so members of a
-            // project reuse the existing workspace-folding shortcut.
+            self.update_matches(chats, groups, query);
+        }
+        SessionFilter::Cached(&self.hits)
+    }
+
+    #[inline(never)]
+    fn update_matches(
+        &mut self,
+        chats: &[impl SessionRow],
+        groups: &[SessionGroup],
+        query: &str,
+    ) {
+        // Use the same normalized query for a refinement or a full scan.
+        let mut search = CatalogFilter::new(query);
+        let narrowed = self.count == chats.len() && !self.query.is_empty()
+            && query.starts_with(&self.query)
+            && self.narrow_matches(chats, groups, &mut search);
+
+        self.query.clear();
+        self.query.reserve_exact(query.len());
+        self.query.push_str(query);
+        if narrowed {
+            return;
+        }
+        self.count = chats.len();
+        let words = chats.len().div_ceil(64);
+        self.hits.clear();
+        self.hits.reserve_exact(words);
+        self.hits.resize(words, 0);
+        // Match in the same order as the drawer, so members of a
+        // project reuse the existing workspace-folding shortcut.
+        for index in groups.iter().flat_map(SessionGroup::indexes) {
+            let chat = &chats[index];
+            let (title, workspace) = chat.labels();
+            if search.includes(title, Some(workspace)) {
+                self.hits[index / 64] |= 1 << (index % 64);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn narrow_matches<'data>(
+        &mut self,
+        chats: &'data [impl SessionRow],
+        groups: &[SessionGroup],
+        search: &mut CatalogFilter<'data>,
+    ) -> bool {
+        let candidates = self.hits.iter().map(|word| word.count_ones() as usize).sum::<usize>();
+        if candidates > chats.len() / 4 {
+            return false;
+        }
+        // A raw prefix is not always a lowercase prefix: adding a Greek
+        // letter can change the previous word-final sigma. Narrow only
+        // when the exact matcher can prove that no old miss can reappear.
+        let prefix = if self.query.is_ascii() {
+            search.needle.as_bytes().get(..self.query.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(self.query.as_bytes()))
+        } else {
+            search.needle.starts_with(&self.query.to_lowercase())
+        };
+        if !prefix {
+            return false;
+        }
+
+        if candidates != 0 {
+            // Reuse the previous bitmap rather than retaining another
+            // query or an index. Keep the drawer's project order when
+            // checking the surviving titles and workspace labels.
             for index in groups.iter().flat_map(SessionGroup::indexes) {
-                let chat = &chats[index];
-                let (title, workspace) = chat.labels();
-                if search.includes(title, Some(workspace)) {
-                    self.hits[index / 64] |= 1 << (index % 64);
+                let word = &mut self.hits[index / 64];
+                let bit = 1_u64 << (index % 64);
+                if *word & bit == 0 {
+                    continue;
+                }
+                let (title, workspace) = chats[index].labels();
+                if !search.includes(title, Some(workspace)) {
+                    *word &= !bit;
                 }
             }
         }
-        SessionFilter::Cached(&self.hits)
+        true
     }
 }
 
@@ -458,6 +623,33 @@ impl<'data> SessionFilter<'_, 'data> {
 mod session_group_tests {
     use super::{SessionGroup, session_groups};
     use crate::wire;
+
+    #[test]
+    fn project_runs_keep_group_order_and_source_positions() {
+        let runs = [(42, 4), (2, 9), (42, 29), (13, 8), (2, 1), (42, 31)];
+        let mut chats = Vec::new();
+        for (project, len) in runs {
+            for _ in 0..len {
+                chats.push(wire::Chat {
+                    id: format!("session-{}", chats.len()),
+                    title: "Identical displayed title".into(),
+                    workspace: "Identical workspace".into(),
+                    project: uuid::Uuid::from_u128(project),
+                    running: false,
+                    pending: 0,
+                    updated_at_ms: 0,
+                });
+            }
+        }
+        let groups = session_groups(&chats);
+        let a = (0..4).chain(13..42).chain(51..82).collect::<Vec<_>>();
+        let b = (4..13).chain(50..51).collect::<Vec<_>>();
+        assert_eq!(
+            groups.iter().map(|g| g.indexes().collect::<Vec<_>>()).collect::<Vec<_>>(),
+            [a, b, (42..50).collect()],
+        );
+        assert!(matches!(groups[2], SessionGroup::Contiguous(_)));
+    }
 
     #[test]
     fn groups_use_project_identity_and_preserve_original_indexes() {
@@ -555,6 +747,40 @@ mod session_search_tests {
                 assert_eq!(found(&chats, &groups, cached), original);
             }
         }
+    }
+
+    #[test]
+    fn a_narrowed_query_keeps_positions_and_does_not_hide_greek_case_changes() {
+        let mut chats: Vec<_> = (0..100).map(|i| wire::Chat {
+            id: format!("chat-{i}"),
+            title: "Default title".into(),
+            workspace: "Default project".into(),
+            project: uuid::Uuid::from_u128((i % 4) as u128 + 1),
+            running: false,
+            pending: 0,
+            updated_at_ms: 0,
+        }).collect();
+        chats[49].title = "Zebra performance".into();
+        chats[63].title = "Zebra profile".into();
+        chats[64].workspace = "Zebra performance notes".into();
+        chats[75].title = "AΣ ending".into();
+        chats[98].title = "AΣB with another letter".into();
+        let groups = session_groups(&chats);
+        let mut search = SessionSearch::default();
+        let mut queried = |query| {
+            let mut filter = search.filter(&chats, &groups, query);
+            (0..chats.len()).filter(|&i| filter.includes(i, &chats[i])).collect::<Vec<_>>()
+        };
+
+        assert_eq!(queried("Ze"), [49, 63, 64]);
+        assert_eq!(queried("Zebra pe"), [49, 64]);
+        assert_eq!(queried("Zebra profile"), [63]);
+        assert_eq!(queried("AΣ"), [75]);
+        // Lowercasing AΣ yields a final sigma; AΣB yields an ordinary
+        // sigma. A raw string prefix cannot reuse the old positive bits.
+        assert_eq!(queried("AΣB"), [98]);
+        assert!(queried("missing").is_empty());
+        assert!(queried("missing letter").is_empty());
     }
 
     #[test]

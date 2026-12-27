@@ -448,7 +448,12 @@ impl<T: From<String>> Cache<T> {
     }
 
     pub(crate) fn answer<'a>(&mut self, source: &'a str, streaming: bool) -> AnswerProjection<'a, T> {
-        if plain_source(source) {
+        // A closing Markdown marker can follow a long prose prefix. The
+        // same classifier must reject such a final byte, so avoid walking
+        // the prefix before using the original rich/cached path.
+        let tail_markup = source.len() >= 4 * 1024
+            && PLAIN_BYTES[usize::from(source.as_bytes()[source.len() - 1])] == MARKUP;
+        if !tail_markup && plain_source(source) {
             // The renderer can build its shared text directly from the
             // message; do not allocate a temporary String and block vector.
             AnswerProjection::Plain(source)
@@ -623,16 +628,47 @@ fn plain_source(source: &str) -> bool {
 #[inline]
 fn literal_inline(source: &str) -> bool {
     let bytes = source.as_bytes();
-    source.trim() == source
-        && bytes.iter().enumerate().all(|(at, &byte)| match PLAIN_BYTES[usize::from(byte)] {
-            PROSE => true,
-            // Check the period first. Words with a w and runs of dots
-            // are common, but almost none can start a GFM autolink.
-            CONTEXTUAL if byte == 0xef => !bytes[at..].starts_with(&[0xef, 0xbb, 0xbf]),
-            CONTEXTUAL => bytes.get(at + 3) != Some(&b'.')
-                || !bytes[at..at + 3].eq_ignore_ascii_case(b"www"),
-            _ => false,
-        })
+    // An unchanged trimmed length proves the trimmed subslice is the
+    // entire source. Comparing the bytes again cannot add information.
+    source.trim().len() == source.len()
+        && if bytes.len() >= 4 * 1024 {
+            long_literal_bytes(bytes)
+        } else {
+            bytes.iter().enumerate().all(|(at, &byte)| literal_byte(bytes, at, byte))
+        }
+}
+
+#[inline]
+fn literal_byte(bytes: &[u8], at: usize, byte: u8) -> bool {
+    match PLAIN_BYTES[usize::from(byte)] {
+        PROSE => true,
+        // The period and BOM checks preserve the existing GFM guards,
+        // including lookahead which crosses a batch boundary.
+        CONTEXTUAL if byte == 0xef => !bytes[at..].starts_with(&[0xef, 0xbb, 0xbf]),
+        CONTEXTUAL => bytes.get(at + 3) != Some(&b'.')
+            || !bytes[at..at + 3].eq_ignore_ascii_case(b"www"),
+        _ => false,
+    }
+}
+
+#[inline(never)]
+fn long_literal_bytes(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let class = |byte: u8| PLAIN_BYTES[usize::from(byte)];
+    for (n, &[a, b, c, d, e, f, g, h]) in chunks.iter().enumerate() {
+        let flags = class(a) | class(b) | class(c) | class(d)
+            | class(e) | class(f) | class(g) | class(h);
+        if flags & MARKUP != 0 {
+            return false;
+        }
+        if flags & CONTEXTUAL != 0
+            && !chunks[n].iter().enumerate().all(|(i, &byte)| literal_byte(bytes, n * 8 + i, byte))
+        {
+            return false;
+        }
+    }
+    let offset = bytes.len() - tail.len();
+    tail.iter().enumerate().all(|(i, &byte)| literal_byte(bytes, offset + i, byte))
 }
 
 #[cfg(test)]
@@ -722,6 +758,109 @@ fn wrapped_plain_paragraphs(source: &str) -> Option<Vec<Block>> {
     Some(out)
 }
 
+#[inline(never)]
+fn ordinary_wrapped_prose(source: &str) -> Option<Vec<Block>> {
+    if !(512..8 * 1024).contains(&source.len())
+        || PLAIN_BYTES[source.as_bytes()[0] as usize] == MARKUP
+    {
+        return None;
+    }
+    let body = source.strip_suffix('\n').unwrap_or(source);
+    if body.len() == source.len() && !body.contains('\n') {
+        return None;
+    }
+    // New Markdown usually arrives at the end of a reply. Prove the lines
+    // from there first and leave any rich content to the full parser.
+    let mut count = 1;
+    let mut blank = true;
+    for line in body.rsplit('\n') {
+        if line.is_empty() {
+            // Keep the small live projection bounded even with many
+            // short paragraphs. Empty/consecutive lines keep the parser.
+            if blank || count == 4 {
+                return None;
+            }
+            count += 1;
+            blank = true;
+        } else if plain_source(line) {
+            blank = false;
+        } else {
+            return None;
+        }
+    }
+    if blank {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    out.extend(body.split("\n\n").map(literal_paragraph));
+    Some(out)
+}
+
+// A short, complete bold lead must not force the Markdown parser to
+// materialize an otherwise literal long answer. Keep this limited to one
+// verified lead and the same plain lines/paragraph separators used above.
+#[inline(never)]
+fn bold_lead_plain(source: &str) -> Option<Vec<Block>> {
+    const LEAD_BYTES: usize = 96;
+    let rest = source.strip_prefix("**")?;
+    let end = rest[..rest.floor_char_boundary(LEAD_BYTES.min(rest.len()))].find("**")?;
+    let label = &rest[..end];
+    if label.is_empty()
+        || label.bytes().any(|byte| {
+            byte.is_ascii_control() || matches!(byte, b'*' | b'\\' | b'[' | b']' | b'<' | b'>')
+        })
+    {
+        return None;
+    }
+    let (separator, body) = match rest[end + 2..].as_bytes() {
+        [b'\n', b'\n', ..] => (None, &rest[end + 4..]),
+        [b'\n', ..] => (Some('\n'), &rest[end + 3..]),
+        [b' ', ..] => (Some(' '), &rest[end + 3..]),
+        _ => return None,
+    };
+    let body = body.strip_suffix('\n').unwrap_or(body);
+    let paragraphs = body.split("\n\n");
+    let mut count = 0;
+    for paragraph in paragraphs.clone() {
+        if !paragraph.split('\n').all(plain_source) {
+            return None;
+        }
+        count += 1;
+    }
+
+    // The closed delimiter is followed by whitespace, just as at the end
+    // of this bounded parse. The validated literal body cannot reopen it
+    // or contribute reference definitions or block syntax.
+    let Node::Root(mut doc) = to_mdast(&source[..end + 4], &ParseOptions::gfm()).ok()? else {
+        return None;
+    };
+    if doc.children.len() != 1 {
+        return None;
+    }
+    let Node::Paragraph(paragraph) = doc.children.pop()? else { return None };
+    if !matches!(paragraph.children.as_slice(), [Node::Strong(_)]) {
+        return None;
+    }
+    let mut text = paragraph_text(paragraph.children);
+    let mut paragraphs = paragraphs;
+    if let Some(separator) = separator {
+        let first = paragraphs.next()?;
+        text.value.reserve_exact(1 + first.len());
+        text.value.push(separator);
+        text.value.push_str(first);
+    }
+    let mut out = Vec::with_capacity(count + usize::from(separator.is_none()));
+    out.push(Block::Paragraph {
+        text,
+        prefix: String::new(),
+        heading: 0,
+        quote: false,
+        depth: 0,
+    });
+    out.extend(paragraphs.map(literal_paragraph));
+    Some(out)
+}
+
 // These are independent top-level paragraphs. An alphabetical first
 // character rules out block prefixes, and there is no following line in a
 // paragraph for a heading/table delimiter. Brackets, angle syntax and
@@ -781,6 +920,75 @@ fn literal_table_cells(row: &str) -> impl Iterator<Item = &str> {
     row[1..row.len() - 1].split('|').map(|cell| cell.trim_matches(' '))
 }
 
+// After the ordinary rectangular and literal checks, handle only a few
+// rich body rows separately. Leave dense inline markup on the existing
+// bounded batch path, without allocating any staging for this plan.
+#[cold]
+#[inline(never)]
+fn sparse_rich_table(prefix: &str, body: &str, rows: usize, columns: usize) -> Option<Block> {
+    let mut rich_rows = [usize::MAX; 4];
+    let mut rich_count = 0;
+    let mut literal_bytes = 0;
+    for (index, line) in body.split_terminator('\n').enumerate() {
+        if literal_table_cells(line).all(literal_inline) {
+            literal_bytes += line.len();
+        } else {
+            *rich_rows.get_mut(rich_count)? = index;
+            rich_count += 1;
+        }
+    }
+
+    // Four wide formatted rows may be the entire table. Only reparse
+    // the header for each rich row when that skips more literal input.
+    if literal_bytes <= rich_count * prefix.len() {
+        return None;
+    }
+
+    let options = ParseOptions::gfm();
+    let parse = |source: &str, expected: usize| {
+        let Node::Root(mut root) = to_mdast(source, &options).ok()? else { return None; };
+        if root.children.len() != 1 {
+            return None;
+        }
+        let Node::Table(table) = root.children.pop()? else { return None; };
+        if table.align.len() != columns || table.children.len() != expected
+            || table.children.iter().any(|node| !matches!(node, Node::TableRow(row) if row.children.len() == columns))
+        {
+            return None;
+        }
+        Some(table)
+    };
+
+    let header = parse(prefix, 1)?;
+    let mut cells = Vec::with_capacity(rows * columns);
+    let mut row_ends = Vec::with_capacity(rows);
+    Table::append_rows(header.children, columns, &mut cells, &mut row_ends);
+    let mut rich = &rich_rows[..rich_count];
+    let mut scratch = String::new();
+    for (index, line) in body.split_inclusive('\n').enumerate() {
+        if rich.first() == Some(&index) {
+            scratch.clear();
+            scratch.push_str(prefix);
+            scratch.push_str(line);
+            let table = parse(&scratch, 2)?;
+            // Drop the synthetic header; keep the actual row interpreted by
+            // the same grammar and alignment as the original table.
+            Table::append_rows(table.children.into_iter().skip(1), columns, &mut cells, &mut row_ends);
+            rich = &rich[1..];
+        } else {
+            let line = line.strip_suffix('\n').unwrap_or(line);
+            cells.extend(literal_table_cells(line).map(str::to_owned));
+            row_ends.push(cells.len());
+        }
+    }
+    debug_assert_eq!(row_ends.len(), rows);
+    debug_assert_eq!(cells.len(), rows * columns);
+    Some(Block::Table(
+        Table { cells: cells.into_boxed_slice(), row_ends: row_ends.into_boxed_slice() },
+        header.align.into_boxed_slice(), Placement::new(0, "", false),
+    ))
+}
+
 // A standalone, rectangular GFM table has independent body rows. Parse
 // bounded batches with the same header and alignment; only the packed output
 // survives a batch. A mixed document, ragged rows or escapes need the full
@@ -833,6 +1041,11 @@ fn batched_table(source: &str) -> Option<Block> {
         }
         literal = literal && literal_table_cells(row).all(literal_inline);
         rows += 1;
+    }
+    if !literal
+        && let Some(table) = sparse_rich_table(prefix, body, rows, columns)
+    {
+        return Some(table);
     }
     let mut cells = Vec::with_capacity(rows * columns);
     let mut row_ends = Vec::with_capacity(rows);
@@ -923,7 +1136,14 @@ fn scan_fence(source: &str, from: usize) -> Option<LiteralFence> {
     let marks = fence.bytes().take_while(|&byte| byte == marker).count();
     let mut end = start;
     for line in source[start..].split_inclusive('\n') {
-        if line.bytes().any(|b| matches!(b, 0 | b'\r')) {
+        // Fence admission rejects CR and NUL through the closing line,
+        // not in later prose. Check the same bytes in bulk on long lines.
+        let invalid = if line.len() >= 48 {
+            memchr::memchr2(0, b'\r', line.as_bytes()).is_some()
+        } else {
+            line.bytes().any(|b| matches!(b, 0 | b'\r'))
+        };
+        if invalid {
             return None;
         }
         let trimmed = line.trim_start_matches([' ', '\t']);
@@ -1182,6 +1402,17 @@ fn parse_blocks(source: &str) -> Vec<Block> {
     if let Some(paragraphs) = wrapped_plain_paragraphs(source) {
         return paragraphs;
     }
+    if source.len() < 8 * 1024
+        && let Some(paragraphs) = ordinary_wrapped_prose(source)
+    {
+        return paragraphs;
+    }
+    if (8 * 1024..=96 * 1024).contains(&source.len())
+        && source.starts_with("**")
+        && let Some(paragraphs) = bold_lead_plain(source)
+    {
+        return paragraphs;
+    }
     if let Some(paragraphs) = batched_rich_paragraphs(source) {
         return paragraphs;
     }
@@ -1205,6 +1436,31 @@ fn parse_blocks(source: &str) -> Vec<Block> {
 mod tests {
     use super::*;
     #[test]
+    fn a_short_bold_lead_preserves_style_and_plain_paragraph_boundaries() {
+        let body = "Размер памяти измерен.\nThe repeated check was complete.\n\nРезультат сохранен 🧪.\nAnother plain paragraph.\n\n".repeat(115)
+            + "Проверка завершена.";
+        for head in ["**Results:**", "**В сухом остатке:**", "**Run \x60cargo\x60:**", "**Ready!**"] {
+            for separator in [" ", "\n", "\n\n"] {
+                let source = format!("{head}{separator}{body}\n");
+                let Node::Root(root) = to_mdast(&source, &ParseOptions::gfm()).unwrap()
+                    else { panic!("expected a Markdown document") };
+                let mut full = Vec::new();
+                collect_children(&mut full, root.children, 0, "", false);
+                let fast = bold_lead_plain(&source).expect("verified lead and literal body");
+                assert_eq!(format!("{fast:?}"), format!("{full:?}"));
+            }
+        }
+        for suffix in ["", "[link](https://example.test)", "\r\ncontinued", "\n  indented", "\n\n- a list", "\n---", "\tcode"] {
+            let source = if suffix.is_empty() {
+                format!("**Report:**  {body}")
+            } else {
+                format!("**Report:** {body}{suffix}")
+            };
+            assert!(bold_lead_plain(&source).is_none(), "{suffix:?}");
+        }
+    }
+
+    #[test]
     fn separate_large_fences_keep_code_bytes_and_rich_interstitial_blocks() {
         let a = "fn body<T>() {}   \n\tстрока 🦀\n".repeat(650);
         let b = "parameter = value\n  \t\n".repeat(700);
@@ -1216,6 +1472,71 @@ mod tests {
         collect_children(&mut left, expected.children, 0, "", false);
         collect_children(&mut right, actual.children, 0, "", false);
         assert_eq!(format!("{left:?}"), format!("{right:?}"));
+    }
+
+    #[test]
+    fn four_wide_rich_rows_use_the_batched_parser_instead_of_repeating_the_header() {
+        let prefix = format!("| **{}** | Label |\n| :--- | ---: |\n", "H".repeat(950));
+        let body = format!("| **x** | {} |\n", "A".repeat(8000)).repeat(4);
+        assert!(sparse_rich_table(&prefix, &body, 5, 2).is_none());
+        let source = prefix + &body;
+        let table = batched_table(&source).expect("bounded batches");
+        let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let mut expected = Vec::new();
+        collect_children(&mut expected, doc.children, 0, "", false);
+        assert_eq!(format!("{table:?}"), format!("{:?}", expected[0]));
+    }
+
+    #[test]
+    fn sparse_rich_table_rows_match_full_gfm_at_first_interior_and_last_positions() {
+        let plain = "| Data stayed unchanged | Normal | 18 minutes |\n";
+        let rich = [
+            "| **Checked** row | Extra *emphasis* | 18 minutes |\n",
+            "| One &amp; two | [Example](https://example.test) | \x60literal\x60 |\n",
+            "| ~~Old~~ text | ![local alt](https://example.test) | <https://example.test> |\n",
+            "| 未変更 | Результаты 🗒️ | [missing][reference] |\n",
+            "| A _marker | **Across? | Parsed on each row |\n",
+        ];
+        let header = "| **Result** | Stage | Elapsed |\n| :--- | ---: | :---: |\n";
+        for count in [0, 1, 4, 5] {
+            for end_line in [true, false] {
+                let mut source = header.to_owned();
+                for row in 0..900 {
+                    let rich_at = [0, 1, 387, 721, 899].iter().position(|&position| row == position);
+                    source.push_str(rich_at.filter(|&i| i < count).map_or(plain, |i| rich[i]));
+                }
+                if !end_line {
+                    source.pop();
+                }
+                let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap()
+                    else { panic!("expected GFM root") };
+                let mut expected = Vec::new();
+                collect_children(&mut expected, doc.children, 0, "", false);
+                let actual = batched_table(&source).expect("verified standalone table");
+                let [expected] = expected.as_slice() else { panic!("expected standalone table") };
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn fence_line_scan_keeps_control_byte_rejection_at_the_exact_line() {
+        for bytes in [47, 48, 49, 96] {
+            let line = "x".repeat(bytes - 1);
+            for flag in ['\r', '\0'] {
+                for offset in [0, 15, 30, bytes - 1] {
+                    let prefix = "\x60\x60\x60text\n";
+                    let bad_body = format!("{prefix}{}{flag}{}\n\x60\x60\x60\n", &line[..offset], &line[offset..]);
+                    assert!(scan_fence(&bad_body, 0).is_none());
+                    let bad_close = format!("{prefix}{line}\n\x60\x60\x60{flag}\n");
+                    assert!(scan_fence(&bad_close, 0).is_none());
+                    let after_close = format!("{prefix}{line}\n\x60\x60\x60\ntrailing {flag}");
+                    let fence = scan_fence(&after_close, 0).expect("the trailing text is outside this fence");
+                    assert_eq!(&after_close[fence.start..fence.end], line.clone() + "\n");
+                    assert_eq!(&after_close[fence.after..], format!("trailing {flag}"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1248,6 +1569,27 @@ mod tests {
             assert!(batched_flat_list(&format!("{plain}{line}\n+ Last row.")).is_none());
         }
         assert!(batched_flat_list("+ **Short** example.").is_none());
+    }
+
+    #[test]
+    fn short_wrapped_prose_keeps_blank_lines_and_rejects_rich_suffixes() {
+        let line = "This plain answer leaves soft line breaks as line breaks.";
+        let para = [line; 6].join("\n");
+        let source = format!("{para}\n\n{para}\n");
+        let blocks = ordinary_wrapped_prose(&source).unwrap();
+        assert_eq!(
+            format!("{blocks:?}"),
+            format!("{:?}", [literal_paragraph(&para), literal_paragraph(&para)]),
+        );
+        let one_line = format!("{}\n", "ordinary output. ".repeat(44).trim_end());
+        let blocks = ordinary_wrapped_prose(&one_line).unwrap();
+        assert_eq!(format!("{blocks:?}"), format!("{:?}", [literal_paragraph(one_line.trim_end())]));
+
+        for suffix in ["\n**formatted**", "\n[link](https://example.test)", "  \nfollow", "\r\nfollow"] {
+            assert!(ordinary_wrapped_prose(&(source.clone() + suffix)).is_none());
+        }
+        let many = [line; 12].join("\n\n");
+        assert!(ordinary_wrapped_prose(&many).is_none());
     }
 
     #[test]
@@ -1527,6 +1869,31 @@ mod tests {
         }
         assert!(cache.finished.iter().all(|entry| entry.source.as_ref() != source));
         assert_eq!(first.as_ptr(), second.as_ptr());
+    }
+
+    #[test]
+    fn long_answers_with_a_marked_tail_keep_exact_rich_blocks() {
+        let prefix = "The same UTF-8 answer appears on another redraw. Пример. ".repeat(160);
+        for suffix in ["**strong**", " *word*", " [label](https://example.invalid)", " plain end", " 普通文字"] {
+            let text = format!("{prefix}{suffix}");
+            let mut cache = Cache::default();
+            if plain_source(&text) {
+                assert!(matches!(cache.answer(&text, false), AnswerProjection::Plain(slice) if slice == text));
+                continue;
+            }
+            let expected = format!("{:?}", parse_blocks(&text));
+            let AnswerProjection::Blocks(Projection::Transient(actual)) = cache.answer(&text, true) else {
+                panic!("streaming markup must still use the original parser");
+            };
+            assert_eq!(format!("{actual:?}"), expected);
+            let AnswerProjection::Blocks(Projection::Retained(first)) = cache.answer(&text, false) else {
+                panic!("settled rich reply should fit the cache");
+            };
+            let AnswerProjection::Blocks(Projection::Retained(redraw)) = cache.answer(&text, false) else {
+                panic!("settled rich redraw should still hit");
+            };
+            assert!(Arc::ptr_eq(&first, &redraw));
+        }
     }
 
     #[test]
@@ -2001,6 +2368,22 @@ mod live_prose_tests {
             for streaming in [true, false] {
                 let AnswerProjection::Plain(borrowed) = cache.answer(&source, streaming) else { panic!() };
                 assert_eq!(borrowed.as_ptr(), source.as_ptr());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn long_literal_batches_preserve_scalar_lookahead_at_every_seam() {
+    for len in [4089, 4095, 4096, 4108, 8200] {
+        for shift in 0..8 {
+            for text in ["wWw.", "Wwwx", "\u{feff}", "\u{ef41}", "я💡", " ", "\n", "**", "qq"] {
+                let source = format!("{}{text}{}", "q".repeat(len + shift), "z".repeat(13 - shift));
+                let bytes = source.as_bytes();
+                let exact = source.trim() == source && bytes.iter().enumerate()
+                    .all(|(at, &byte)| literal_byte(bytes, at, byte));
+                assert_eq!(literal_inline(&source), exact, "{len} {shift} {text:?}");
             }
         }
     }
