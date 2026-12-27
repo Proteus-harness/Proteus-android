@@ -861,6 +861,76 @@ fn bold_lead_plain(source: &str) -> Option<Vec<Block>> {
     Some(out)
 }
 
+// A contiguous, explicitly marked quote with only literal lines has
+// the same paragraphs and soft breaks as top-level literal prose.
+// Leave lazy continuation, nesting, rich blocks and ambiguous breaks
+// to the complete parser; do not allocate until all lines are known.
+#[inline(never)]
+fn literal_quoted_paragraphs(source: &str) -> Option<Vec<Block>> {
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    // A late link, nested quote or unquoted continuation often ends an
+    // otherwise literal block. Reject it before scanning all older lines.
+    let tail = source.len().saturating_sub(1024);
+    if let Some(lf) = memchr::memchr(b'\n', &source.as_bytes()[tail..]) {
+        let mut lines = source[tail + lf + 1..].split('\n');
+        let literal = |line: &str| line.strip_prefix("> ").is_some_and(plain_source);
+        if !lines.next_back().is_some_and(literal)
+            || !lines.all(|line| matches!(line, ">" | "> ") || literal(line))
+        {
+            return None;
+        }
+    }
+    let lines = source.strip_prefix('>')?.split("\n>");
+    let blank = |line: &str| matches!(line, "" | " ");
+    let mut count = 0;
+    let mut between = true;
+    for line in lines.clone() {
+        if blank(line) {
+            if between {
+                return None;
+            }
+            between = true;
+        } else if line.strip_prefix(' ').is_some_and(plain_source) {
+            if between {
+                count += 1;
+                between = false;
+            }
+        } else {
+            return None;
+        }
+    }
+    if between {
+        return None;
+    }
+
+    let mut blocks = Vec::with_capacity(count);
+    let mut lines = lines;
+    for _ in 0..count {
+        let group = lines.clone();
+        // Strip one ASCII space per line, then restore one LF between
+        // lines: the exact joined size is one less than the raw sum.
+        let bytes = lines.by_ref()
+            .take_while(|line| !blank(line))
+            .map(str::len)
+            .sum::<usize>() - 1;
+        let mut value = String::with_capacity(bytes);
+        for (i, line) in group.take_while(|line| !blank(line)).enumerate() {
+            if i != 0 {
+                value.push('\n');
+            }
+            value.push_str(&line[1..]);
+        }
+        blocks.push(Block::Paragraph {
+            text: Text { value, ..Text::default() },
+            prefix: String::new(),
+            heading: 0,
+            quote: true,
+            depth: 0,
+        });
+    }
+    Some(blocks)
+}
+
 // These are independent top-level paragraphs. An alphabetical first
 // character rules out block prefixes, and there is no following line in a
 // paragraph for a heading/table delimiter. Brackets, angle syntax and
@@ -1389,7 +1459,214 @@ fn batched_flat_list(source: &str) -> Option<Vec<Block>> {
     (out.len() == count).then_some(out)
 }
 
+// A complete, unindented ATX heading occupies one physical line. Bound
+// its standalone parse; a verified literal body cannot add definitions
+// or any other document-wide syntax that changes the heading's meaning.
+fn small_atx_heading(part: &str) -> Option<(u8, &str)> {
+    if part.len() > 160 || memchr::memchr3(b'\r', b'\n', 0, part.as_bytes()).is_some() {
+        return None;
+    }
+    let text = part.trim_start_matches('#');
+    let heading = part.len() - text.len();
+    if !(1..=6).contains(&heading) {
+        return None;
+    }
+    Some((heading as u8, text.strip_prefix(' ')?))
+}
+
+#[inline(never)]
+fn literal_heading_sections(source: &str) -> Option<Vec<Block>> {
+    const MAX_HEADINGS: usize = 16;
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    let parts = source.split("\n\n");
+    small_atx_heading(parts.clone().next()?)?;
+
+    // For a late link, code fence or hard break, don't scan all the
+    // already-verified-looking prose before taking the complete parser.
+    let tail = &source.as_bytes()[source.len().saturating_sub(1024)..];
+    if let Some(lf) = memchr::memchr(b'\n', tail) {
+        let offset = source.len() - tail.len() + lf + 1;
+        if !source[offset..].split('\n').all(|line| {
+            line.is_empty() || plain_source(line) || small_atx_heading(line).is_some()
+        }) {
+            return None;
+        }
+    } else if !long_literal_bytes(tail) {
+        return None;
+    }
+
+    let mut headings = 0;
+    let mut count = 0;
+    let mut rich = 0_u16;
+    let mut rich_bytes = 0;
+    for part in parts.clone() {
+        if part.starts_with('#') {
+            let (_, title) = small_atx_heading(part)?;
+            if headings == MAX_HEADINGS {
+                return None;
+            }
+            if title.is_empty() || !literal_inline(title) {
+                rich |= 1 << headings;
+                rich_bytes += part.len() + 2;
+            }
+            headings += 1;
+        } else if !part.split('\n').all(plain_source) {
+            return None;
+        }
+        count += 1;
+    }
+    if headings == count {
+        return None;
+    }
+
+    // At most 16 bounded headings need GFM. Parse them together so a
+    // document with many rich headings still initializes the parser once.
+    // Literal prose and the other headings cannot contribute references.
+    let mut parsed = if rich == 0 {
+        Vec::new().into_iter()
+    } else {
+        let mut outline = String::with_capacity(rich_bytes);
+        for (i, heading) in parts.clone().filter(|part| part.starts_with('#')).enumerate() {
+            if rich & (1 << i) != 0 {
+                outline.push_str(heading);
+                outline.push_str("\n\n");
+            }
+        }
+        let Node::Root(doc) = to_mdast(&outline, &ParseOptions::gfm()).ok()? else {
+            return None;
+        };
+        if doc.children.len() != rich.count_ones() as usize
+            || !doc.children.iter().all(|node| matches!(node, Node::Heading(_)))
+        {
+            return None;
+        }
+        doc.children.into_iter()
+    };
+
+    let mut out = Vec::with_capacity(count);
+    let mut i = 0;
+    for part in parts {
+        if let Some((heading, title)) = small_atx_heading(part) {
+            if rich & (1 << i) == 0 {
+                out.push(Block::Paragraph {
+                    text: Text { value: title.to_owned(), ..Text::default() },
+                    prefix: String::new(), heading, quote: false, depth: 0,
+                });
+            } else {
+                collect(&mut out, parsed.next()?, 0, "", false);
+            }
+            i += 1;
+        } else {
+            out.push(literal_paragraph(part));
+        }
+    }
+    if out.len() < count {
+        // A syntactically valid heading can render no text (for example
+        // an image with empty alt text). Do not retain its unused slot.
+        out.shrink_to_fit();
+    }
+    Some(out)
+}
+
+// With an explicit marker followed by exactly one space, a child bullet
+// starts two spaces deeper. Do not infer continuations, lazy paragraphs,
+// uneven indentation, alternate markers or rich inline syntax.
+#[inline(never)]
+fn literal_nested_list(source: &str) -> Option<Vec<Block>> {
+    if !(8 * 1024..=96 * 1024).contains(&source.len())
+        || !matches!(source.as_bytes(), [b'-' | b'+' | b'*', b' ', ..])
+    {
+        return None;
+    }
+    let marker = &source[..2];
+    // Only try a bounded outline when a child begins near the top.
+    // Existing flat lists and unrelated rich documents keep their paths.
+    let head = &source.as_bytes()[..source.len().min(1024)];
+    let child = [b' ', b' ', marker.as_bytes()[0], b' '];
+    if !memchr::memchr_iter(b'\n', head).take(8)
+        .any(|end| head[end + 1..].starts_with(&child))
+    {
+        return None;
+    }
+
+    fn row<'a>(line: &'a str, marker: &str) -> Option<(usize, &'a str, &'static str)> {
+        let indent = match line.as_bytes() {
+            [b' ', b' ', b' ', b' ', b' ', b' ', ..] => 6,
+            [b' ', b' ', b' ', b' ', ..] => 4,
+            [b' ', b' ', ..] => 2,
+            _ => 0,
+        };
+        let text = line[indent..].strip_prefix(marker)?;
+        let (text, prefix) = match text.as_bytes() {
+            [b'[', b' ', b']', b' ', ..] => (&text[4..], UNCHECKED),
+            [b'[', b'x' | b'X', b']', b' ', ..] => (&text[4..], CHECKED),
+            _ => (text, BULLET),
+        };
+        Some((indent / 2, text, prefix))
+    }
+
+    let body = source.strip_suffix('\n').unwrap_or(source);
+    let mut lines = body.split('\n');
+    let (last, tail, _) = row(lines.next_back()?, marker)?;
+    if !plain_source(tail) {
+        return None;
+    }
+    let mut count = 0;
+    let mut depth = 0;
+    let mut nested = last != 0;
+    for line in lines {
+        let (next, text, _) = row(line, marker)?;
+        if next > depth + usize::from(count != 0) || !plain_source(text) {
+            return None;
+        }
+        nested |= next != 0;
+        count += 1;
+        depth = next;
+    }
+    if !nested || count == 0 || last > depth + 1 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(count + 1);
+    for line in body.split('\n') {
+        let (depth, text, prefix) = row(line, marker).expect("checked nested list item");
+        out.push(Block::Paragraph {
+            text: Text { value: text.to_owned(), ..Text::default() },
+            prefix: prefix.into(),
+            heading: 0,
+            quote: false,
+            depth: depth + 1,
+        });
+    }
+    Some(out)
+}
+
 fn parse_blocks(source: &str) -> Vec<Block> {
+    if source.starts_with("> ")
+        && (8 * 1024..=96 * 1024).contains(&source.len())
+        && let Some(paragraphs) = literal_quoted_paragraphs(source)
+    {
+        return paragraphs;
+    }
+    if source.starts_with('#')
+        && (8 * 1024..=96 * 1024).contains(&source.len())
+        && let Some(sections) = literal_heading_sections(source)
+    {
+        return sections;
+    }
+    if matches!(source.as_bytes(), [b'-' | b'+' | b'*', b' ', ..])
+        && (8 * 1024..=96 * 1024).contains(&source.len())
+        && let Some(items) = literal_nested_list(source)
+    {
+        return items;
+    }
+    parse_regular_blocks(source)
+}
+
+// Keep the established projections and the full parser on the same path
+// for all other documents.
+#[inline(never)]
+fn parse_regular_blocks(source: &str) -> Vec<Block> {
     if let Some(paragraphs) = plain_paragraphs(source) {
         return paragraphs;
     }
@@ -1435,6 +1712,69 @@ fn parse_blocks(source: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_nested_bullets_preserve_order_depth_and_task_markers() {
+        let source = "- Outline begins with its own visible paragraph.\n  - [x] Первый пункт готов.\n    - Deepest checked item remains a separate row.\n  - [ ] Review the remaining result.\n".repeat(110);
+        let direct = literal_nested_list(&source).expect("literal outline");
+        let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else {
+            panic!("expected a document");
+        };
+        let mut full = Vec::new();
+        collect_children(&mut full, doc.children, 0, "", false);
+        assert_eq!(format!("{direct:?}"), format!("{full:?}"));
+        assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{full:?}"));
+        assert!(literal_nested_list(&format!("{source}  - [link]")).is_none());
+        assert!(literal_nested_list(&source.replacen("\n  -", "\n   -", 1)).is_none());
+    }
+    #[test]
+    fn wide_heading_sections_keep_exact_styles_and_plain_soft_breaks() {
+        let intro = "Keep each displayed byte. Keep every literal line. 🧪\n".repeat(255);
+        let text = format!(
+            "# Summary ##\n\n{intro}\n## **Проверка** with [a label](https://example.test)\n\nEnd of the section."
+        );
+        assert!(literal_heading_sections(&text).is_some());
+        let mut expected = vec![];
+        let Node::Root(doc) = to_mdast(&text, &ParseOptions::gfm()).unwrap() else { panic!() };
+        collect_children(&mut expected, doc.children, 0, "", false);
+        assert_eq!(format!("{:?}", parse_blocks(&text)), format!("{expected:?}"));
+        for suffix in ["\n[ref]: https://example.test", "\n### Nested with no blank line", "  \nhard break"] {
+            assert!(literal_heading_sections(&format!("{text}{suffix}")).is_none());
+        }
+    }
+
+    #[test]
+    fn empty_heading_display_does_not_retain_extra_slots() {
+        let text = format!(
+            "{}{}",
+            "# ![](https://example.test)\n\n".repeat(16),
+            "Literal notes. ".repeat(1024).trim_end()
+        );
+        let sections = literal_heading_sections(&text).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections.capacity(), 1);
+        let mut expected = vec![];
+        let Node::Root(doc) = to_mdast(&text, &ParseOptions::gfm()).unwrap() else { panic!() };
+        collect_children(&mut expected, doc.children, 0, "", false);
+        assert_eq!(format!("{sections:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn explicit_literal_quote_preserves_its_soft_lines_and_paragraphs() {
+        for (empty, end) in [(">", ""), ("> ", "\n")] {
+            let doc = format!("> Первый абзац. 🧪\n> Сохраняем перенос.\n{empty}\n> Second paragraph.{end}");
+            let Node::Root(root) = to_mdast(&doc, &ParseOptions::gfm()).unwrap()
+                else { panic!("expected a Markdown document") };
+            let mut full = Vec::new();
+            collect_children(&mut full, root.children, 0, "", false);
+            let fast = literal_quoted_paragraphs(&doc).expect("explicit literal quote");
+            assert_eq!(format!("{fast:?}"), format!("{full:?}"));
+        }
+        for doc in ["> > nested", "> first\nlazy line", "> link [name](path)", "> first  \n> second",
+                    "> first\r\n> second", "> first\n>\n>\n> next", "> first\n>", ">  indented"] {
+            assert!(literal_quoted_paragraphs(doc).is_none(), "{doc:?}");
+        }
+    }
+
     #[test]
     fn a_short_bold_lead_preserves_style_and_plain_paragraph_boundaries() {
         let body = "Размер памяти измерен.\nThe repeated check was complete.\n\nРезультат сохранен 🧪.\nAnother plain paragraph.\n\n".repeat(115)

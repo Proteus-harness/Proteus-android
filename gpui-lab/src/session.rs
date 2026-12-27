@@ -448,29 +448,28 @@ impl Thread {
         } else {
             0
         };
-        let messages = std::mem::take(&mut state.messages);
+        let mut messages = std::mem::take(&mut state.messages);
         // Both markers belong to this live snapshot. Keep the activity
         // marker relative to the live tail so prepending history or
         // returning to live never needs to adjust it.
-        let mut live_turn = None;
-        self.last_active_offset = None;
-        for (offset, row) in messages.iter().enumerate().rev() {
-            if live_turn.is_none() && row.turn.is_some() {
-                live_turn = Some(offset);
-            }
-            if self.last_active_offset.is_none() && !row.id.starts_with("queued-") {
-                self.last_active_offset = Some(offset);
-            }
-            if live_turn.is_some() && self.last_active_offset.is_some() {
-                break;
-            }
-        }
+        let (live_turn, last_active) = self.live_snapshot_markers(&messages, stable_live);
+        self.last_active_offset = last_active;
         if keep {
             // Replacing a missing live footer must not scan old pages.
             self.last_turn_index = live_turn.map(|at| self.start + at).or(self.last_archived_turn);
-            self.rows.truncate(self.start);
-            self.reserve_rows(messages.len());
-            self.rows.extend(messages);
+            if stable_live >= 32 && messages.len() - stable_live <= 8
+                && messages.len() <= self.rows.capacity() - self.start
+            {
+                // The same measured live prefix can stay in the deque.
+                // Drop the duplicate records from this snapshot instead
+                // of moving them all back across the archive seam.
+                self.rows.truncate(self.start + stable_live);
+                self.rows.extend(messages.drain(stable_live..));
+            } else {
+                self.rows.truncate(self.start);
+                self.reserve_rows(messages.len());
+                self.rows.extend(messages);
+            }
             // An unusual backwards window can retire most of a long
             // history without changing its watch. Release that buffer,
             // but keep normal tail updates and small rewinds allocation-free.
@@ -519,6 +518,21 @@ impl Thread {
         self.tail = state;
         SnapshotChange { same_request, stable_rows: stable_archive + stable_live }
     }
+    fn live_snapshot_markers(
+        &self, messages: &[Message], stable: usize,
+    ) -> (Option<usize>, Option<usize>) {
+        // A long verified prefix belongs to the same live window. If
+        // its last footer is known (including absence), don't search
+        // through all those tool rows again on each trailing token.
+        if stable >= 32 && messages.len() - stable <= 8 {
+            let turn = self.last_turn_index.and_then(|index| index.checked_sub(self.start));
+            if turn.is_none_or(|offset| offset < stable) {
+                return suffix_live_markers(messages, stable, turn, self.last_active_offset);
+            }
+        }
+        scan_live_markers(messages)
+    }
+
     #[inline(never)]
     fn archive_accepts_suffix(&mut self, messages: &[Message], shared: usize) -> bool {
         // Exactly matching live rows already belonged to this archive.
@@ -820,15 +834,35 @@ impl Thread {
                 index.extend(page.messages.iter().map(|row| hash.hash_one(row.id.as_str())));
             }
         }
-        for mut row in page.messages.into_iter().rev() {
-            // History can render inline text, never a live detail handle.
-            if let Some(layout) = &mut row.tool_layout {
-                layout.watch = None;
+        if (16..=Self::PREHASHED_PAGE_ROWS).contains(&count) && count <= self.rows.len() {
+            self.prepend_display_page(page.messages);
+        } else {
+            for mut row in page.messages.into_iter().rev() {
+                // History can render inline text, never a live detail handle.
+                if let Some(layout) = &mut row.tool_layout {
+                    layout.watch = None;
+                }
+                self.rows.push_front(row);
             }
-            self.rows.push_front(row);
         }
         true
     }
+
+    #[inline(never)]
+    fn prepend_display_page(&mut self, mut messages: Vec<Message>) {
+        for row in &mut messages {
+            if let Some(layout) = &mut row.tool_layout {
+                layout.watch = None;
+            }
+        }
+        // Capacity is already reserved, and the new suffix is no larger
+        // than the existing deque. Bulk-copy that suffix, then rotate only
+        // those new rows to the front; the older backing storage stays put.
+        let count = messages.len();
+        self.rows.extend(messages);
+        self.rows.rotate_right(count);
+    }
+
     pub fn move_answer_draft(&mut self, from: usize, to: usize, draft: &mut Draft) {
         let Some(Prompt::Input { questions, .. }) = self.tail.requests.first() else {
             return;
@@ -1490,6 +1524,42 @@ impl Thread {
     }
 }
 
+fn scan_live_markers(messages: &[Message]) -> (Option<usize>, Option<usize>) {
+    let mut live_turn = None;
+    let mut last_active = None;
+    for (offset, row) in messages.iter().enumerate().rev() {
+        if live_turn.is_none() && row.turn.is_some() {
+            live_turn = Some(offset);
+        }
+        if last_active.is_none() && !row.id.starts_with("queued-") {
+            last_active = Some(offset);
+        }
+        if live_turn.is_some() && last_active.is_some() {
+            break;
+        }
+    }
+    (live_turn, last_active)
+}
+
+#[inline(never)]
+fn suffix_live_markers(
+    messages: &[Message], stable: usize, turn: Option<usize>, active: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    let (live_turn, last_active) = scan_live_markers(&messages[stable..]);
+    let live_turn = live_turn.map(|offset| stable + offset);
+    let last_active = last_active.map(|offset| stable + offset);
+    let last_active = last_active.or_else(|| {
+        if active.is_none_or(|offset| offset < stable) {
+            active
+        } else {
+            // A once-active row can become queued in the changed tail.
+            // Only then is the prior active marker no longer a proof.
+            messages[..stable].iter().rposition(|row| !row.id.starts_with("queued-"))
+        }
+    });
+    (live_turn.or(turn), last_active)
+}
+
 fn has_answer_text(row: &Message) -> bool {
     matches!(row.role, Role::Assistant) && !row.text.is_empty()
 }
@@ -1851,6 +1921,27 @@ mod tests {
         assert_eq!(thread.replace(snapshot.clone()).stable_rows, 71);
         snapshot.messages.swap(95, 96);
         assert_eq!(thread.replace(snapshot).stable_rows, 95);
+    }
+
+    #[test]
+    fn reading_keeps_the_measured_live_prefix_and_replaces_only_the_new_tail() {
+        let mut thread = Thread::default();
+        let mut snapshot = page(301);
+        thread.replace(snapshot.clone());
+        for at in [201, 101, 1] {
+            assert!(thread.prepend(cursor(at + 100), ordinary_page(at)));
+        }
+        let live = thread.start;
+        let cap = thread.rows.capacity();
+        let original = thread.rows[live].text.as_ptr();
+        snapshot.messages[99].text.push_str(" дальше");
+        let incoming = snapshot.messages[99].text.as_ptr();
+        assert_eq!(thread.replace(snapshot).stable_rows, live + 99);
+        assert_eq!(thread.rows[live].text.as_ptr(), original);
+        assert_eq!(thread.rows[live + 99].text.as_ptr(), incoming);
+        assert_eq!(thread.rows[live + 99].text, "shell дальше");
+        assert_eq!(thread.rows.capacity(), cap);
+        assert_eq!(thread.previous(), Some(cursor(1)));
     }
 
     #[test]
@@ -2510,6 +2601,26 @@ mod tests {
     }
 
     #[test]
+    fn bulk_prepend_keeps_live_rows_in_place_and_retires_historical_handles() {
+        let mut thread = Thread::default();
+        thread.replace(page(201));
+        thread.reserve_rows(100);
+        let before = &thread.rows[0] as *const Message;
+        let capacity = thread.rows.capacity();
+        let mut page = ordinary_page(101);
+        for row in &mut page.messages {
+            row.tool_layout.as_mut().unwrap().watch = Some(Uuid::from_u128(9));
+        }
+        assert!(thread.prepend(cursor(201), page));
+        assert!(std::ptr::eq(&thread.rows[100], before));
+        assert_eq!(thread.rows.capacity(), capacity);
+        assert_eq!(thread.rows[0].id, "row-101");
+        assert_eq!(thread.rows[99].id, "row-200");
+        assert!(thread.rows.range(..100).all(|r| tool_watch(r).is_none()));
+        assert_eq!(thread.previous(), Some(cursor(101)));
+    }
+
+    #[test]
     fn warm_prepend_indexes_accepted_rows_before_next_duplicate_check() {
         let mut thread = Thread::default();
         thread.replace(page(1001));
@@ -2529,6 +2640,51 @@ mod tests {
         index.insert(index.hasher().hash_one("row-105"));
         assert!(thread.prepend(cursor(201), ordinary_page(101)));
         assert_eq!(thread.rows[0].id, "row-101");
+    }
+
+    #[test]
+    fn reused_live_markers_do_not_promote_archived_or_replaced_footers() {
+        let mut thread = Thread::default();
+        let mut live = page(201);
+        for i in 97..100 {
+            live.messages[i].id = format!("queued-{i}");
+        }
+        let turn = |name: &str| TurnInfo {
+            input_tokens: None, cached_input_tokens: None, output_tokens: None,
+            tps: None, model: name.into(),
+        };
+        thread.replace(live.clone());
+        let mut archived = ordinary_page(101);
+        archived.messages[80].turn = Some(turn("archived"));
+        assert!(thread.prepend(cursor(201), archived));
+        assert_eq!(thread.start, 100);
+
+        // An archived footer is not part of the previously known live
+        // prefix. Advancing only the final queued row leaves it archived.
+        live.messages[99].text.push('a');
+        assert_eq!(thread.replace(live.clone()).stable_rows, 199);
+        assert_eq!(thread.last_turn().unwrap().model, "archived");
+        assert_eq!(thread.last_active_offset, Some(96));
+
+        // A fresh footer and active row in the mutable tail take over.
+        live.messages[99].id = "row-300".into();
+        live.messages[99].turn = Some(turn("live"));
+        assert_eq!(thread.replace(live.clone()).stable_rows, 199);
+        assert_eq!(thread.last_turn().unwrap().model, "live");
+        assert_eq!(thread.last_active_offset, Some(99));
+
+        // Retiring that footer and active row removes the old proof.
+        live.messages[99].id = "queued-99".into();
+        live.messages[99].turn = None;
+        assert_eq!(thread.replace(live.clone()).stable_rows, 199);
+        assert_eq!(thread.last_turn().unwrap().model, "archived");
+        assert_eq!(thread.last_active_offset, Some(96));
+
+        assert!(thread.release_reading());
+        live.messages[99].text.push('b');
+        assert_eq!(thread.replace(live).stable_rows, 99);
+        assert!(thread.last_turn().is_none());
+        assert_eq!(thread.last_active_offset, Some(96));
     }
 
     #[test]

@@ -138,6 +138,9 @@ fn expanded_with_cr(source: &str, first_cr: usize) -> Cow<'_, str> {
     // Bare CR from terminal progress is preserved by the formatter.
     // CRLF in a trimmed suffix also needs no copy; count all original
     // lines so trailing whitespace never changes the clipping decision.
+    if source.len() >= 4096 {
+        return normalize_crlf_block(source);
+    }
     // For clipped output don't decode a long invisible whitespace tail.
     if line_count(source) > FULL_LINES {
         return Cow::Owned(format::clip_block(source, FULL_LINES, FULL_CHARS));
@@ -149,6 +152,53 @@ fn expanded_with_cr(source: &str, first_cr: usize) -> Cow<'_, str> {
     } else {
         Cow::Owned(format::clip_block(source, FULL_LINES, FULL_CHARS))
     }
+}
+
+#[inline(never)]
+fn normalize_crlf_block(source: &str) -> Cow<'_, str> {
+    // The caller checked the raw byte cap (40,000). Record the CRs
+    // that belong to visible newlines while locating the line limit.
+    const _: () = assert!(FULL_CHARS <= u16::MAX as usize);
+    let mut crs = [0_u16; FULL_LINES];
+    let mut count = 0;
+    let mut shown = 0;
+    let mut lines = 0;
+    let bytes = source.as_bytes();
+    for lf in memchr::memchr_iter(b'\n', bytes).take(FULL_LINES) {
+        shown = lf + 1;
+        lines += 1;
+        if lf > 0 && bytes[lf - 1] == b'\r' {
+            crs[count] = (lf - 1) as u16;
+            count += 1;
+        }
+    }
+
+    // If not clipped, the shared formatter removes trailing whitespace.
+    // Normalizing CRLF cannot change which non-whitespace byte ends it.
+    let (visible, marker) = if lines == FULL_LINES && shown < source.len() {
+        let (prefix, tail) = source.split_at(shown);
+        (prefix, format::clip_block_counting(tail, 0, 0, |_| line_count(tail) - 1))
+    } else {
+        // Never trim an invisible tail: a clipped prefix keeps all its whitespace.
+        (source.trim_end(), String::new())
+    };
+
+    // Copy the normalized text once, with exact capacity even when
+    // nearly every visible byte is a CR or LF.
+    let crs = &crs[..count];
+    let kept = crs.partition_point(|&cr| usize::from(cr) < visible.len());
+    if kept == 0 && marker.is_empty() {
+        return Cow::Borrowed(visible);
+    }
+    let mut out = String::with_capacity(visible.len() - kept + marker.len());
+    let mut start = 0;
+    for cr in crs[..kept].iter().copied().map(usize::from) {
+        out.push_str(&visible[start..cr]);
+        start = cr + 1;
+    }
+    out.push_str(&visible[start..]);
+    out.push_str(&marker);
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -273,6 +323,29 @@ mod tests {
         let source = "step completed\n".repeat(FULL_LINES) + "Ещё строк: 1";
         let t = ToolText::new(source);
         assert!(Arc::ptr_eq(&t.original(), &t.expanded()));
+    }
+
+    #[test]
+    fn wide_windows_output_preserves_clipping_and_mixed_terminal_line_endings() {
+        for endings in ["\r\n", "\n", "\r\r\n", " progress\rstep\n"] {
+            for count in [3, 71, 399, 400, 401, 550] {
+                for tail in ["", " \u{2003}\r\n", "more", "\r\n\n🦀"] {
+                    let line = format!("шаг{endings}");
+                    let text = format!("initial 🦀\r\n{}{tail}", line.repeat(count));
+                    assert_eq!(
+                        expanded(&text),
+                        format::clip_block(&text, FULL_LINES, FULL_CHARS)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_bare_cr_and_invisible_crlf_keep_the_borrowed_text() {
+        let progress = "compiling dependencies\r".repeat(300) + "done";
+        let source = format!("{progress}\r\n\u{2003}  ");
+        assert!(matches!(expanded(&source), Cow::Borrowed(text) if text == progress));
     }
 
     #[test]

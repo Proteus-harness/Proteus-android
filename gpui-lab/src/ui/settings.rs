@@ -195,6 +195,11 @@ impl Chat {
                 let Some((_, target)) = self.reorder.as_mut() else {
                     return false;
                 };
+                if *target == at {
+                    // The slot still looks the same. Keep the long press
+                    // claimed without invalidating the chat view again.
+                    return true;
+                }
                 *target = at;
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
@@ -613,6 +618,13 @@ impl Chat {
         }
         match phase {
             TouchPhase::Cancelled => self.slider = None,
+            TouchPhase::Moved
+                if self.slider.is_some_and(|(_, old, started)| old == n && started == view) =>
+            {
+                // This move already owns the slider. Keep it claimed
+                // without invalidating the unchanged preview.
+                return true;
+            }
             TouchPhase::Moved | TouchPhase::Started => self.slider = Some((key, n, view)),
             TouchPhase::Ended => {
                 self.slider = None;

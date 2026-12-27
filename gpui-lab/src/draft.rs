@@ -70,6 +70,9 @@ fn utf16_len_words(text: &str) -> usize {
 }
 
 const SKIP_UTF8_BYTES: usize = 512;
+// The initial skip needs enough distance to amortize entering the block
+// counter; a smaller remainder can still be skipped once there.
+const MIN_SKIP_UTF8_UNITS: usize = 256;
 
 #[inline(never)]
 fn skip_utf8_blocks(
@@ -80,6 +83,19 @@ fn skip_utf8_blocks(
     // it (including a position inside a surrogate pair).
     while target.saturating_sub(units) >= SKIP_UTF8_BYTES && byte < text.len() {
         let end = text.floor_char_boundary((byte + SKIP_UTF8_BYTES).min(text.len()));
+        units += utf16_len(&text[byte..end]);
+        byte = end;
+    }
+    // A far caret can still leave hundreds of units for the scalar walk.
+    // Below the full block size, the remaining unit count itself bounds a
+    // smaller byte block. Keep the scalar walk for actual rounding.
+    const TAIL_BYTES: usize = 96;
+    while text.len() - byte >= TAIL_BYTES {
+        let remaining = target.saturating_sub(units);
+        if remaining < TAIL_BYTES {
+            break;
+        }
+        let end = text.floor_char_boundary(byte.saturating_add(remaining).min(text.len()));
         units += utf16_len(&text[byte..end]);
         byte = end;
     }
@@ -118,7 +134,7 @@ fn from_utf16_ranges(
     if stop - units.start >= WIDE && text.len() - prefix >= WIDE {
         return wide_utf16_range(text, prefix, units.start..stop, cover_start);
     }
-    let (scan_start, mut offset) = if units.start.saturating_sub(prefix) >= SKIP_UTF8_BYTES {
+    let (scan_start, mut offset) = if units.start.saturating_sub(prefix) >= MIN_SKIP_UTF8_UNITS {
         skip_utf8_blocks(text, prefix, prefix, units.start)
     } else {
         (prefix, prefix)
@@ -159,7 +175,7 @@ fn wide_utf16_range(
     text: &str, prefix: usize, target: Range<usize>, cover_start: bool,
 ) -> (Range<usize>, Range<usize>) {
     let start = (target.start < prefix).then_some(target.start);
-    let (byte, offset) = if target.start.saturating_sub(prefix) >= SKIP_UTF8_BYTES {
+    let (byte, offset) = if target.start.saturating_sub(prefix) >= MIN_SKIP_UTF8_UNITS {
         skip_utf8_blocks(text, prefix, prefix, target.start)
     } else {
         (prefix, prefix)
@@ -187,6 +203,33 @@ fn from_utf16(text: &str, units: Range<usize>, editing: bool) -> Range<usize> {
 // them. CR/LF, controls and any Unicode edge keep Unicode segmentation.
 fn plain_grapheme_byte(byte: u8) -> bool {
     (b' '..=b'~').contains(&byte)
+}
+
+const LARGE_REPLACEMENT: usize = 16 * 1024;
+
+#[cold]
+#[inline(never)]
+fn overwrite_large_draft(text: &mut String, replacing: &Range<usize>, new: &str) -> bool {
+    if replacing.start != 0 || replacing.end != text.len() {
+        return false;
+    }
+    let old = text.capacity();
+    if new.len() <= old {
+        text.clear();
+    } else {
+        let Some(capacity) = old.checked_mul(2).filter(|&n| n <= isize::MAX as usize) else {
+            return false;
+        };
+        if old < LARGE_REPLACEMENT || new.len() - old > old / 2 {
+            return false;
+        }
+        // Keep the same geometric reserve as replace_range for later
+        // typing, but don't move the old buffer before overwriting it.
+        *text = String::new();
+        text.reserve_exact(capacity);
+    }
+    text.push_str(new);
+    true
 }
 
 impl Draft {
@@ -240,7 +283,9 @@ impl Draft {
         let end = start + new.len();
         if &self.text[replace.clone()] != new {
             let shortened = new.len() < replace.len();
-            self.text.replace_range(replace, new);
+            if new.len() < LARGE_REPLACEMENT || !overwrite_large_draft(&mut self.text, &replace, new) {
+                self.text.replace_range(replace, new);
+            }
             self.text_revision = self.text_revision.wrapping_add(1);
             // A deleted large paste must not leave megabytes behind in
             // this or a parked composer. Keep slack for ordinary typing.
@@ -501,6 +546,41 @@ fn space_delimited_ascii_word(bytes: &[u8], at: usize) -> Option<Range<usize>> {
     Some(start..end)
 }
 
+// Basic Han uses a three-byte UTF-8 scalar starting E4..E9. A touch
+// index can also point at its continuation byte.
+fn possible_han_byte(byte: u8) -> bool {
+    matches!(byte, 0x80..=0xbf | 0xe4..=0xe9)
+}
+
+fn basic_han(ch: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&ch)
+}
+
+fn isolated_han_word(text: &str, at: usize) -> Option<Range<usize>> {
+    let start = text.floor_char_boundary(at);
+    let ch = text[start..].chars().next().filter(|&ch| basic_han(ch))?;
+    let end = start + ch.len_utf8();
+    // The pinned Unicode word tables classify basic Han as Other, not
+    // Extended_Pictographic. Two adjacent Han scalars have a boundary.
+    // Any other neighbor (including a variation selector, combining mark
+    // or ZWJ) can use the ordinary Unicode walk instead.
+    if (start != 0 && !text[..start].chars().next_back().is_some_and(basic_han))
+        || (end != text.len() && !text[end..].chars().next().is_some_and(basic_han))
+    {
+        return None;
+    }
+    Some(start..end)
+}
+
+#[inline(never)]
+fn han_selection(text: &str, a: usize, b: usize) -> Option<Range<usize>> {
+    let first = isolated_han_word(text, a)?;
+    if b < first.end {
+        return Some(first);
+    }
+    Some(first.start..isolated_han_word(text, b)?.end)
+}
+
 // Expand on word boundaries in either direction. A long press on punctuation
 // should still select something, including when it lands at the very end.
 pub fn words(text: &str, first: usize, last: usize) -> Range<usize> {
@@ -517,6 +597,13 @@ pub fn words(text: &str, first: usize, last: usize) -> Range<usize> {
         if let Some(last) = space_delimited_ascii_word(bytes, b) {
             return first.start..last.end;
         }
+    }
+    if b >= WORD_LOOKBEHIND
+        && possible_han_byte(bytes[a])
+        && possible_han_byte(bytes[b])
+        && let Some(selected) = han_selection(text, a, b)
+    {
+        return selected;
     }
     let start_at = selection_word_restart(text, a);
     if b - a >= WORD_LOOKBEHIND {
@@ -545,6 +632,21 @@ pub fn words(text: &str, first: usize, last: usize) -> Range<usize> {
 mod tests {
     use super::*;
     #[test]
+    fn basic_han_long_drag_preserves_default_unicode_boundaries() {
+        let source: String = (0x4e00..=0x9fff).map(|n| char::from_u32(n).unwrap()).collect();
+        let mut samples = source.split_word_bound_indices();
+        for (i, (start, text)) in samples.by_ref().enumerate() {
+            assert_eq!((start, text.len()), (i * 3, 3));
+            assert_eq!(words(&source, start + 1, start + 2), start..start + 3);
+        }
+        assert_eq!(words(&source, source.len(), 13), 12..source.len());
+        let mut mixed = "汉字阅读".repeat(400);
+        let start = mixed.len();
+        mixed.push_str("中\u{e0100}文");
+        assert_eq!(words(&mixed, start, start), start..start + 7);
+    }
+
+    #[test]
     fn long_compact_words_restart_after_proven_ascii_separators() {
         let prefix = "internal".repeat(550);
         for separator in ['\t', '(', ')', '/', '=', '[', '\\', ']', '{', '}'] {
@@ -559,6 +661,20 @@ mod tests {
         }
         let text = format!("{prefix}/a\u{301}b");
         assert_eq!(words(&text, prefix.len() + 2, text.len()), prefix.len() + 1..text.len());
+    }
+
+    #[test]
+    fn partial_utf8_blocks_keep_surrogate_rounding_and_actual_query_range() {
+        let mut draft = Draft::default();
+        draft.paste("汉".repeat(408) + "🙂" + &"🍵界".repeat(219));
+        let before = draft.text.clone();
+        let emoji = 408 * 3..408 * 3 + 4;
+        assert_eq!(from_utf16_ranges(&before, 409..410, true), (emoji.clone(), 408..410));
+        assert_eq!(draft.text_for_utf16(409..410), ("", 410..410));
+        assert_eq!(draft.text_for_utf16(408..411), ("🙂🍵", 408..412));
+        draft.edit(Some(409..410), "好", false, None);
+        assert_eq!(draft.text, before[..emoji.start].to_owned() + "好" + &before[emoji.end..]);
+        assert_eq!(draft.selection, 408 * 3 + 3..408 * 3 + 3);
     }
 
     #[test]
@@ -629,6 +745,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overwriting_a_large_draft_keeps_caret_and_ordinary_growth() {
+        let mut draft = Draft::default();
+        draft.paste("a".repeat(LARGE_REPLACEMENT));
+        draft.selection = 0..draft.text.len();
+        let previous_capacity = draft.text.capacity();
+        let revision = draft.text_revision();
+        let new = "🙂界".repeat(3_000);
+        draft.edit(None, &new, true, Some(1..2));
+        assert_eq!(draft.text, new);
+        assert_eq!(draft.marked, Some(0..new.len()));
+        assert_eq!(draft.selection, 4..4);
+        assert_eq!(draft.text_revision(), revision + 1);
+        assert_eq!(draft.text.capacity(), 2 * previous_capacity);
+        let capacity = draft.text.capacity();
+        draft.marked = None;
+        draft.selection = new.len()..new.len();
+        draft.edit(None, " extra", false, None);
+        assert_eq!(draft.text.capacity(), capacity);
+        assert_eq!(draft.text, format!("{new} extra"));
+        draft.selection = 0..draft.text.len();
+        draft.edit(None, &new, false, None);
+        assert_eq!(draft.text.capacity(), capacity);
+        assert_eq!(draft.selection, new.len()..new.len());
+        assert_eq!(draft.text, new);
     }
 
     #[test]

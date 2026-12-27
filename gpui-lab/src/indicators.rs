@@ -59,13 +59,17 @@ include!("../../branding/speed_format.rs");
 
 impl Preferences {
     pub fn speed(&self, rate: Option<f64>) -> String {
-        let n = match rate {
-            None => "—".to_owned(),
-            Some(n) if self.decimal_speed => decimal(n),
-            Some(n) if n > 0. && n < 0.5 => "<1".to_owned(),
-            Some(n) => format!("{:.0}", n.round()),
-        };
-        format!("{n} TPS")
+        match rate {
+            None => "— TPS".into(),
+            Some(n) if self.decimal_speed => {
+                let mut label = decimal(n);
+                label.reserve_exact(" TPS".len());
+                label.push_str(" TPS");
+                label
+            }
+            Some(n) if n > 0. && n < 0.5 => "<1 TPS".into(),
+            Some(n) => format!("{:.0} TPS", n.round()),
+        }
     }
     pub fn tokens(&self, turn: Option<&TurnInfo>) -> String {
         let count = |value: Option<u64>| {
@@ -93,8 +97,31 @@ impl Preferences {
             Usage::Input => input(),
             Usage::Output => output(),
             Usage::Cache => cache(),
-            Usage::All if self.bare_tokens => format!("{} · {} · {}", cache(), input(), output()),
-            Usage::All => format!("Cache hit {} · Вх {} · Вых {}", cache(), input(), output()),
+            Usage::All => {
+                // The full badge is formatted on the phone for each visible
+                // update. Write the cache, blanks and short numbers into the
+                // final label, retaining the shared formatters for wide counts.
+                let cache = std::fmt::from_fn(|out| {
+                    match turn.and_then(|t| {
+                        crate::turn_caption::cache_hit_percent(t.cached_input_tokens?, t.input_tokens?)
+                    }) {
+                        Some(percent) => write!(out, "{percent}%"),
+                        None => out.write_str("—"),
+                    }
+                });
+                let amount = |value: Option<u64>| std::fmt::from_fn(move |out| match value {
+                    None => out.write_str("—"),
+                    Some(n) if n < 1000 || n > i64::MAX as u64 => write!(out, "{n}"),
+                    _ => out.write_str(&count(value)),
+                });
+                let input = amount(turn.and_then(|t| t.input_tokens));
+                let output = amount(turn.and_then(|t| t.output_tokens));
+                if self.bare_tokens {
+                    format!("{cache} · {input} · {output}")
+                } else {
+                    format!("Cache hit {cache} · Вх {input} · Вых {output}")
+                }
+            }
         }
     }
 }
@@ -201,6 +228,35 @@ mod tests {
     fn demo() -> State {
         serde_json::from_str(include_str!("preview.json")).unwrap()
     }
+    #[test]
+    fn widget_text_preserves_speed_rounding_and_full_usage_fields() {
+        let mut prefs = Preferences {
+            decimal_speed: true,
+            usage: Usage::All,
+            ..Preferences::default()
+        };
+        assert_eq!(prefs.speed(None), "— TPS");
+        assert_eq!(prefs.speed(Some(0.03)), "<0,1 TPS");
+        assert_eq!(prefs.speed(Some(21.25)), "21,2 TPS");
+        prefs.decimal_speed = false;
+        assert_eq!(prefs.speed(Some(0.03)), "<1 TPS");
+        assert_eq!(prefs.speed(Some(21.5)), "22 TPS");
+        let sample = TurnInfo {
+            input_tokens: Some(19204),
+            cached_input_tokens: Some(19155),
+            output_tokens: Some(77),
+            tps: None,
+            model: String::new(),
+        };
+        assert_eq!(prefs.tokens(Some(&sample)), "Cache hit 99,7% · Вх 19.2k · Вых 77");
+        prefs.exact_tokens = true;
+        prefs.bare_tokens = true;
+        assert_eq!(prefs.tokens(Some(&sample)), "99,7% · 19\u{202f}204 · 77");
+        assert_eq!(prefs.tokens(None), "— · — · —");
+        let incomplete = TurnInfo {cached_input_tokens: None, ..sample};
+        assert_eq!(prefs.tokens(Some(&incomplete)), "— · 19\u{202f}204 · 77");
+    }
+
     #[test]
     fn applied_quota_is_the_tightest_non_informational_window() {
         let mut q = demo().quota.unwrap();
