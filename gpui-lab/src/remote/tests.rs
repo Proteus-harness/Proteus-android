@@ -60,6 +60,84 @@ fn unary_reply_limit_counts_all_chunks_and_preserves_io_failures() {
 }
 
 #[test]
+fn small_unary_reply_keeps_real_eof_fragmentation_and_limit() {
+    fn read(size: usize, chunk: usize) -> Result<SmallReplyBytes> {
+        let mut delivered = 0;
+        read_small_rpc_bytes(|out| {
+            let count = out.len().min(chunk).min(size - delivered);
+            for (i, dst) in out[..count].iter_mut().enumerate() {
+                *dst = (delivered + i) as u8;
+            }
+            delivered += count;
+            Ok(count)
+        })
+    }
+    for (size, chunk) in [
+        (0, 1),
+        (14, 3),
+        (INLINE_REPLY_BYTES - 1, 17),
+        (INLINE_REPLY_BYTES, 47),
+        (INLINE_REPLY_BYTES + 1, 50),
+        (READ_BUFFER_BYTES + 11, 4096),
+        (MAX_FRAME, READ_BUFFER_BYTES),
+    ] {
+        let bytes = read(size, chunk).unwrap();
+        assert_eq!(bytes.len(), size);
+        assert!(bytes.iter().enumerate().all(|(i, &value)| value == i as u8));
+        assert_eq!(matches!(bytes, SmallReplyBytes::Inline { .. }), size <= INLINE_REPLY_BYTES);
+    }
+    assert!(matches!(read(MAX_FRAME + 1, READ_BUFFER_BYTES), Err(Failure::TooLarge)));
+    let mut sent_full = false;
+    let result = read_small_rpc_bytes(|buffer| {
+        if sent_full { Err(Failure::Link) } else {
+            sent_full = true;
+            assert_eq!(buffer.len(), INLINE_REPLY_BYTES + 1);
+            Ok(INLINE_REPLY_BYTES)
+        }
+    });
+    assert!(matches!(result, Err(Failure::Link)), "full inline reply skipped the EOF/transport check");
+}
+
+#[test]
+fn small_reply_policy_keeps_catalog_commands_and_foreground_validation() {
+    for q in [
+        Query::Do(Send("reply".into(), None)),
+        Query::Do(Approve("approval".into(), true)),
+        Query::Do(Answer("form".into(), BTreeMap::new())),
+        Query::Do(Cancel("turn".into())),
+        Query::Do(New(None)),
+        Query::Do(Forget),
+    ] {
+        assert!(q.expects_small_reply());
+    }
+    for q in [
+        Query::Options,
+        Query::List,
+        Query::Folders(None),
+        Query::Do(Set("model".into(), "provider/name".into())),
+    ] {
+        assert!(!q.expects_small_reply());
+    }
+    let ahead = prefetch::ReadAhead::default();
+    let q = Query::Do(Cancel("run".into()));
+    for (wire, accepts) in [
+        (b"{\"type\":\"ok\"}\n".as_slice(), true),
+        (b"{\"type\":\"ok\"}".as_slice(), false),
+        (b"{\"type\":\"paired\"}\n".as_slice(), false),
+        (b"{\"type\":\"ok\"}\n{\"type\":\"ok\"}\n".as_slice(), false),
+    ] {
+        let mut rest = wire;
+        let got = ahead.foreground_with("chat", &q, || read_small_rpc_bytes(|buf| {
+            let n = buf.len().min(6).min(rest.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            Ok(n)
+        }));
+        assert_eq!(matches!(got, Ok(Reply::Ok)), accepts, "{wire:?}");
+    }
+}
+
+#[test]
 fn watch_row_checks_accept_any_order_and_reject_duplicate_or_invalid_rows() {
     let state: State = serde_json::from_value(serde_json::json!({
         "chat": "a", "title": "Example", "messages": [
@@ -146,7 +224,7 @@ fn codes_are_scoped_and_never_part_of_saved_identity() {
 #[test]
 fn controls_and_files_have_separate_budgets() {
     assert!(
-        Query::Do(Send("界".repeat(11000), None))
+        Query::Do(Send("界".repeat(11000).into(), None))
             .encode("a")
             .is_err()
     );
@@ -529,7 +607,7 @@ fn rejects_json_escape_expansion_and_preserves_the_exact_header_limit() {
         Err(Failure::TooLarge)
     ));
     assert!(matches!(
-        Query::Do(Action::Send("\u{0}".repeat(11_000), None)).encode("chat"),
+        Query::Do(Action::Send("\u{0}".repeat(11_000).into(), None)).encode("chat"),
         Err(Failure::TooLarge)
     ));
 }
@@ -552,4 +630,140 @@ fn child_reads_are_scoped_to_a_document_watch_and_strictly_older_page() {
     }
     let sample: ChildPage = serde_json::from_str(include_str!("../preview-child.json")).unwrap();
     assert!(valid_rows(&sample.messages));
+}
+
+#[test]
+fn control_headers_keep_addressing_nulls_and_generated_ids() {
+    const CHAT: &str = "чат/日\n\"";
+    const ROW: &str = "rows/день\0";
+    let watch = Uuid::from_u128(1);
+    let epoch = Uuid::from_u128(2);
+    let cursor = HistoryCursor {
+        watch,
+        epoch,
+        before: 17,
+        text_end: None,
+    };
+    let cases = [
+        (Query::List, json!({"op":"list"}), false),
+        (
+            Query::Folders(None),
+            json!({"op":"folders","parent":null}),
+            false,
+        ),
+        (
+            Query::Folders(Some(epoch)),
+            json!({"op":"folders","parent":epoch}),
+            false,
+        ),
+        (Query::Options, json!({"op":"options","chat":CHAT}), false),
+        (
+            Query::History(cursor),
+            json!({"op":"history","chat":CHAT,"cursor":{
+                "watch":watch,"epoch":epoch,"before":17
+            }}),
+            false,
+        ),
+        (
+            Query::History(HistoryCursor {
+                text_end: Some(3),
+                ..cursor
+            }),
+            json!({"op":"history","chat":CHAT,"cursor":{
+                "watch":watch,"epoch":epoch,"before":17,"text_end":3
+            }}),
+            false,
+        ),
+        (
+            Query::Child(watch, epoch, None),
+            json!({"op":"child","chat":CHAT,"watch":watch,"id":epoch,"before":null}),
+            false,
+        ),
+        (
+            Query::Child(watch, epoch, Some(5)),
+            json!({"op":"child","chat":CHAT,"watch":watch,"id":epoch,"before":5}),
+            false,
+        ),
+        (
+            Query::Detail(watch, ROW.into()),
+            json!({"op":"tool_detail","chat":CHAT,"watch":watch,"row":ROW}),
+            false,
+        ),
+        (Query::Do(Forget), json!({"op":"forget"}), false),
+        (
+            Query::Do(Cancel(ROW.into())),
+            json!({"op":"cancel","chat":CHAT,"run_id":ROW}),
+            true,
+        ),
+        (
+            Query::Do(Approve(ROW.into(), false)),
+            json!({"op":"approve","chat":CHAT,"request_id":ROW,"approved":false}),
+            true,
+        ),
+        (
+            Query::Do(Approve(ROW.into(), true)),
+            json!({"op":"approve","chat":CHAT,"request_id":ROW,"approved":true}),
+            true,
+        ),
+        (
+            Query::Do(Set("model".into(), "go/模型".into())),
+            json!({"op":"set_option","chat":CHAT,"setting":"model","value":"go/模型"}),
+            true,
+        ),
+        (
+            Query::Do(Set("reasoning_effort".into(), "high".into())),
+            json!({"op":"set_option","chat":CHAT,"setting":"reasoning_effort","value":"high"}),
+            true,
+        ),
+        (
+            Query::Do(New(None)),
+            json!({"op":"new","project":null}),
+            true,
+        ),
+        (
+            Query::Do(New(Some(epoch))),
+            json!({"op":"new","project":epoch}),
+            true,
+        ),
+    ];
+    for (query, expected, generated_id) in cases {
+        let request = query.encode(CHAT).unwrap();
+        assert!(request.payload.is_empty());
+        assert_eq!(request.header.last(), Some(&b'}'));
+        let mut actual: serde_json::Value = serde_json::from_slice(&request.header).unwrap();
+        if generated_id {
+            let actual_id = Uuid::parse_str(actual["id"].as_str().unwrap()).unwrap();
+            assert_eq!(actual_id.get_version_num(), 4);
+            actual.as_object_mut().unwrap().remove("id");
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn control_headers_keep_the_setting_allowlist_and_expanded_byte_limit() {
+    let setting = |value| Query::Do(Set("model".into(), value));
+    let overhead = setting(String::new()).encode("a").unwrap().header.len();
+    assert_eq!(
+        setting("x".repeat(65536 - overhead))
+            .encode("a")
+            .unwrap()
+            .header
+            .len(),
+        65536
+    );
+    assert!(matches!(
+        setting("x".repeat(65537 - overhead)).encode("a"),
+        Err(Failure::TooLarge)
+    ));
+    assert!(matches!(
+        setting("\0".repeat(11_000)).encode("a"),
+        Err(Failure::TooLarge)
+    ));
+    for key in ["Model", "permission_mode", "sandbox_mode", ""] {
+        assert!(matches!(
+            Query::Do(Set(key.into(), "x".into())).encode("a"),
+            Err(Failure::Rejected)
+        ));
+    }
 }

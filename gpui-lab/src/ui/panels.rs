@@ -13,6 +13,30 @@ pub(super) struct InputQuestionView {
     count: usize,
 }
 
+
+fn has_live_choice(options: &[wire::Choice], index: usize, label: &str) -> bool {
+    // Normal taps hit the original row. Keep the same exact label check,
+    // including its fallback if the catalog no longer agrees with that index.
+    let matches = |choice: &wire::Choice| choice.label == label;
+    options.get(index).is_some_and(matches) || options.iter().any(matches)
+}
+
+fn take_paste_text(item: ClipboardItem) -> Option<String> {
+    // Android's clipboard adapter already hands us a single owned String.
+    // Move large exact-size text instead of allocating a second copy. Keep
+    // GPUI's join/path fallback (and its tight result for oversized backing).
+    if let [ClipboardEntry::String(entry)] = item.entries()
+        && entry.text.len() >= 256
+        && entry.text.capacity() == entry.text.len()
+    {
+        return item.into_entries().find_map(|entry| match entry {
+            ClipboardEntry::String(text) => Some(text.into_text()),
+            _ => None,
+        });
+    }
+    item.text()
+}
+
 impl Chat {
     pub(super) fn new_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.pending {
@@ -32,7 +56,7 @@ impl Chat {
     ) {
         if self.visit == visit
             && self.panel == Some(Panel::Sessions)
-            && self.sessions.iter().any(|s| s.id == id)
+            && self.sessions.iter().any(|s| s.id.as_str() == id)
         {
             self.select(id.to_owned(), w, cx);
         }
@@ -52,13 +76,14 @@ impl Chat {
         // The watch changes badge/title data, not project membership or
         // row positions. Reuse the grouping until the catalog is replaced.
         let groups = self.session_groups.get_or_init(|| crate::catalog::session_groups(&self.sessions));
-        let mut filter = crate::catalog::CatalogFilter::new(if searching { &self.search.text } else { "" });
+        let query = if searching { self.search.text.as_str() } else { "" };
+        let mut search = self.session_search.borrow_mut();
+        let mut filter = search.filter(&self.sessions, groups, query);
         let mut any = false;
         for group in groups {
-            let mut matches = group.iter().copied().filter(|&i| {
-                let chat = &self.sessions[i];
-                filter.includes(&chat.title, Some(&chat.workspace))
-            }).peekable();
+            let mut matches = group.indexes()
+                .filter(|&i| filter.includes(i, &self.sessions[i]))
+                .peekable();
             let Some(&first) = matches.peek() else { continue; };
             let first = &self.sessions[first];
             any = true;
@@ -74,15 +99,15 @@ impl Chat {
                 let s = &self.sessions[i];
                 let id = s.id.clone();
                 let title = if s.title.is_empty() {
-                    "Новый чат"
+                    SharedString::new_static("Новый чат")
                 } else {
-                    &s.title
+                    s.title.clone()
                 };
                 content = content.child(
-                    line(("session", i), title)
-                        .when(self.active.as_ref() == Some(&id), |d| d.bg(choice_fill()))
-                        .child(div().min_w_0().flex_1().truncate().child(title.to_owned()))
-                        .when(self.saved.contains_key(&id), |d| {
+                    line(("session", i), &title)
+                        .when(self.active.as_deref() == Some(id.as_str()), |d| d.bg(choice_fill()))
+                        .child(div().min_w_0().flex_1().truncate().child(title))
+                        .when(self.saved.contains_key(id.as_str()), |d| {
                             d.child(small().text_color(rgb(QUIET)).child("Черновик"))
                         })
                         .when(s.pending > 0, |d| {
@@ -95,7 +120,7 @@ impl Chat {
                         .when(s.running, |d| d.child(motion::spinner(16., GREEN)))
                         .on_click(
                             cx.listener(move |chat, _, w, cx| {
-                                chat.select_from_sessions(&id, visit, w, cx)
+                                chat.select_from_sessions(id.as_str(), visit, w, cx)
                             }),
                         ),
                 );
@@ -157,16 +182,16 @@ impl Chat {
         }
         for (i, f) in page.folders.iter().enumerate() {
             let id = f.id;
+            let (entry, name) = labeled_line(("folder", i), &f.name);
             content = content.child(
-                line(("folder", i), &f.name)
-                    .child(icon("folder", 16., QUIET))
+                entry.child(icon("folder", 16., QUIET))
                     .child(
                         col()
                             .min_w_0()
                             .flex_1()
-                            .child(div().truncate().child(f.name.clone()))
-                            .when_some(f.subtitle.clone(), |d, s| {
-                                d.child(small().truncate().child(s))
+                            .child(div().truncate().child(name))
+                            .when_some(f.subtitle.as_deref(), |d, s| {
+                                d.child(small().truncate().child(SharedString::from(s)))
                             }),
                     )
                     .child(icon("chevron-right", 15., DIM))
@@ -284,16 +309,16 @@ impl Chat {
                         || selected.iter().any(|answer| answer == &option.label),
                         |index| index.contains(option.label.as_str()),
                     );
-                    let label = option.label.clone();
+                    let (entry, title) = labeled_line(("answer", i), &option.label);
+                    let label = title.clone();
                     let view = view.clone();
                     content = content.child(
-                        line(("answer", i), &label)
-                            .child(
+                        entry.child(
                                 col()
                                     .flex_1()
-                                    .child(label.clone())
+                                    .child(title)
                                     .when(!option.description.is_empty(), |d| {
-                                        d.child(small().child(option.description.clone()))
+                                        d.child(small().child(SharedString::from(&option.description)))
                                     }),
                             )
                             .when(picked, |d| d.bg(choice_fill()).child(icon("check", 16., BLUE)))
@@ -301,7 +326,7 @@ impl Chat {
                                 let Some(q) = chat.current_question(&view) else {
                                     return;
                                 };
-                                if !q.options.iter().any(|o| o.label == label) {
+                                if !has_live_choice(&q.options, i, label.as_str()) {
                                     return;
                                 }
                                 let multi = q.multi_select;
@@ -310,14 +335,14 @@ impl Chat {
                                     .answers
                                     .entry(view.field.to_string())
                                     .or_default();
-                                if let Some(n) = answer.iter().position(|v| v == &label) {
+                                if let Some(n) = answer.iter().position(|v| v == label.as_str()) {
                                     answer.remove(n);
                                 } else {
                                     if !multi {
                                         answer.clear();
                                         chat.request_draft = Draft::default();
                                     }
-                                    answer.push(label.clone());
+                                    answer.push(label.as_str().to_owned());
                                 }
                                 chat.root.focus(w, cx);
                                 cx.notify();
@@ -332,7 +357,10 @@ impl Chat {
                                 self.request_field(w, cx, view.clone())
                             } else {
                                 // The editor already belongs to the composer on exit.
-                                div().p_2().child(self.request_draft.text.clone()).into_any_element()
+                                div()
+                                    .p_2()
+                                    .child(super::composer::draft_display(&self.request_draft.text, ""))
+                                    .into_any_element()
                             }),
                     );
                 }
@@ -411,6 +439,9 @@ impl Chat {
     fn move_question(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.thread
             .move_answer_draft(self.question, index, &mut self.request_draft);
+        if index != self.question {
+            self.editor_epoch = self.editor_epoch.wrapping_add(1);
+        }
         self.question = index;
         self.root.focus(w, cx);
         self.notice = None;
@@ -423,7 +454,7 @@ impl Chat {
         }
         let Some(text) = cx
             .read_from_clipboard()
-            .and_then(|item| item.text())
+            .and_then(take_paste_text)
             .filter(|text| !text.is_empty())
         else {
             self.notice = Some(NO_CLIPBOARD_TEXT);

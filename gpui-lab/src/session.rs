@@ -2,9 +2,10 @@
 //! approaches extend it. A fresh watch invalidates previous pointers.
 use crate::draft::Draft;
 use crate::history;
+use crate::tool_preview::ToolText;
 use crate::wire::*;
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     hash::BuildHasher,
     sync::Arc,
@@ -32,10 +33,10 @@ pub(crate) struct ReopeningInput {
 // The renderer and its copy button share the admitted detail until it is
 // closed, instead of copying the full remote output on every repaint.
 pub(crate) struct DisplayToolDetail {
-    pub(crate) subject: Arc<str>,
+    pub(crate) subject: ToolText,
     #[cfg(target_os = "android")]
     pub(crate) syntax: crate::shell_syntax::Cache,
-    pub(crate) output: Arc<str>,
+    pub(crate) output: ToolText,
     pub(crate) truncated: bool,
 }
 
@@ -51,10 +52,10 @@ impl From<ToolDetail> for DisplayToolDetail {
             }
         }
         Self {
-            subject: detail.subject.into(),
+            subject: ToolText::new(detail.subject),
             #[cfg(target_os = "android")]
             syntax: Default::default(),
-            output: detail.output.into(),
+            output: ToolText::new(detail.output),
             truncated: detail.truncated,
         }
     }
@@ -83,6 +84,70 @@ struct CaptionCache {
     text: Option<Arc<str>>,
 }
 
+/// A negative-only index: every possible match still compares the real
+/// row ID. Use smaller buckets for ordinary paged sessions; keep full hashes
+/// in exceptionally long archives where extra exact scans would add up.
+const COMPACT_ARCHIVE_ROWS: usize = 128 * 1024;
+
+enum ArchiveIds {
+    Compact(HashSet<u32>),
+    Full(HashSet<u64>),
+}
+
+impl ArchiveIds {
+    fn with_capacity(rows: usize) -> Self {
+        if rows <= COMPACT_ARCHIVE_ROWS {
+            Self::Compact(HashSet::with_capacity(rows))
+        } else {
+            Self::Full(HashSet::with_capacity(rows))
+        }
+    }
+
+    fn build<'a>(rows: impl ExactSizeIterator<Item = &'a Message>, full: bool) -> Self {
+        let mut index = if full {
+            Self::Full(HashSet::with_capacity(rows.len()))
+        } else {
+            Self::with_capacity(rows.len())
+        };
+        let hash = index.hasher().clone();
+        index.extend(rows.map(|row| hash.hash_one(row.id.as_str())));
+        index
+    }
+
+    fn hasher(&self) -> &std::hash::RandomState {
+        match self {
+            Self::Compact(index) => index.hasher(),
+            Self::Full(index) => index.hasher(),
+        }
+    }
+
+    fn contains(&self, hash: u64) -> bool {
+        match self {
+            Self::Compact(index) => index.contains(&(hash as u32)),
+            Self::Full(index) => index.contains(&hash),
+        }
+    }
+
+    fn might_overlap(&self, ids: &HashSet<&str>) -> bool {
+        match self {
+            Self::Compact(index) => ids.iter().any(|id| index.contains(&(index.hasher().hash_one(*id) as u32))),
+            Self::Full(index) => ids.iter().any(|id| index.contains(&index.hasher().hash_one(*id))),
+        }
+    }
+
+    fn extend(&mut self, hashes: impl Iterator<Item = u64>) {
+        match self {
+            Self::Compact(index) => index.extend(hashes.map(|hash| hash as u32)),
+            Self::Full(index) => index.extend(hashes),
+        }
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, hash: u64) {
+        self.extend(std::iter::once(hash));
+    }
+}
+
 #[derive(Default)]
 pub struct Thread {
     pub tail: State,
@@ -90,9 +155,12 @@ pub struct Thread {
     pub rows: VecDeque<Message>,
     last_turn_index: Option<usize>,
     last_archived_turn: Option<usize>,
+    // Last user boundary or assistant text in the stable archive. The
+    // copy-button test can reach it without traversing a long tool turn.
+    archived_answer_edge: Cell<ArchivedAnswerEdge>,
     last_active_offset: Option<usize>,
     start: usize,
-    archived_ids: Option<HashSet<u64>>,
+    archived_ids: Option<ArchiveIds>,
     first_archived_queue: Option<usize>,
     reading: bool,
     pub clipped: bool,
@@ -138,6 +206,78 @@ fn same_settings(current: &[Setting], incoming: &[Setting]) -> bool {
         })
 }
 
+// Message equality covers the complete display payload, including child
+// handles. A signed zero can also change the rendered turn metric.
+fn same_row(a: &Message, b: &Message) -> bool {
+    let tps = |m: &Message| m.turn.as_ref().and_then(|t| t.tps).map(f64::to_bits);
+    a == b && tps(a) == tps(b)
+}
+
+pub(crate) struct SnapshotChange {
+    pub(crate) same_request: bool,
+    pub(crate) stable_rows: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ArchivedAnswerEdge {
+    #[default]
+    Unchecked,
+    Absent,
+    Found { index: usize, answer: bool },
+}
+
+impl ArchivedAnswerEdge {
+    fn scan<'a>(rows: impl ExactSizeIterator<Item = &'a Message> + DoubleEndedIterator) -> Self {
+        rows.enumerate().rev()
+            .find_map(|(index, row)| answer_edge(row).map(|answer| Self::Found { index, answer }))
+            .unwrap_or(Self::Absent)
+    }
+}
+
+fn answer_edge(row: &Message) -> Option<bool> {
+    match row.role {
+        Role::User => Some(false),
+        Role::Assistant if !row.text.trim_start().is_empty() => Some(true),
+        _ => None,
+    }
+}
+
+const MAX_STACK_CHOICES: usize = 256;
+
+fn first_free_answer(answers: &[String], options: &[Choice]) -> Option<usize> {
+    let is_choice = |answer: &str| options.iter().any(|o| o.label == answer);
+    if answers.len() < 16 || !(48..=MAX_STACK_CHOICES).contains(&options.len()) {
+        return answers.iter().position(|text| !is_choice(text));
+    }
+    // Probe cheaply before paying to sort. A nonchoice near the front
+    // or selected labels near the top of the form usually finish here.
+    let mut checked = 0;
+    for (i, answer) in answers.iter().enumerate() {
+        let Some(found) = options.iter().position(|o| o.label == *answer) else {
+            return Some(i);
+        };
+        checked += found + 1;
+        let remaining = &answers[i + 1..];
+        if checked >= 4 * options.len() && remaining.len() >= 8 {
+            return first_unlisted(remaining, options).map(|offset| i + 1 + offset);
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn first_unlisted(answers: &[String], options: &[Choice]) -> Option<usize> {
+    // Borrow and sort labels, not answers. This view is discarded on
+    // return, allocates no heap and keeps answer order and duplicates.
+    let mut labels = [""; MAX_STACK_CHOICES];
+    let labels = &mut labels[..options.len()];
+    for (label, choice) in labels.iter_mut().zip(options) {
+        *label = choice.label.as_str();
+    }
+    labels.sort_unstable();
+    answers.iter().position(|answer| labels.binary_search(&answer.as_str()).is_err())
+}
+
 impl Thread {
     fn reserve_rows(&mut self, additional: usize) {
         if self.rows.capacity() - self.rows.len() < additional {
@@ -156,32 +296,52 @@ impl Thread {
         Some(history::same_view(old, new))
     }
 
+    #[cfg(test)]
+    pub fn identical_live_prefix(&self, incoming: &State) -> usize {
+        self.measure_live_prefix(incoming, self.same_history_view(incoming))
+    }
+
     /// The wire sends full snapshots, not deltas. Reuse measured rows only
     /// through the first unequal display payload (including child handles,
     /// disclosure state, footer metrics and context markers). Never scan the
     /// archived prefix: the live window is bounded by the wire protocol.
-    pub fn identical_live_prefix(&self, incoming: &State) -> usize {
+    fn measure_live_prefix(&self, incoming: &State, view: Option<bool>) -> usize {
         if self.tail.chat != incoming.chat || self.refresh_details
-            || (!self.details.is_empty() && self.same_history_view(incoming) == Some(false))
+            || (!self.details.is_empty() && view == Some(false))
         {
             return 0;
         }
         self.rows.range(self.start..).zip(&incoming.messages)
-            .take_while(|(old, new)| old == new).count()
+            .take_while(|(old, new)| same_row(old, new)).count()
     }
 
-    /// Returns whether the pending form remains the same, including a
-    /// matching form restored on reconnect.
-    pub fn replace(&mut self, mut state: State) -> bool {
+    #[cfg(test)]
+    pub fn replace(&mut self, state: State) -> SnapshotChange {
+        self.replace_and_measure(state, true)
+    }
+
+    /// Returns whether the pending form remains the same and the unchanged
+    /// row prefix (including retained history) safe to reuse for measurement.
+    pub(crate) fn replace_and_measure(&mut self, mut state: State, measure_rows: bool) -> SnapshotChange {
+        let previous_start = self.start;
+        // Rendering and live details need the same exact prefix. On a reset
+        // without any detail owners there is no reason to compare old rows.
+        let tracked = !self.open.is_empty() || !self.details.is_empty()
+            || self.pending_detail.is_some() || !self.queued_details.is_empty();
+        let view = self.same_history_view(&state);
+        let identical = if measure_rows || tracked {
+            self.measure_live_prefix(&state, view)
+        } else {
+            0
+        };
         if self.tail.chat != state.chat {
             self.open.clear();
             self.cancel_tool_detail();
         }
         let live = state.messages.first();
         let prefix = live.and_then(|m| m.prefix);
-        let view = self.same_history_view(&state);
         let same = self.tail.chat == state.chat && view == Some(true);
-        self.reconcile_tool_details(&state.messages, view == Some(false));
+        self.reconcile_tool_details(&state.messages, view == Some(false), identical);
         let mut keep = same && self.reading;
         let mut rewound = false;
         if keep && self.tail.older != state.older {
@@ -189,12 +349,18 @@ impl Thread {
             let anchor = live.filter(|m| !m.id.starts_with("queued-"));
             if let Some(at) = anchor.and_then(|m| self.live_window_anchor(&m.id)) {
                 let old_start = self.start.min(at);
+                let mut answer_marker = self.archived_answer_edge.get();
                 for (offset, r) in self.rows.range_mut(old_start..at).enumerate() {
                     if self.first_archived_queue.is_none() && r.id.starts_with("queued-") {
                         self.first_archived_queue = Some(old_start + offset);
                     }
                     if r.turn.is_some() {
                         self.last_archived_turn = Some(old_start + offset);
+                    }
+                    if !matches!(answer_marker, ArchivedAnswerEdge::Unchecked)
+                        && let Some(answer) = answer_edge(r)
+                    {
+                        answer_marker = ArchivedAnswerEdge::Found { index: old_start + offset, answer };
                     }
                     if let Some(layout) = &mut r.tool_layout {
                         layout.watch = None;
@@ -207,6 +373,9 @@ impl Thread {
                     if self.last_archived_turn.is_some_and(|row| row >= at) {
                         self.last_archived_turn = self.rows.range(..at).rposition(|row| row.turn.is_some());
                     }
+                    if matches!(answer_marker, ArchivedAnswerEdge::Found { index, .. } if index >= at) {
+                        answer_marker = ArchivedAnswerEdge::Unchecked;
+                    }
                 } else if let Some(index) = &mut self.archived_ids {
                     let hash = index.hasher().clone();
                     index.extend(
@@ -215,6 +384,7 @@ impl Thread {
                             .map(|row| hash.hash_one(row.id.as_str())),
                     );
                 }
+                self.archived_answer_edge.set(answer_marker);
                 self.start = at;
             } else {
                 keep = false;
@@ -242,6 +412,14 @@ impl Thread {
             let incoming: HashSet<_> = state.messages.iter().map(|m| m.id.as_str()).collect();
             keep = !self.duplicates_archived_rows(&incoming);
         }
+        let stable_archive = if keep { previous_start.min(self.start) } else { 0 };
+        let stable_live = if self.start == previous_start
+            && (keep || self.start == 0) && self.tail.older == state.older
+        {
+            identical
+        } else {
+            0
+        };
         let messages = std::mem::take(&mut state.messages);
         // Both markers belong to this live snapshot. Keep the activity
         // marker relative to the live tail so prepending history or
@@ -274,6 +452,7 @@ impl Thread {
         } else {
             self.last_turn_index = live_turn;
             self.last_archived_turn = None;
+            self.archived_answer_edge.set(ArchivedAnswerEdge::Unchecked);
             self.start = 0;
             self.archived_ids = None;
             self.first_archived_queue = None;
@@ -310,7 +489,7 @@ impl Thread {
             self.answer_drafts.clear();
         }
         self.tail = state;
-        same_request
+        SnapshotChange { same_request, stable_rows: stable_archive + stable_live }
     }
     fn live_window_anchor(&self, id: &str) -> Option<usize> {
         let matches_id = |row: &Message| row.id == id;
@@ -320,18 +499,32 @@ impl Thread {
         // The already-built index can prove an anchor is absent without
         // visiting archived rows. A hit still needs an exact match.
         if self.archived_ids.as_ref().is_some_and(|index| {
-            !index.contains(&index.hasher().hash_one(id))
+            !index.contains(index.hasher().hash_one(id))
         }) {
             return None;
         }
         self.rows.range(..self.start).rposition(matches_id)
     }
 
-    fn reconcile_tool_details(&mut self, next: &[Message], changed_view: bool) {
+    fn reconcile_tool_details(&mut self, next: &[Message], changed_view: bool, identical: usize) {
         let reset = std::mem::take(&mut self.refresh_details) || changed_view;
         if self.open.is_empty() && self.details.is_empty() && self.pending_detail.is_none()
             && self.queued_details.is_empty()
         {
+            return;
+        }
+        // In a normal token update only a trailing assistant row changes.
+        // If every watched tool is in the verified prefix, none can have
+        // changed ownership or display data. Already admitted details stay
+        // owned by those same rows; closing only retires queue/pending intent.
+        if !reset
+            && self.rows.range(self.start + identical..).all(|row| tool_watch(row).is_none())
+            && next[identical..].iter().all(|row| tool_watch(row).is_none())
+        {
+            self.queued_details.retain(|(_, id)| self.open.contains(id));
+            if let Some(pending) = &mut self.pending_detail {
+                pending.stale |= !self.open.contains(&pending.row) && !self.details.contains_key(&pending.row);
+            }
             return;
         }
         // Compare only detail-bearing fields, not unrelated turn metrics,
@@ -344,13 +537,7 @@ impl Thread {
                 {
                     continue;
                 }
-                let old = self.rows.get(self.start + offset).filter(|old| old.id == row.id)
-                    .or_else(|| self.rows.range(self.start..).find(|old| old.id == row.id));
-                if old.is_some_and(|old| {
-                    tool_watch(old).is_some() && old.tool_layout == row.tool_layout
-                        && old.tool_name == row.tool_name && old.streaming == row.streaming
-                        && old.tool_status == row.tool_status && old.text == row.text
-                }) {
+                if offset < identical || self.same_tool_details(row, offset) {
                     unchanged.insert(row.id.as_str());
                 }
             }
@@ -369,6 +556,16 @@ impl Thread {
                 self.queued_details.push_back((watch, row.id.clone()));
             }
         }
+    }
+
+    fn same_tool_details(&self, row: &Message, offset: usize) -> bool {
+        self.rows.get(self.start + offset).filter(|old| old.id == row.id)
+            .or_else(|| self.rows.range(self.start..).find(|old| old.id == row.id))
+            .is_some_and(|old| {
+                tool_watch(old).is_some() && old.tool_layout == row.tool_layout
+                    && old.tool_name == row.tool_name && old.streaming == row.streaming
+                    && old.tool_status == row.tool_status && old.text == row.text
+            })
     }
 
     // Older history rows can display previews, but only the current live
@@ -450,19 +647,28 @@ impl Thread {
         // Archived rows do not change on ordinary live updates. Index only
         // their fingerprints instead of cloning all the strings. A hit still
         // requires exact equality, so a collision cannot hide history.
+        // Rebuild when an incrementally grown compact index crosses the cap.
+        if self.start > COMPACT_ARCHIVE_ROWS
+            && matches!(self.archived_ids, Some(ArchiveIds::Compact(_)))
+        {
+            self.archived_ids = None;
+        }
         let index = self.archived_ids.get_or_insert_with(|| {
-            let mut index = HashSet::with_capacity(self.start);
-            let hash = index.hasher().clone();
-            index.extend(
-                self.rows
-                    .range(..self.start)
-                    .map(|row| hash.hash_one(row.id.as_str())),
-            );
-            index
+            ArchiveIds::build(self.rows.range(..self.start), false)
         });
-        ids.iter()
-            .any(|id| index.contains(&index.hasher().hash_one(*id)))
-            && self.rows.range(..self.start).any(has_id)
+        if !index.might_overlap(ids) {
+            return false;
+        }
+        if self.rows.range(..self.start).any(has_id) {
+            return true;
+        }
+        if matches!(index, ArchiveIds::Compact(_)) {
+            // The exact scan disproved a compact hit. Switch this view to
+            // full-width keys so sliding windows cannot pay for it again.
+            self.archived_ids = None;
+            self.archived_ids = Some(ArchiveIds::build(self.rows.range(..self.start), true));
+        }
+        false
     }
 
     pub fn prepend(&mut self, cursor: HistoryCursor, mut page: HistoryPage) -> bool {
@@ -505,6 +711,14 @@ impl Thread {
             .last_archived_turn
             .map(|at| at + count)
             .or_else(|| page.messages.iter().rposition(|row| row.turn.is_some()));
+        use ArchivedAnswerEdge::*;
+        self.archived_answer_edge.set(match self.archived_answer_edge.get() {
+            // Unopened footers add no scan to page intake. If we already
+            // checked an empty archive, only the new page can add an edge.
+            Unchecked => Unchecked,
+            Absent => ArchivedAnswerEdge::scan(page.messages.iter()),
+            Found { index, answer } => Found { index: index + count, answer },
+        });
         self.last_turn_index = self.last_turn_index.map(|at| at + count).or(self.last_archived_turn);
         self.start += count;
         self.reading = true;
@@ -543,9 +757,7 @@ impl Thread {
             self.answer_drafts.insert(previous.id.clone(), leaving);
         }
         let committed = self.answers.get_mut(&next.id).and_then(|answers| {
-            let pos = answers
-                .iter()
-                .position(|text| !next.options.iter().any(|o| o.label == *text))?;
+            let pos = first_free_answer(answers, &next.options)?;
             Some(answers.remove(pos))
         });
         if let Some(parked) = self.answer_drafts.remove(&next.id) {
@@ -696,6 +908,7 @@ impl Thread {
         }
         self.retain_visible_tool_disclosures();
         self.last_archived_turn = None;
+        self.archived_answer_edge.set(ArchivedAnswerEdge::Unchecked);
         self.start = 0;
         self.archived_ids = None;
         self.first_archived_queue = None;
@@ -816,9 +1029,29 @@ impl Thread {
     /// The copy action is only useful when this particular block contains
     /// answer text. Never walk back into a previous turn or allocate a copy.
     pub fn has_answer(&self, end: usize) -> bool {
-        self.rows.range(..=end).rev()
-            .take_while(|m| !matches!(m.role, Role::User))
-            .any(|m| matches!(m.role, Role::Assistant) && !m.text.trim_start().is_empty())
+        if end >= self.start {
+            if let Some(answer) = self.rows.range(self.start..=end).rev().find_map(answer_edge) {
+                return answer;
+            }
+            if self.start == 0 {
+                return false;
+            }
+        }
+        use ArchivedAnswerEdge::*;
+        let edge = match self.archived_answer_edge.get() {
+            Unchecked => {
+                let checked = ArchivedAnswerEdge::scan(self.rows.range(..self.start));
+                self.archived_answer_edge.set(checked);
+                checked
+            }
+            edge => edge,
+        };
+        match edge {
+            Unchecked | Absent => false,
+            Found { index, answer } if index <= end => answer,
+            // An older footer predates the latest archived turn boundary.
+            Found { .. } => self.rows.range(..=end).rev().find_map(answer_edge).unwrap_or(false),
+        }
     }
 
     pub fn answer_with_coverage<'a>(&'a self, end: usize) -> (String, bool) {
@@ -881,14 +1114,13 @@ impl Thread {
     pub fn answer(&self, end: usize) -> String {
         self.answer_with_coverage(end).0
     }
+    pub(crate) fn live_answer(&self) -> Option<&Message> {
+        self.last_active_offset
+            .and_then(|offset| self.rows.get(self.start + offset))
+            .filter(|m| m.streaming && !m.text.is_empty() && matches!(m.role, Role::Assistant))
+    }
     pub fn thinking(&self) -> bool {
-        self.busy()
-            && self.tail.requests.is_empty()
-            && !self.last_active_offset
-                .and_then(|offset| self.rows.get(self.start + offset))
-                .is_some_and(|m| {
-                    m.streaming && !m.text.is_empty() && matches!(m.role, Role::Assistant)
-                })
+        self.busy() && self.tail.requests.is_empty() && self.live_answer().is_none()
     }
     /// Prepending can extend a collapsed chain, replacing its head but not
     /// the tool the reader had in view.
@@ -899,10 +1131,9 @@ impl Thread {
         })
     }
 
-    /// After a successful prepend the exact anchored message has moved by
-    /// the number of newly retained raw rows. Find its projected row without
-    /// walking the entire archive, even if its old tool group gained a head.
-    pub(crate) fn find_prepended_row(&self, items: &[Row], raw: usize, id: &str) -> Option<usize> {
+    /// Verify a raw-position hint against the opaque ID before looking up
+    /// its projected row. Grouping can change without moving the raw row.
+    pub(crate) fn find_projected_row(&self, items: &[Row], raw: usize, id: &str) -> Option<usize> {
         if self.rows.get(raw)?.id != id {
             return None;
         }
@@ -969,15 +1200,24 @@ impl Thread {
     }
 
     /// A successful prepend inserted exactly `added` raw rows. Reuse the
-    /// already projected suffix if no tool chain or activity spans the seam.
+    /// already projected suffix if no tool chain or activity moves at the seam.
     pub(crate) fn prepend_projected_rows(
         &self, items: &mut Vec<Row>, added: usize, compact_tools: bool,
     ) -> bool {
-        if added == 0 || added >= self.rows.len() || self.thinking() {
+        if added == 0 || added >= self.rows.len() {
+            return false;
+        }
+        // A prepend leaves the live run unchanged. But a queued row in the
+        // new prefix can move the existing activity row ahead of the seam.
+        let thinking = self.thinking();
+        if thinking && self.first_archived_queue.is_some_and(|row| row < added) {
             return false;
         }
         let previous_earlier = usize::from(matches!(items.first(), Some(Row::Earlier)));
-        if items.get(previous_earlier).and_then(Row::first_raw) != Some(0) {
+        let leading_activity = usize::from(matches!(items.get(previous_earlier), Some(Row::Activity)));
+        if (leading_activity != 0 && !thinking)
+            || items.get(previous_earlier + leading_activity).and_then(Row::first_raw) != Some(0)
+        {
             return false;
         }
         let mut prefix = Vec::new();
@@ -997,8 +1237,8 @@ impl Thread {
                     range.start += added;
                     range.end += added;
                 }
-                // Earlier is removed below; thinking remains unchanged
-                // when older pages are added, so there is no activity row.
+                // Earlier is replaced below. Activity stays at the same
+                // point within the old suffix and has no raw index to shift.
                 Row::Earlier | Row::Activity => {}
             }
         }
@@ -1102,19 +1342,36 @@ impl ToolStatus {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ToolGroup {
     pub status: ToolStatus,
-    pub excluded: usize,
+    // The header only distinguishes none, some and all. Don't store a
+    // machine-word count in every projected row just for those two tests.
+    included: bool,
+    excluded: bool,
 }
 
 impl ToolGroup {
-    fn collect<'a>(rows: impl Iterator<Item = &'a Message>) -> Self {
+    pub(crate) fn has_excluded(self) -> bool {
+        self.excluded
+    }
+
+    pub(crate) fn all_excluded(self) -> bool {
+        self.excluded && !self.included
+    }
+
+    fn collect<'a>(rows: impl ExactSizeIterator<Item = &'a Message>) -> Self {
         Self::default().extend(rows)
     }
 
-    fn extend<'a>(mut self, rows: impl Iterator<Item = &'a Message>) -> Self {
+    fn extend<'a>(mut self, rows: impl ExactSizeIterator<Item = &'a Message>) -> Self {
+        // Keep the scan to one counter. Collapse each segment to flags
+        // only after it has been scanned, then merge with the saved prefix.
+        let len = rows.len();
+        let mut excluded = 0;
         for row in rows {
             self.status = self.status.max(ToolStatus::for_message(row));
-            self.excluded += usize::from(row.outside_context);
+            excluded += usize::from(row.outside_context);
         }
+        self.included |= excluded < len;
+        self.excluded |= excluded != 0;
         self
     }
 }
@@ -1131,15 +1388,32 @@ impl ArchivedToolStatus {
         }
     }
 
+    /// A successful history prepend adds rows before the entire old window;
+    /// it doesn't edit the old archived rows that this digest represents.
+    pub(crate) fn shift_after_prepend(&self, added: usize, archive_end: usize) {
+        self.0.set(self.0.get().and_then(|(start, end, status)| {
+            let shifted_end = end.checked_add(added)?;
+            (shifted_end <= archive_end).then_some((start + added, shifted_end, status))
+        }));
+    }
+
     pub(crate) fn status(&self, thread: &Thread, range: std::ops::Range<usize>) -> ToolGroup {
         let boundary = thread.retained_history_rows();
         if range.start >= boundary || range.end <= boundary {
             return ToolGroup::collect(thread.rows.range(range));
         }
-        let (from, previous) = self.0.get()
-            .filter(|&(start, end, _)| start == range.start && end <= boundary)
-            .map_or((range.start, ToolGroup::default()), |(_, end, status)| (end, status));
-        let archived = previous.extend(thread.rows.range(from..boundary));
+        let archived = match self.0.get() {
+            // A newly prepended page can extend the compact chain at the
+            // front. Status priority and context flags combine regardless
+            // of order, but only reuse a digest wholly inside this prefix.
+            Some((start, end, mut status)) if range.start <= start && end <= boundary => {
+                if range.start < start {
+                    status = status.extend(thread.rows.range(range.start..start));
+                }
+                status.extend(thread.rows.range(end..boundary))
+            }
+            _ => ToolGroup::collect(thread.rows.range(range.start..boundary)),
+        };
         self.0.set(Some((range.start, boundary, archived)));
         archived.extend(thread.rows.range(boundary..range.end))
     }
@@ -1188,6 +1462,49 @@ impl Row {
 }
 
 #[cfg(test)]
+#[test]
+fn return_to_a_large_form_moves_only_the_first_committed_nonchoice() {
+    let choice = |n| Choice {
+        label: format!("Вариант {n:03} 🦀"),
+        description: String::new(),
+    };
+    let options = (0..128).map(choice).collect::<Vec<_>>();
+    let mut selected = (0..64).rev().map(|n| choice(n).label).collect::<Vec<_>>();
+    let custom = "Точный свободный ответ".to_owned();
+    let buffer = custom.as_ptr();
+    selected.insert(31, custom);
+    selected.push(choice(1).label); // preserve a repeated checked label
+    selected.push("Другой текст".into());
+    let expected = selected.iter().enumerate().filter_map(|(i, label)| {
+        (i != 31).then(|| label.clone())
+    }).collect::<Vec<_>>();
+    let question = |id: &str, options| Question {
+        id: id.into(),
+        header: String::new(),
+        question: "Уточнение".into(),
+        multi_select: true,
+        is_other: true,
+        options,
+    };
+    let mut thread = Thread::default();
+    thread.replace(State {
+        requests: vec![Prompt::Input {
+            id: "request".into(),
+            title: "Сведения".into(),
+            questions: vec![question("large", options), question("next", Vec::new())],
+        }],
+        ..Default::default()
+    });
+    thread.answers.insert("large".into(), selected);
+
+    let mut draft = Draft::default();
+    thread.move_answer_draft(1, 0, &mut draft);
+    assert_eq!(draft.text, "Точный свободный ответ");
+    assert_eq!(draft.text.as_ptr(), buffer);
+    assert_eq!(thread.answers["large"], expected);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;
@@ -1226,6 +1543,58 @@ mod tests {
         }
     }
     #[test]
+    fn stable_live_measurements_stop_at_the_first_visible_change() {
+        let mut thread = Thread::default();
+        let mut snapshot = page(101);
+        assert_eq!(thread.replace(snapshot.clone()).stable_rows, 0);
+        snapshot.title = "updated title".into();
+        assert_eq!(thread.replace(snapshot.clone()).stable_rows, 100);
+
+        for index in [99, 52, 0] {
+            snapshot.messages[index].text.push('🛠');
+            assert_eq!(thread.replace(snapshot.clone()).stable_rows, index);
+        }
+        snapshot.messages[71].outside_context = true;
+        assert_eq!(thread.replace(snapshot.clone()).stable_rows, 71);
+        snapshot.messages[71].tool_layout.as_mut().unwrap().watch = Some(Uuid::from_u128(7));
+        assert_eq!(thread.replace(snapshot.clone()).stable_rows, 71);
+        snapshot.messages[71].turn = Some(TurnInfo {
+            input_tokens: Some(8),
+            cached_input_tokens: Some(4),
+            output_tokens: Some(3),
+            tps: Some(0.0),
+            model: "A".into(),
+        });
+        assert_eq!(thread.replace(snapshot.clone()).stable_rows, 71);
+        snapshot.messages[71].turn.as_mut().unwrap().tps = Some(-0.0);
+        assert_eq!(thread.replace(snapshot.clone()).stable_rows, 71);
+        snapshot.messages.swap(95, 96);
+        assert_eq!(thread.replace(snapshot).stable_rows, 95);
+    }
+
+    #[test]
+    fn moving_a_live_window_does_not_certify_newly_archived_rows() {
+        let mut thread = Thread::default();
+        let mut snapshot = page(301);
+        snapshot.messages[0].tool_layout.as_mut().unwrap().watch = Some(Uuid::from_u128(7));
+        thread.replace(snapshot.clone());
+        for start in [201, 101, 1] {
+            assert!(thread.prepend(cursor(start + 100), ordinary_page(start)));
+        }
+        assert_eq!(thread.retained_history_rows(), 300);
+        assert_eq!(thread.replace(snapshot).stable_rows, 400);
+        let moved = thread.replace(page(303));
+        assert_eq!(thread.retained_history_rows(), 302);
+        assert_eq!(moved.stable_rows, 300);
+        assert!(thread.rows[300].tool_layout.as_ref().unwrap().watch.is_none());
+
+        let mut reopened = page(303);
+        reopened.older.as_mut().unwrap().watch = Uuid::from_u128(3);
+        assert_eq!(thread.replace(reopened).stable_rows, 0);
+        assert_eq!(thread.retained_history_rows(), 0);
+    }
+
+    #[test]
     fn live_remeasurement_starts_at_the_first_changed_row_not_the_first_visible_row() {
         let mut thread = Thread::default();
         let mut next = page(25);
@@ -1261,8 +1630,8 @@ mod tests {
             output: "b".repeat(17 * 1024),
             truncated: false,
         });
-        assert_eq!(detail.subject.len(), 16 * 1024 - 1);
-        assert_eq!(detail.output.len(), 16 * 1024);
+        assert_eq!(detail.subject.original().len(), 16 * 1024 - 1);
+        assert_eq!(detail.output.original().len(), 16 * 1024);
         assert!(detail.truncated);
     }
 
@@ -1286,8 +1655,8 @@ mod tests {
         assert_eq!(thread.next_tool_detail(), Some((watch, b.into())));
         assert!(thread.finish_tool_detail(watch, b, output("second")));
         assert!(thread.next_tool_detail().is_none());
-        assert_eq!(thread.tool_detail(a).unwrap().output.as_ref(), "first");
-        assert_eq!(thread.tool_detail(b).unwrap().output.as_ref(), "second");
+        assert_eq!(thread.tool_detail(a).unwrap().output.original().as_ref(), "first");
+        assert_eq!(thread.tool_detail(b).unwrap().output.original().as_ref(), "second");
 
         thread.open.remove(a);
         thread.open.remove(b);
@@ -1341,6 +1710,42 @@ mod tests {
         thread.open.insert(a.into());
         thread.queue_tool_detail(watch, a);
         assert_eq!(thread.next_tool_detail(), Some((watch, a.into())));
+    }
+
+    #[test]
+    fn token_only_reconcile_preserves_details_but_never_revives_a_closed_pending_read() {
+        let watch = Uuid::from_u128(5);
+        let mut state = watched_page(watch);
+        state.messages.last_mut().unwrap().role = Role::Assistant;
+        let mut thread = Thread::default();
+        thread.replace(state.clone());
+        let (a, b, c) = ("row-101", "row-102", "row-103");
+        for id in [a, b, c] {
+            thread.open.insert(id.into());
+            thread.queue_tool_detail(watch, id);
+        }
+        assert_eq!(thread.next_tool_detail(), Some((watch, a.into())));
+        assert!(thread.finish_tool_detail(watch, a, output("already rendered")));
+        assert_eq!(thread.next_tool_detail(), Some((watch, b.into())));
+        // Close pending B with no cached detail and queued C while A
+        // still has its closing animation's cached result.
+        thread.open.clear();
+        state.messages.last_mut().unwrap().text.push('!');
+        assert_eq!(thread.replace_and_measure(state.clone(), true).stable_rows, 99);
+        assert_eq!(thread.tool_detail(a).unwrap().output.original().as_ref(), "already rendered");
+        assert!(thread.queued_details.is_empty());
+        thread.open.insert(b.into());
+        thread.queue_tool_detail(watch, b);
+        assert!(!thread.finish_tool_detail(watch, b, output("old result")));
+        assert_eq!(thread.next_tool_detail(), Some((watch, b.into())));
+        assert!(thread.finish_tool_detail(watch, b, output("reopened result")));
+
+        // A watched suffix mutation must go through the original detail
+        // field checks even when it does not change the transport key.
+        state.messages[1].tool_status = Some("done".into());
+        assert_eq!(thread.replace_and_measure(state, true).stable_rows, 1);
+        assert!(thread.tool_detail(b).is_none());
+        assert_eq!(thread.next_tool_detail(), Some((watch, b.into())));
     }
 
     #[test]
@@ -1636,6 +2041,74 @@ mod tests {
     }
 
     #[test]
+    fn answer_visibility_matches_the_full_scan_across_archive_changes() {
+        fn compare(thread: &Thread) {
+            for end in 0..thread.rows.len() {
+                let expected = thread.rows.range(..=end).rev()
+                    .take_while(|row| !matches!(row.role, Role::User))
+                    .any(|row| matches!(row.role, Role::Assistant) && !row.text.trim_start().is_empty());
+                assert_eq!(thread.has_answer(end), expected, "row {}", thread.rows[end].id);
+            }
+        }
+        fn as_message(row: &mut Message, role: Role, text: &str) {
+            row.role = role;
+            row.text = text.into();
+            row.tool_layout = None;
+        }
+
+        let mut thread = Thread::default();
+        let mut live = page(301);
+        as_message(&mut live.messages[2], Role::Assistant, "первый ответ");
+        as_message(&mut live.messages[3], Role::User, "новый вопрос");
+        thread.replace(live);
+        compare(&thread);
+
+        assert!(thread.prepend(cursor(301), ordinary_page(201)));
+        compare(&thread);
+        let mut older = ordinary_page(101);
+        as_message(&mut older.messages[7], Role::User, "вопрос");
+        as_message(&mut older.messages[8], Role::Assistant, "   🦀");
+        as_message(&mut older.messages[9], Role::User, "следующий вопрос");
+        as_message(&mut older.messages[10], Role::Assistant, " \u{2003}\t");
+        compare(&thread);
+        assert!(thread.prepend(cursor(201), older));
+        compare(&thread);
+        let mut oldest = ordinary_page(1);
+        as_message(&mut oldest.messages[0], Role::Assistant, "старый ответ");
+        assert!(thread.prepend(cursor(101), oldest));
+        compare(&thread);
+        assert!(thread.has_answer(108));
+        assert!(!thread.has_answer(300));
+
+        // The old live reply and user boundary enter the stable archive.
+        thread.replace(page(306));
+        assert_eq!(thread.retained_history_rows(), 305);
+        compare(&thread);
+        assert!(thread.has_answer(302));
+        assert!(!thread.has_answer(399));
+
+        // Rewind across the last answer and user boundary, then across
+        // another turn; remove exactly the marker that was retired.
+        thread.replace(page(110));
+        assert_eq!(thread.retained_history_rows(), 109);
+        compare(&thread);
+        assert!(thread.has_answer(120));
+        thread.replace(page(108));
+        assert_eq!(thread.retained_history_rows(), 107);
+        compare(&thread);
+        assert!(thread.release_reading());
+        compare(&thread);
+        assert!(!thread.has_answer(99));
+
+        // Reopen a different watch; no answer state can carry over.
+        let mut replaced = page(500);
+        replaced.older.as_mut().unwrap().epoch = Uuid::from_u128(999);
+        thread.replace(replaced);
+        compare(&thread);
+        assert!(!thread.has_answer(99));
+    }
+
+    #[test]
     fn tail_slides_during_reading_but_never_leaks_into_a_new_watch() {
         let mut s = Thread::default();
         s.replace(page(101));
@@ -1825,12 +2298,29 @@ mod tests {
             .archived_ids
             .as_mut()
             .expect("built by the previous pages");
-        // Inject a harmless positive fingerprint for an absent row.
-        index.insert(index.hasher().hash_one("row-100"));
+        // An artificial collision at the compact width is not a duplicate
+        // row. Inject a positive whose upper bits differ from the new ID.
+        let hash = index.hasher().hash_one("row-100");
+        index.insert(hash ^ (1 << 63));
+        assert!(index.contains(hash));
         assert!(thread.prepend(cursor(200), ordinary_page(100)));
+        assert!(matches!(thread.archived_ids, Some(ArchiveIds::Full(_))));
         assert_eq!(thread.rows.front().unwrap().id, "row-100");
         assert!(thread.release_reading());
         assert!(thread.archived_ids.is_none());
+    }
+
+    #[test]
+    fn archived_index_uses_full_keys_after_the_compact_cap() {
+        let mut small = ArchiveIds::with_capacity(COMPACT_ARCHIVE_ROWS);
+        let mut large = ArchiveIds::with_capacity(COMPACT_ARCHIVE_ROWS + 1);
+        let hash = 9u64;
+        small.insert(hash);
+        large.insert(hash);
+        assert!(small.contains(hash ^ (1 << 63)));
+        assert!(!large.contains(hash ^ (1 << 63)));
+        assert!(small.contains(hash));
+        assert!(large.contains(hash));
     }
 
     #[test]
@@ -2026,20 +2516,39 @@ mod tests {
     }
 
     #[test]
-    fn mixed_chain_counts_exclusions_even_after_a_failure_and_a_refresh() {
+    fn compact_chain_combines_context_coverage_across_the_archive_and_live_seam() {
         let mut t = Thread::default();
         let mut live = page(301);
         live.messages[0].tool_status = Some("failed".into());
-        live.messages[3].outside_context = true;
+        for row in &mut live.messages {
+            row.outside_context = true;
+        }
         t.replace(live.clone());
         let mut archive = ordinary_page(201);
-        archive.messages[9].outside_context = true;
+        for row in &mut archive.messages {
+            row.outside_context = true;
+        }
         assert!(t.prepend(cursor(301), archive));
         let cache = ArchivedToolStatus::default();
-        assert_eq!(cache.status(&t, 0..t.rows.len()), ToolGroup { status: ToolStatus::Failed, excluded: 2 });
+        let whole = cache.status(&t, 0..t.rows.len());
+        assert_eq!(whole.status, ToolStatus::Failed);
+        assert!(whole.has_excluded() && whole.all_excluded());
+
         live.messages[3].outside_context = false;
+        t.replace(live.clone());
+        let mixed = cache.status(&t, 0..t.rows.len());
+        assert_eq!(mixed.status, ToolStatus::Failed);
+        assert!(mixed.has_excluded() && !mixed.all_excluded());
+        assert!(t.release_reading());
+        cache.retain_prefix(0);
+        for row in &mut live.messages {
+            row.outside_context = false;
+        }
         t.replace(live);
-        assert_eq!(cache.status(&t, 0..t.rows.len()).excluded, 1);
+        let none = cache.status(&t, 0..t.rows.len());
+        assert_eq!(none.status, ToolStatus::Failed);
+        assert!(!none.has_excluded() && !none.all_excluded());
+        assert!(!ToolGroup::default().all_excluded());
     }
 
     #[test]
@@ -2075,6 +2584,36 @@ mod tests {
         thread.release_reading();
         memo.retain_prefix(0);
         assert_eq!(badge(&thread, &memo), ToolStatus::Done);
+    }
+
+    #[test]
+    fn archived_tool_status_reuses_only_a_contained_prefix_after_prepend() {
+        let mut thread = Thread::default();
+        thread.replace(page(301));
+        let mut older = ordinary_page(201);
+        older.messages[0].tool_status = Some("failed".into());
+        assert!(thread.prepend(cursor(301), older));
+
+        let memo = ArchivedToolStatus::default();
+        assert_eq!(memo.status(&thread, 0..200).status, ToolStatus::Failed);
+        let mut front = ordinary_page(101);
+        front.messages[1].outside_context = true;
+        assert!(thread.prepend(cursor(201), front));
+        memo.shift_after_prepend(100, thread.retained_history_rows());
+        assert_eq!(memo.0.get().map(|(a, b, _)| (a, b)), Some((100, 200)));
+
+        let merged = memo.status(&thread, 0..300);
+        assert_eq!(merged, ToolGroup::collect(thread.rows.range(..)));
+        assert!(merged.has_excluded() && !merged.all_excluded());
+
+        // A different range dropping the failing archived row must not
+        // inherit the old digest even though its right boundary matches.
+        let smaller = memo.status(&thread, 101..300);
+        assert_eq!(smaller, ToolGroup::collect(thread.rows.range(101..300)));
+        assert_eq!(smaller.status, ToolStatus::Done);
+        assert!(!smaller.has_excluded());
+        memo.retain_prefix(199);
+        assert_eq!(memo.0.get(), None);
     }
 
     #[test]
@@ -2122,11 +2661,11 @@ mod tests {
         let items = thread.display_rows();
         assert!(items.iter().any(|row| matches!(row, Row::Earlier)));
         assert!(items.iter().any(|row| matches!(row, Row::Activity)));
-        assert_eq!(thread.find_prepended_row(&items, 100, &anchor), thread.find_row(&items, &anchor));
-        assert_eq!(thread.find_prepended_row(&items, 101, "queued-test"), thread.find_row(&items, "queued-test"));
-        assert_eq!(thread.find_prepended_row(&items, 99, &anchor), None);
+        assert_eq!(thread.find_projected_row(&items, 100, &anchor), thread.find_row(&items, &anchor));
+        assert_eq!(thread.find_projected_row(&items, 101, "queued-test"), thread.find_row(&items, "queued-test"));
+        assert_eq!(thread.find_projected_row(&items, 99, &anchor), None);
         for (raw, message) in thread.rows.iter().enumerate() {
-            assert_eq!(thread.find_prepended_row(&items, raw, &message.id), thread.find_row(&items, &message.id));
+            assert_eq!(thread.find_projected_row(&items, raw, &message.id), thread.find_row(&items, &message.id));
         }
     }
 
@@ -2146,6 +2685,39 @@ mod tests {
         assert!(thread.prepend(cursor(101), before));
         assert!(thread.prepend_projected_rows(&mut items, 100, true));
         assert_eq!(items, thread.display_rows());
+    }
+
+    #[test]
+    fn prepending_during_thinking_keeps_the_activity_position_in_the_old_suffix() {
+        for queued in [None, Some(0), Some(77)] {
+            let mut thread = Thread::default();
+            let mut live = page(201);
+            live.run_id = Some("run".into());
+            for (i, row) in live.messages.iter_mut().enumerate() {
+                *row = if Some(i) == queued {
+                    text("queued-live", Role::User, "queued")
+                } else {
+                    text(&format!("live-{i}"), Role::Assistant, "old reply")
+                };
+            }
+            thread.replace(live);
+            assert!(thread.thinking());
+            let mut items = thread.display_rows();
+            let mut earlier = ordinary_page(101);
+            earlier.messages.last_mut().unwrap().role = Role::User;
+            assert!(thread.prepend(cursor(201), earlier));
+            assert!(thread.prepend_projected_rows(&mut items, 100, true));
+            assert_eq!(items, thread.display_rows());
+
+            let mut queued_page = ordinary_page(1);
+            queued_page.messages[3] = text("queued-older", Role::User, "queued in older view");
+            assert!(thread.prepend(cursor(101), queued_page));
+            assert!(!thread.prepend_projected_rows(&mut items, 100, true));
+            let fresh = thread.display_rows();
+            let activity = fresh.iter().position(|row| matches!(row, Row::Activity)).unwrap();
+            let first_queued = fresh[activity + 1].first_raw().unwrap();
+            assert_eq!(thread.rows[first_queued].id, "queued-older");
+        }
     }
 
     #[test]

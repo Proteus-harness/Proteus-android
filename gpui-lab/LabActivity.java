@@ -71,6 +71,18 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
         active(false, false);
         super.onPause();
     }
+    @Override protected void onDestroy() {
+        try {
+            // The Rust chat can outlive this Activity. An actual finish
+            // retires this request; recreation keeps the saved token.
+            if (isFinishing()) {
+                PickerRequests.Pending request = pickers.take();
+                if (request != null) Platform.pickerCancelled(request.kind, request.token);
+            }
+        } finally {
+            super.onDestroy();
+        }
+    }
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putInt("pickerNext", pickers.next);
         if (pickers.pending != null) {
@@ -222,6 +234,10 @@ final class PickerRequests {
 
     Pending finish(int code) {
         if (pending == null || pending.code != code) return null;
+        return take();
+    }
+
+    Pending take() {
         Pending result = pending;
         pending = null;
         return result;

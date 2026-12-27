@@ -128,10 +128,7 @@ fn grid(
 
 pub(super) fn popup(chat: &Chat, cx: &Context<Chat>) -> Div {
     let value = chat.thread.tail.context.as_ref();
-    use crate::context::{
-        format::{exact, tokens},
-        parts,
-    };
+    use crate::context::format::{exact, tokens};
     let mut body = col().gap(px(6.)).p_1().min_w_0();
     let Some(value) = value else {
         return body.child(small().child("Нет данных о контексте"));
@@ -152,8 +149,8 @@ pub(super) fn popup(chat: &Chat, cx: &Context<Chat>) -> Div {
             .font_weight(FontWeight::SEMIBOLD)
             .child(headline),
     );
-    let chart = parts(value);
-    let detail = chart.as_ref().and_then(|(segments, basis)| {
+    let chart = chat.context_chart.get(value);
+    let detail = chart.and_then(|(segments, basis)| {
         let mut at = chat.context_cell?;
         for part in segments {
             if at < usize::from(part.cells) {
@@ -203,7 +200,7 @@ pub(super) fn popup(chat: &Chat, cx: &Context<Chat>) -> Div {
         body = body.child(small().flex_none().child("Локальная оценка"));
     }
     if let Some((segments, _)) = chart {
-        body = body.child(grid(&segments, chat.corners(), cx));
+        body = body.child(grid(segments, chat.corners(), cx));
     }
     body
 }

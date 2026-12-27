@@ -34,11 +34,18 @@ mod tool_preview;
 mod shell_syntax;
 #[cfg(any(test, target_os = "android"))]
 mod markup;
+#[cfg(any(test, target_os = "android"))]
+#[cfg_attr(test, allow(dead_code))]
+mod palette {
+    include!(concat!(env!("OUT_DIR"), "/palette.rs"));
+}
 #[cfg(target_os = "android")]
 mod platform;
 mod remote;
 #[cfg(any(test, target_os = "android"))]
 mod session;
+#[cfg(any(test, target_os = "android"))]
+mod session_catalog;
 #[cfg(target_os = "android")]
 #[path = "../../branding/shared.rs"]
 mod shared;
@@ -52,6 +59,8 @@ mod wire;
 
 #[cfg(target_os = "android")]
 mod host;
+#[cfg(target_os = "android")]
+mod icons;
 
 // Linked by gpui-mobile's transitive android-activity glue. The Java host
 // never instantiates a NativeActivity; only host::start may launch GPUI.

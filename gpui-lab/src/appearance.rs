@@ -15,24 +15,52 @@ pub enum Motion {
     Off,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
-#[serde(default)]
-pub struct Appearance {
-    pub corners: f32,
-    pub scale: f32,
-    pub text_size: u8,
-    pub compact_tools: bool,
-    pub autoscroll: bool,
-    pub show_time: bool,
-    pub show_tps: bool,
-    pub show_model: bool,
-    pub show_input: bool,
-    pub show_output: bool,
-    pub show_cache: bool,
-    pub order: [TurnField; 6],
-    pub widgets: Layout,
-    pub indicators: crate::indicators::Preferences,
-    pub motion: Motion,
+// One list backs the tolerant legacy type and the complete snapshot
+// emitted by today's writer. Only a complete typed snapshot can bypass
+// migration, so a missing widget layout or a legacy field takes the old path.
+macro_rules! appearance_fields {
+    ($($name:ident: $kind:ty $(=> $saved:ty)?),+ $(,)?) => {
+        #[derive(Deserialize, Serialize, Clone)]
+        #[serde(default)]
+        pub struct Appearance {
+            $(pub $name: $kind,)+
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SavedAppearance {
+            $($name: appearance_fields!(@saved $kind $(=> $saved)?),)+
+        }
+
+        impl From<SavedAppearance> for Appearance {
+            fn from(saved: SavedAppearance) -> Self {
+                Self { $($name: appearance_fields!(@stored saved.$name, $kind $(=> $saved)?),)+ }
+            }
+        }
+    };
+    (@saved $kind:ty => $saved:ty) => { $saved };
+    (@saved $kind:ty) => { $kind };
+    (@stored $value:expr, $kind:ty => $saved:ty) => { $value as $kind };
+    (@stored $value:expr, $kind:ty) => { $value };
+}
+
+appearance_fields! {
+    // The existing Value path parses decimal numbers as f64 before casting.
+    corners: f32 => f64,
+    scale: f32 => f64,
+    text_size: u8,
+    compact_tools: bool,
+    autoscroll: bool,
+    show_time: bool,
+    show_tps: bool,
+    show_model: bool,
+    show_input: bool,
+    show_output: bool,
+    show_cache: bool,
+    order: [TurnField; 6],
+    widgets: Layout,
+    indicators: crate::indicators::Preferences,
+    motion: Motion,
 }
 
 impl Default for Appearance {
@@ -59,6 +87,19 @@ impl Default for Appearance {
 
 impl Appearance {
     pub fn load(saved: &str) -> Self {
+        // Quickly decline differently shaped input before speculating on the
+        // typed path. This guard only affects speed, not accepted settings.
+        if (512..=2048).contains(&saved.len())
+            && saved.starts_with("{\"corners\":")
+            && [",\"motion\":\"full\"}", ",\"motion\":\"reduced\"}", ",\"motion\":\"off\"}"]
+                .iter()
+                .any(|end| saved.strip_suffix(end).is_some_and(|body| {
+                    body.ends_with(",\"bare_tokens\":true}") || body.ends_with(",\"bare_tokens\":false}")
+                }))
+            && let Ok(value) = serde_json::from_str::<SavedAppearance>(saved)
+        {
+            return Self::from(value).repair_loaded();
+        }
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(saved) else {
             return Self::default();
         };
@@ -116,19 +157,23 @@ impl Appearance {
                 o.insert("widgets".into(), serde_json::to_value(layout).unwrap());
             }
         }
-        let Ok(mut v) = serde_json::from_value::<Self>(value) else {
+        let Ok(value) = serde_json::from_value::<Self>(value) else {
             return Self::default();
         };
+        value.repair_loaded()
+    }
+
+    fn repair_loaded(mut self) -> Self {
         if !TurnField::DEFAULT
             .iter()
-            .all(|field| v.order.contains(field))
+            .all(|field| self.order.contains(field))
         {
-            v.order = TurnField::DEFAULT;
+            self.order = TurnField::DEFAULT;
         }
-        if !v.widgets.valid() {
-            let saved = v.widgets;
-            v.widgets = Layout::default();
-            for placement in &mut v.widgets.0 {
+        if !self.widgets.valid() {
+            let saved = self.widgets;
+            self.widgets = Layout::default();
+            for placement in &mut self.widgets.0 {
                 let mut matching = saved.0.iter().filter(|p| p.widget == placement.widget);
                 if let Some(unique) = matching.next()
                     && matching.next().is_none()
@@ -137,14 +182,14 @@ impl Appearance {
                 } else if placement.widget == Widget::Speed {
                     // Only a unique placement can override the legacy
                     // speed visibility when recovering a malformed array.
-                    placement.visible = v.show_tps;
+                    placement.visible = self.show_tps;
                 }
             }
         }
-        v.text_size = v.text_size.clamp(12, 22);
-        v.corners = v.corners.round().clamp(0., 32.);
-        v.scale = v.scale.clamp(0.8, 1.25);
-        v
+        self.text_size = self.text_size.clamp(12, 22);
+        self.corners = self.corners.round().clamp(0., 32.);
+        self.scale = self.scale.clamp(0.8, 1.25);
+        self
     }
     pub fn toggle(&mut self, field: TurnField) -> &mut bool {
         match field {

@@ -81,15 +81,18 @@ struct OptionsView {
     revision: u64,
 }
 
+type SessionCard = crate::session_catalog::SessionEntry<SharedString>;
 type Saved = (Draft, Option<Arc<Upload>>, bool, Submissions);
 pub struct Chat {
     child: Option<Entity<Chat>>,
     document: Option<child::Document>,
     os: Arc<Platform>,
     active: Option<String>,
-    sessions: Vec<wire::Chat>,
-    session_groups: OnceCell<Vec<Vec<usize>>>,
+    sessions: Vec<SessionCard>,
+    session_groups: OnceCell<Vec<crate::catalog::SessionGroup>>,
+    session_search: std::cell::RefCell<crate::catalog::SessionSearch>,
     sessions_scroll: ScrollHandle,
+    model_viewport: std::cell::RefCell<widgets::ModelViewport>,
     folders_supported: bool,
     folders: Option<wire::Folders>,
     folder_revision: u64,
@@ -97,7 +100,7 @@ pub struct Chat {
     queued_folder: bool,
     thread: Thread,
     items: Vec<Row>,
-    markdown: std::cell::RefCell<crate::markup::Cache>,
+    markdown: std::cell::RefCell<crate::markup::Cache<SharedString>>,
     ready: bool,
     paired: bool,
     connecting: bool,
@@ -122,6 +125,7 @@ pub struct Chat {
     question: usize,
     attachment: Option<Arc<Upload>>,
     focus: FocusHandle,
+    editor_epoch: u64,
     root: FocusHandle,
     list: ListState,
     show_jump: bool,
@@ -144,12 +148,14 @@ pub struct Chat {
     archived_tool_status: crate::session::ArchivedToolStatus,
     popup_widget: Widget,
     context_cell: Option<usize>,
+    context_chart: crate::context::ChartMemo,
     popup_anchor: Option<Bounds<Pixels>>,
     geometry: widgets::Geometry,
     dragging: Option<widgets::Drag>,
     reorder: Option<(usize, usize)>,
     slider: Option<(settings::Control, usize, OptionsView)>,
     search: Draft,
+    model_search: std::cell::RefCell<crate::catalog::ModelSearch>,
     show_search: bool,
     pager: Pager,
     thinking: Option<Entity<transcript::Activity>>,
@@ -194,7 +200,9 @@ impl Chat {
             active: None,
             sessions: vec![],
             session_groups: OnceCell::new(),
+            session_search: Default::default(),
             sessions_scroll: ScrollHandle::default(),
+            model_viewport: Default::default(),
             folders_supported: false,
             folders: None,
             folder_revision: 0,
@@ -228,6 +236,7 @@ impl Chat {
             attachment: None,
             root,
             focus: cx.focus_handle(),
+            editor_epoch: 0,
             list,
             show_jump: false,
             jump_layer: Layer::default(),
@@ -254,12 +263,14 @@ impl Chat {
             archived_tool_status: Default::default(),
             popup_widget: Widget::Model,
             context_cell: None,
+            context_chart: Default::default(),
             popup_anchor: None,
             geometry: widgets::Geometry::default(),
             dragging: None,
             reorder: None,
             slider: None,
             search: Draft::default(),
+            model_search: Default::default(),
             show_search: false,
             pager: Pager::default(),
             thinking: None,
@@ -291,10 +302,17 @@ impl Chat {
     fn persist(&self) {
         let _ = self.os.save(&serde_json::to_string(&self.look).unwrap());
     }
+    fn clear_search(&mut self) {
+        self.show_search = false;
+        self.search = Draft::default();
+        *self.session_search.get_mut() = Default::default();
+    }
+
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Android discards the old IME composition on focus loss. Keep the
         // visible text and caret, but don't let the next keyboard replace it.
         self.input_mut().marked = None;
+        self.editor_epoch = self.editor_epoch.wrapping_add(1);
         if self.panel == Some(Panel::New) {
             // Folder pages belong to this sheet. Reject its late reply
             // even if another New sheet opens without a folder request.
@@ -308,8 +326,8 @@ impl Chat {
         self.motion_menu = None;
         self.queued_catalog = None;
         self.effort_thumb.set(None);
-        self.show_search = false;
-        self.search = Draft::default();
+        self.clear_search();
+        *self.model_search.get_mut() = Default::default();
         self.dragging = None;
         self.reorder = None;
         self.slider = None;
@@ -331,6 +349,9 @@ impl Chat {
         }
         self.dismiss(window, cx);
         self.panel = Some(panel);
+        if panel == Panel::ModelList {
+            *self.model_viewport.get_mut() = Default::default();
+        }
         self.queued_catalog = model_refresh;
     }
     fn copy(&mut self, text: String, id: usize, partial: bool, cx: &mut Context<Self>) {
@@ -398,6 +419,7 @@ impl Chat {
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search {
                         chat.show_search = true;
+                        chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
                         if sessions {
                             chat.sessions_scroll.set_offset(Point::default());
                         }
@@ -581,6 +603,7 @@ impl Chat {
 impl Render for Chat {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(child) = &self.child {
+            self.context_chart.clear();
             crate::host::set_back_enabled(true);
             return div().size_full().child(child.clone());
         }
@@ -609,6 +632,12 @@ impl Render for Chat {
         let bottom = ime.max(safe.bottom);
         self.advance_glide(w, cx);
         let panel = motion::frame(&mut self.panel_layer, self.panel, w, cx);
+        if panel.is_none_or(|frame| frame.value != Panel::ModelList) {
+            *self.model_viewport.get_mut() = Default::default();
+        }
+        if self.popup_widget != Widget::Context || !panel.is_some_and(|f| f.value == Panel::Metrics) {
+            self.context_chart.clear();
+        }
         let settings = panel.filter(|f| f.value == Panel::Appearance);
         let menu = motion::frame(&mut self.menu_layer, self.motion_menu, w, cx);
         let jump = motion::frame(
@@ -656,6 +685,9 @@ impl Render for Chat {
                 }
             }));
         if self.document.is_some() {
+            // Selection, disclosure frames and scroll position all settle
+            // here. Resume a paused poll on the first eligible tail frame.
+            self.reconcile_document_poll(w, cx, false);
             return shell.child(self.document_body(jump, bottom, cx));
         }
         shell
@@ -785,8 +817,7 @@ impl Chat {
         }
         if self.panel == Some(Panel::Sessions) && self.show_search {
             self.sessions_scroll.set_offset(Point::default());
-            self.search = Draft::default();
-            self.show_search = false;
+            self.clear_search();
             self.root.focus(w, cx);
             cx.notify();
             return;

@@ -107,23 +107,55 @@ impl Glide {
 #[derive(Default)]
 pub(crate) struct Disclosures {
     active: HashMap<String, Disclosure>,
-    settled_floor: Option<usize>,
+    settled: DirtyRows,
 }
 
 struct Disclosure {
     clock: Presence,
     earliest_row: usize,
+    exact: bool,
+}
+
+#[derive(Default)]
+struct DirtyRows {
+    points: [Option<usize>; 8],
+    suffix: Option<usize>,
+}
+
+impl DirtyRows {
+    fn record(&mut self, row: usize, exact: bool) {
+        if self.suffix.is_some_and(|first| first <= row) {
+            return;
+        }
+        if exact {
+            if self.points.contains(&Some(row)) {
+                return;
+            }
+            if let Some(place) = self.points.iter_mut().find(|place| place.is_none()) {
+                *place = Some(row);
+                return;
+            }
+        }
+        // Bound the number of separate ListState edits. Fall back to the
+        // old conservative suffix for unknown locations or a large burst.
+        self.suffix = Some(self.suffix.map_or(row, |first| first.min(row)));
+    }
 }
 
 impl Disclosures {
-    pub(crate) fn toggle(&mut self, id: &str, open: bool, now: Instant, row: usize) {
+    #[cfg(test)]
+    fn toggle(&mut self, id: &str, open: bool, now: Instant, row: usize) {
+        self.toggle_at(id, open, now, row, false);
+    }
+
+    pub(crate) fn toggle_at(&mut self, id: &str, open: bool, now: Instant, row: usize, exact: bool) {
         if let Some(entry) = self.active.get_mut(id) {
+            entry.exact &= exact && entry.earliest_row == row;
             entry.earliest_row = entry.earliest_row.min(row);
             if entry.clock.target(open, now) && entry.clock.from == destination(open) {
                 // A reversal with no distance left needs no clock, but the
                 // last measured height still needs the usual invalidation.
-                let row = entry.earliest_row;
-                self.settled_floor = Some(self.settled_floor.map_or(row, |first| first.min(row)));
+                self.settled.record(entry.earliest_row, entry.exact);
                 self.active.remove(id);
             }
             return;
@@ -137,6 +169,7 @@ impl Disclosures {
                     at: now,
                 },
                 earliest_row: row,
+                exact,
             },
         );
     }
@@ -153,21 +186,41 @@ impl Disclosures {
         !self.active.is_empty()
     }
 
+    pub(crate) fn needs_remeasure(&self) -> bool {
+        self.active() || self.settled.suffix.is_some() || self.settled.points.iter().any(Option::is_some)
+    }
+
     pub(crate) fn remove_leading_row(&mut self) {
-        self.settled_floor = self.settled_floor.map(|row| row.saturating_sub(1));
+        self.settled.suffix = self.settled.suffix.map(|row| row.saturating_sub(1));
+        for row in self.settled.points.iter_mut().flatten() {
+            *row = row.saturating_sub(1);
+        }
         for entry in self.active.values_mut() {
             entry.earliest_row = entry.earliest_row.saturating_sub(1);
         }
     }
 
-    pub(crate) fn remeasure_from(&mut self, stable_prefix: usize) -> usize {
-        // The unchanged prefix preserves row indices. Beyond it a rebuild
-        // can move a disclosure earlier, so keep a conservative floor.
-        let first = self.settled_floor.take().map_or(stable_prefix, |row| row.min(stable_prefix));
-        self.active.values_mut().fold(first, |first, entry| {
-            entry.earliest_row = entry.earliest_row.min(stable_prefix);
-            first.min(entry.earliest_row)
-        })
+    #[cfg(test)]
+    fn remeasure_from(&mut self, stable_prefix: usize) -> usize {
+        self.remeasure(stable_prefix, |_| {})
+    }
+
+    pub(crate) fn remeasure(&mut self, stable_prefix: usize, mut point: impl FnMut(usize)) -> usize {
+        let mut dirty = std::mem::take(&mut self.settled);
+        for entry in self.active.values_mut() {
+            // The unchanged prefix certifies exact positions. Once a
+            // rebuild can move the owner, keep the conservative boundary.
+            if entry.earliest_row >= stable_prefix {
+                entry.earliest_row = stable_prefix;
+                entry.exact = false;
+            }
+            dirty.record(entry.earliest_row, entry.exact);
+        }
+        let suffix = dirty.suffix.map_or(stable_prefix, |row| row.min(stable_prefix));
+        for row in dirty.points.into_iter().flatten().filter(|&row| row < suffix) {
+            point(row);
+        }
+        suffix
     }
 
     pub(crate) fn advance(&mut self, now: Instant, play: bool) -> bool {
@@ -177,8 +230,7 @@ impl Disclosures {
             if !moving {
                 // An offscreen row can still have an intermediate measured
                 // height. Include it at the next transcript invalidation.
-                let row = entry.earliest_row;
-                self.settled_floor = Some(self.settled_floor.map_or(row, |first| first.min(row)));
+                self.settled.record(entry.earliest_row, entry.exact);
             }
             moving
         });
@@ -292,6 +344,58 @@ mod tests {
         assert!(!d.advance(now + FAST, true));
         assert_eq!(d.remeasure_from(25), 10);
         assert_eq!(d.remeasure_from(25), 25);
+    }
+
+    #[test]
+    fn known_disclosures_remeasure_only_their_unchanged_slots() {
+        let now = Instant::now();
+        let mut d = Disclosures::default();
+        d.toggle_at("row", true, now, 9, true);
+        d.toggle_at("subject:row", true, now, 9, true);
+        d.toggle_at("output:other", true, now, 41, true);
+        let mut points = Vec::new();
+        assert_eq!(d.remeasure(49_995, |row| points.push(row)), 49_995);
+        points.sort_unstable();
+        assert_eq!(points, [9, 41]);
+
+        assert!(!d.advance(now + SLOW, true));
+        assert!(d.needs_remeasure(), "one final settled height is still dirty");
+        d.remove_leading_row();
+        points.clear();
+        assert_eq!(d.remeasure(49_995, |row| points.push(row)), 49_995);
+        points.sort_unstable();
+        assert_eq!(points, [8, 40]);
+        assert!(!d.needs_remeasure());
+    }
+
+    #[test]
+    fn rebuilt_owners_and_group_keys_keep_a_conservative_suffix() {
+        let now = Instant::now();
+        let mut d = Disclosures::default();
+        d.toggle_at("moving", true, now, 40, true);
+        assert_eq!(d.remeasure(30, |_| panic!("owner can move")), 30);
+        assert_eq!(d.remeasure(60, |_| panic!("old row is not known")), 30);
+        d.toggle_at("steady", true, now, 4, true);
+        d.toggle_at("chain:telemetry", true, now, 20, false);
+        let mut points = Vec::new();
+        assert_eq!(d.remeasure(60, |row| points.push(row)), 20);
+        assert_eq!(points, [4]);
+    }
+
+    #[test]
+    fn an_exact_disclosure_burst_can_fall_back_without_losing_a_dirty_item() {
+        let now = Instant::now();
+        let mut d = Disclosures::default();
+        let dirty = (1..40).map(|row| row * 3).collect::<Vec<_>>();
+        for &row in &dirty {
+            d.toggle_at(&row.to_string(), true, now, row, true);
+        }
+        let mut points = Vec::new();
+        let suffix = d.remeasure(200, |row| points.push(row));
+        assert!(points.len() <= 8);
+        assert!(suffix < 200);
+        assert!(dirty.iter().all(|row| *row >= suffix || points.contains(row)));
+        assert!(points.iter().all(|row| *row < suffix));
     }
 
     #[test]

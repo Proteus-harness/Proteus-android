@@ -13,9 +13,11 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod prefetch;
+mod watch_state;
 
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MAX_TEXT: usize = 32000;
+pub(crate) const MAX_UPLOAD_BYTES: usize = 5 * 1024 * 1024;
 const MAX_LINK: usize = 2048;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Failure {
@@ -216,9 +218,10 @@ pub enum Reply {
 fn valid(s: &str) -> bool {
     !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
 }
+const MAX_REPLY_ROWS: usize = 100;
+
 fn valid_rows(rows: &[Message]) -> bool {
-    const LIMIT: usize = 100;
-    if rows.len() > LIMIT {
+    if rows.len() > MAX_REPLY_ROWS {
         return false;
     }
     // Each slot stores a 1-based index into the current frame. The fixed
@@ -259,6 +262,30 @@ fn parse(bytes: &[u8]) -> Result<Reply> {
         return Err(Protocol);
     }
     let frame: Reply = serde_json::from_slice(bytes).map_err(|_| Protocol)?;
+    validate_reply(frame)
+}
+
+const MAX_DIRECT_WATCH_FRAME: usize = 256 * 1024;
+
+fn parse_watch(bytes: &[u8], legacy: &mut bool) -> Result<Reply> {
+    // Keep tiny heartbeats and large snapshots on the established path.
+    // A future valid envelope can cost one speculative decode per watch,
+    // not one on every streamed snapshot after the schema has changed.
+    if !*legacy && (32..=MAX_DIRECT_WATCH_FRAME).contains(&bytes.len()) {
+        if let Ok(watch_state::WatchState(state)) = serde_json::from_slice(bytes) {
+            return validate_reply(Reply::State(state));
+        }
+        let frame = parse(bytes)?;
+        if matches!(frame, Reply::State(_)) {
+            *legacy = true;
+        }
+        return Ok(frame);
+    }
+    parse(bytes)
+}
+
+fn validate_reply(frame: Reply) -> Result<Reply> {
+    use Failure::*;
     match &frame {
         Reply::Error { code } => return Err(Failure::from_remote_code(code)),
         Reply::Chats { chats, .. } if !chats.iter().all(|c| valid(&c.id)) => return Err(Protocol),
@@ -304,15 +331,51 @@ pub struct Upload {
 // Let the composer reject an impossible send without disturbing its draft.
 pub(crate) fn validate_send_size(text: &str, file: Option<&Upload>) -> Result<()> {
     if text.len() > MAX_TEXT
-        || file.is_some_and(|f| f.bytes.is_empty() || f.bytes.len() > 5 * 1024 * 1024)
+        || file.is_some_and(|f| f.bytes.is_empty() || f.bytes.len() > MAX_UPLOAD_BYTES)
     {
         return Err(Failure::TooLarge);
     }
     Ok(())
 }
 
+/// Ordinary small sends own their text; large drafts can share it with
+/// the editor's recovery record without copying the String's allocation.
+pub enum SendText {
+    Owned(String),
+    Shared(Arc<String>),
+}
+
+impl SendText {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(text) => text,
+            Self::Shared(text) => text,
+        }
+    }
+}
+
+impl From<String> for SendText {
+    fn from(text: String) -> Self {
+        Self::Owned(text)
+    }
+}
+
+impl From<&str> for SendText {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl std::ops::Deref for SendText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 pub enum Action {
-    Send(String, Option<Arc<Upload>>),
+    Send(SendText, Option<Arc<Upload>>),
     Cancel(String),
     Approve(String, bool),
     Answer(String, BTreeMap<String, Vec<String>>),
@@ -334,11 +397,55 @@ struct EncodedQuery<'a> {
     payload: &'a [u8],
 }
 
-// User content can be large. Serialize it by reference rather than
-// building a temporary serde_json::Value with a second copy of the text.
+// Keep the request wire schema here, but borrow fields from the query. There
+// is no need to build a temporary JSON tree before writing the header.
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-enum MessageHeader<'a> {
+enum QueryHeader<'a> {
+    List,
+    Folders {
+        parent: Option<Uuid>,
+    },
+    Options {
+        chat: &'a str,
+    },
+    History {
+        chat: &'a str,
+        cursor: &'a HistoryCursor,
+    },
+    Child {
+        chat: &'a str,
+        watch: Uuid,
+        id: Uuid,
+        before: Option<usize>,
+    },
+    ToolDetail {
+        chat: &'a str,
+        watch: Uuid,
+        row: &'a str,
+    },
+    Forget,
+    Cancel {
+        chat: &'a str,
+        run_id: &'a str,
+        id: Uuid,
+    },
+    Approve {
+        chat: &'a str,
+        request_id: &'a str,
+        approved: bool,
+        id: Uuid,
+    },
+    SetOption {
+        chat: &'a str,
+        setting: &'a str,
+        value: &'a str,
+        id: Uuid,
+    },
+    New {
+        project: Option<Uuid>,
+        id: Uuid,
+    },
     Send {
         chat: &'a str,
         id: Uuid,
@@ -377,6 +484,15 @@ fn encode_header<'a>(header: &impl Serialize, payload: &'a [u8]) -> Result<Encod
 }
 
 impl Query {
+    fn expects_small_reply(&self) -> bool {
+        // Changing a model/effort is a write too, but returns the complete
+        // option catalog rather than a small acknowledgement.
+        matches!(self, Self::Do(
+            Action::Send(..) | Action::Cancel(..) | Action::Approve(..)
+            | Action::Answer(..) | Action::New(..) | Action::Forget
+        ))
+    }
+
     fn encode(&self, chat: &str) -> Result<EncodedQuery<'_>> {
         use Action::*;
         let data = match self {
@@ -384,7 +500,7 @@ impl Query {
                 validate_send_size(text, file.as_deref())?;
                 if let Some(file) = file {
                     return encode_header(
-                        &MessageHeader::SendFiles {
+                        &QueryHeader::SendFiles {
                             chat,
                             id: Uuid::new_v4(),
                             text,
@@ -400,58 +516,73 @@ impl Query {
                 if text.trim().is_empty() {
                     return Err(Failure::Rejected);
                 }
-                return encode_header(
-                    &MessageHeader::Send {
-                        chat,
-                        id: Uuid::new_v4(),
-                        text,
-                    },
-                    &[],
-                );
+                QueryHeader::Send {
+                    chat,
+                    id: Uuid::new_v4(),
+                    text,
+                }
             }
-            Self::Do(Answer(request_id, answers)) => {
-                return encode_header(
-                    &MessageHeader::Answer {
-                        chat,
-                        id: Uuid::new_v4(),
-                        request_id,
-                        answers,
-                    },
-                    &[],
-                );
+            Self::Do(Answer(request_id, answers)) => QueryHeader::Answer {
+                chat,
+                id: Uuid::new_v4(),
+                request_id,
+                answers,
+            },
+            Self::List => QueryHeader::List,
+            Self::Folders(parent) => QueryHeader::Folders { parent: *parent },
+            Self::Options => QueryHeader::Options { chat },
+            Self::History(cursor) => QueryHeader::History { chat, cursor },
+            Self::Child(watch, id, before) => QueryHeader::Child {
+                chat,
+                watch: *watch,
+                id: *id,
+                before: *before,
+            },
+            Self::Detail(watch, row) => QueryHeader::ToolDetail {
+                chat,
+                watch: *watch,
+                row,
+            },
+            Self::Do(Forget) => QueryHeader::Forget,
+            Self::Do(Cancel(run_id)) => QueryHeader::Cancel {
+                chat,
+                run_id,
+                id: Uuid::new_v4(),
+            },
+            Self::Do(Approve(request_id, approved)) => QueryHeader::Approve {
+                chat,
+                request_id,
+                approved: *approved,
+                id: Uuid::new_v4(),
+            },
+            Self::Do(Set(setting, value)) => {
+                if !matches!(setting.as_str(), "model" | "reasoning_effort") {
+                    return Err(Failure::Rejected);
+                }
+                QueryHeader::SetOption {
+                    chat,
+                    setting,
+                    value,
+                    id: Uuid::new_v4(),
+                }
             }
-
-            Self::List => json!({"op":"list"}),
-            Self::Folders(parent) => json!({"op":"folders","parent":parent}),
-            Self::Options => json!({"op":"options","chat":chat}),
-            Self::History(cursor) => json!({"op":"history","chat":chat,"cursor":cursor}),
-            Self::Child(watch, id, before) => {
-                json!({"op":"child","chat":chat,"watch":watch,"id":id,"before":before})
-            }
-            Self::Detail(watch, row) => {
-                json!({"op":"tool_detail","chat":chat,"watch":watch,"row":row})
-            }
-            Self::Do(Forget) => json!({"op":"forget"}),
-            Self::Do(op) => {
-                let mut v = match op {
-                    Cancel(run) => json!({"op":"cancel","chat":chat,"run_id":run}),
-                    Approve(request, approved) => {
-                        json!({"op":"approve","chat":chat,"request_id":request,"approved":approved})
-                    }
-                    Set(key, value) if matches!(key.as_str(), "model" | "reasoning_effort") => {
-                        json!({"op":"set_option","chat":chat,"setting":key,"value":value})
-                    }
-                    New(project) => json!({"op":"new","project":project}),
-                    _ => return Err(Failure::Rejected),
-                };
-                v["id"] = json!(Uuid::new_v4());
-                v
-            }
+            Self::Do(New(project)) => QueryHeader::New {
+                project: *project,
+                id: Uuid::new_v4(),
+            },
         };
         encode_header(&data, &[])
     }
+
     fn decode(&self, chat: &str, bytes: &[u8]) -> Result<Reply> {
-        let reply = parse_rpc(bytes)?;
+        let reply = match self {
+            Self::History(_) => parse_history_rpc(bytes)?,
+            Self::Child(..) => parse_child_rpc(bytes)?,
+            Self::List if bytes.len() > MIN_DIRECT_CATALOG_BODY => parse_catalog_rpc(bytes)?,
+            Self::Options | Self::Do(Action::Set(..))
+                if bytes.len() > MIN_DIRECT_CATALOG_BODY => parse_options_rpc(bytes)?,
+            _ => parse_rpc(bytes)?,
+        };
         if !self.accepts(chat, &reply) {
             return Err(Failure::Protocol);
         }
@@ -490,11 +621,16 @@ impl Query {
     }
 }
 
-fn read_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Vec<u8>> {
-    // Read into the response's own backing buffer. Ordinary one-chunk
-    // replies no longer need a second allocation and copy.
-    let mut bytes = vec![0; READ_BUFFER_BYTES];
-    let mut len = 0;
+fn read_rpc_bytes(read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Vec<u8>> {
+    // Bulk replies read into the response's own backing buffer.
+    read_rpc_tail(read, vec![0; READ_BUFFER_BYTES], 0)
+}
+
+fn read_rpc_tail(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize>,
+    mut bytes: Vec<u8>,
+    mut len: usize,
+) -> Result<Vec<u8>> {
     loop {
         if len == bytes.len() {
             if len == MAX_FRAME {
@@ -507,16 +643,16 @@ fn read_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Ve
             }
             let next_len = (len + READ_BUFFER_BYTES).min(MAX_FRAME);
             if len >= 512 * 1024 && next_len > bytes.capacity() {
-                // Large replies can end exactly at the allocation boundary.
-                // Probe EOF before doubling their backing buffer. Small replies
-                // and reads within already reserved space keep the bulk path.
                 let mut first = [0];
                 if read(&mut first)? == 0 {
                     break;
                 }
-                bytes.resize(next_len, 0);
-                bytes[len] = first[0];
-                len += 1;
+                let eof = extend_rpc_boundary(&mut read, &mut bytes, next_len - len, first[0])?;
+                len = bytes.len();
+                if eof {
+                    break;
+                }
+                continue;
             } else {
                 bytes.resize(next_len, 0);
             }
@@ -531,13 +667,481 @@ fn read_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Ve
     Ok(bytes)
 }
 
+// Only a partial block with confirmed EOF should use an exact growth.
+// Filled blocks keep geometric growth, including at the frame limit;
+// probing and requesting the block's remaining bytes works as before.
+#[inline(never)]
+fn extend_rpc_boundary(
+    read: &mut impl FnMut(&mut [u8]) -> Result<usize>,
+    bytes: &mut Vec<u8>,
+    room: usize,
+    first: u8,
+) -> Result<bool> {
+    let mut block = [0; READ_BUFFER_BYTES];
+    block[0] = first;
+    let mut got = 1;
+    while got < room {
+        let n = read(&mut block[got..room])?;
+        if n == 0 {
+            bytes.reserve_exact(got);
+            bytes.extend_from_slice(&block[..got]);
+            return Ok(true);
+        }
+        got += n;
+    }
+    bytes.extend_from_slice(&block[..got]);
+    Ok(false)
+}
+
+#[cfg(test)]
+#[test]
+fn partial_last_rpc_chunk_does_not_double_the_response_capacity() {
+    let length = 8 * READ_BUFFER_BYTES + 137;
+    let mut at = 0;
+    let mut probes = 0;
+    let reply = read_rpc_bytes(|out| {
+        probes += usize::from(out.len() == 1);
+        let count = out.len().min(length - at);
+        out[..count].fill(0x79);
+        at += count;
+        Ok(count)
+    }).unwrap();
+    assert_eq!(reply.len(), length);
+    assert_eq!(reply.capacity(), length);
+    assert_eq!(probes, 1);
+    assert!(reply.iter().all(|&byte| byte == 0x79));
+}
+
+const INLINE_REPLY_BYTES: usize = 192;
+
+enum SmallReplyBytes {
+    Inline { bytes: [u8; INLINE_REPLY_BYTES + 1], len: usize },
+    Spill(Vec<u8>),
+}
+
+impl std::ops::Deref for SmallReplyBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..*len],
+            Self::Spill(bytes) => bytes,
+        }
+    }
+}
+
+fn read_small_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<SmallReplyBytes> {
+    // Keep one extra byte for the EOF check at the inline boundary. A
+    // longer reply proves that it must spill without a separate probe.
+    let mut bytes = [0; INLINE_REPLY_BYTES + 1];
+    let mut len = 0;
+    while len < bytes.len() {
+        let got = read(&mut bytes[len..])?;
+        if got == 0 {
+            return Ok(SmallReplyBytes::Inline { bytes, len });
+        }
+        len += got;
+    }
+    let mut spill = vec![0; READ_BUFFER_BYTES];
+    spill[..len].copy_from_slice(&bytes);
+    read_rpc_tail(read, spill, len).map(SmallReplyBytes::Spill)
+}
+
 fn parse_rpc(bytes: &[u8]) -> Result<Reply> {
     parse(bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?)
+}
+
+const MAX_DIRECT_HISTORY_FRAME: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HistoryReplyKind {
+    History,
+}
+
+#[derive(Deserialize)]
+struct DirectHistoryReply {
+    #[serde(rename = "type")]
+    _kind: HistoryReplyKind,
+    chat: String,
+    cursor: HistoryCursor,
+    page: DirectHistoryPage,
+    // Flatten keeps Serde's old Content validation for unrecognized fields
+    // without making a new Desktop field retry the entire page decode.
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct DirectHistoryPage {
+    #[serde(deserialize_with = "decode_history_rows")]
+    messages: Vec<Message>,
+    older: Option<HistoryCursor>,
+    clipped: bool,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+fn decode_history_rows<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<Message>, D::Error> {
+    decode_buffered_rows::<D, Message, MAX_REPLY_ROWS>(de)
+}
+
+fn decode_catalog_rows<'de, D, T>(de: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let mut rows = decode_buffered_rows::<D, T, 0>(de)?;
+    // The legacy Content tree knows the incoming sequence length before it
+    // reserves. Match its final footprint even for non-power-of-two lists.
+    rows.shrink_to_fit();
+    Ok(rows)
+}
+
+fn decode_buffered_rows<'de, D, T, const COMPACT_LIMIT: usize>(de: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    // Keep the generic parser's Serde Content checks on each row and its
+    // nested fields, including unknown values. Don't hold everyone's
+    // intermediate tree until the last row has been read.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BufferedRow<T> {
+        Value(T),
+    }
+
+    decode_projected_rows::<D, BufferedRow<T>, T, _, COMPACT_LIMIT, { usize::MAX }>(de, |BufferedRow::Value(row)| row)
+}
+
+fn decode_projected_rows<'de, D, W, T, F, const LIMIT: usize, const STEP: usize>(
+    de: D, project: F,
+) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    W: Deserialize<'de>,
+    F: FnMut(W) -> T,
+{
+    struct Rows<W, T, F, const LIMIT: usize, const STEP: usize>(F, std::marker::PhantomData<fn(W) -> T>);
+    impl<'de, W, T, F, const LIMIT: usize, const STEP: usize> serde::de::Visitor<'de> for Rows<W, T, F, LIMIT, STEP>
+    where
+        W: Deserialize<'de>,
+        F: FnMut(W) -> T,
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("reply rows")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut rows = Vec::new();
+            while let Some(row) = seq.next_element::<W>()? {
+                // JSON doesn't report the length. Fixed-budget history pages
+                // needn't reserve 128 entries for 100 rows. Catalogs, which
+                // have no fixed row budget, keep normal geometric growth.
+                if rows.len() == rows.capacity() && rows.len() < LIMIT {
+                    let initial = if STEP == usize::MAX { 4 } else { 2 };
+                    let capacity = (2 * rows.len()).max(initial)
+                        .min(rows.len().saturating_add(STEP)).min(LIMIT);
+                    rows.reserve_exact(capacity - rows.len());
+                }
+                rows.push((self.0)(row));
+            }
+            Ok(rows)
+        }
+    }
+    de.deserialize_seq(Rows::<W, T, F, LIMIT, STEP>(project, std::marker::PhantomData))
+}
+
+// Including its required trailing newline, a body of this size or larger
+// is worth decoding one row at a time. Small catalogs skip speculation.
+const MIN_DIRECT_CATALOG_BODY: usize = 8 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CatalogReplyKind {
+    Chats,
+}
+
+#[derive(Deserialize)]
+struct DirectCatalogReply {
+    #[serde(rename = "type")]
+    _kind: CatalogReplyKind,
+    #[serde(deserialize_with = "decode_catalog_rows")]
+    chats: Vec<Chat>,
+    #[serde(default)]
+    folders: bool,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+fn parse_catalog_rpc(bytes: &[u8]) -> Result<Reply> {
+    let bytes = bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?;
+    // A large catalog does not need both the complete JSON tree and the
+    // decoded rows resident at once. Preserve the maximum frame bound and
+    // the established parser for other replies or shapes.
+    if bytes.len() < MAX_FRAME
+        && let Ok(DirectCatalogReply { chats, folders, .. }) = serde_json::from_slice(bytes)
+    {
+        return validate_reply(Reply::Chats { chats, folders });
+    }
+    parse(bytes)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OptionsReplyKind {
+    Options,
+}
+
+#[derive(Deserialize)]
+struct DirectOptionsReply {
+    #[serde(rename = "type")]
+    _kind: OptionsReplyKind,
+    chat: String,
+    settings: Vec<DirectSetting>,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct DirectSetting {
+    id: String,
+    name: String,
+    value: String,
+    #[serde(deserialize_with = "decode_model_choices")]
+    options: Vec<SettingChoice>,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+fn decode_model_choices<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<SettingChoice>, D::Error> {
+    #[derive(Deserialize)]
+    struct Choice {
+        group: Option<String>,
+        value: String,
+        name: String,
+        description: Option<String>,
+        // Like the tagged decoder, validate unknown field contents even
+        // though they never become part of the displayed choice. Decode
+        // known strings directly so escaped labels only become owned once.
+        #[serde(flatten)]
+        _extra: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+
+    let mut rows = decode_projected_rows::<D, Choice, SettingChoice, _, 0, { usize::MAX }>(de, |c| SettingChoice {
+        group: c.group,
+        value: c.value,
+        name: c.name,
+        description: c.description,
+    })?;
+    rows.shrink_to_fit();
+    Ok(rows)
+}
+
+fn parse_options_rpc(bytes: &[u8]) -> Result<Reply> {
+    let bytes = bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?;
+    // Transported model descriptors are nested inside one setting. Keep
+    // only one descriptor's intermediate tree, not the complete catalog.
+    // Larger frames, errors and shapes outside the direct codec keep the
+    // original parser. Query::accepts still binds the reply to this chat.
+    const MAX_DIRECT_OPTIONS_BODY: usize = MAX_FRAME / 2;
+    // Below this count, Serde's tagged decoder preallocates all output
+    // slots at once. Keep its exact final capacities in the direct path.
+    const MAX_DIRECT_OPTION_ROWS: usize = 8192;
+    if bytes.len() <= MAX_DIRECT_OPTIONS_BODY
+        && let Ok(DirectOptionsReply { chat, settings, .. }) = serde_json::from_slice(bytes)
+        && settings.len() <= MAX_DIRECT_OPTION_ROWS
+        && settings.iter().all(|setting| setting.options.len() <= MAX_DIRECT_OPTION_ROWS)
+    {
+        let mut settings: Vec<_> = settings.into_iter().map(|s| Setting {
+            id: s.id,
+            name: s.name,
+            value: s.value,
+            options: s.options,
+        }).collect();
+        settings.shrink_to_fit();
+        return validate_reply(Reply::Options { chat, settings });
+    }
+    parse(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn direct_model_options_keeps_original_choice_order_bytes_and_capacities() {
+    let choices: Vec<_> = (0..81).map(|row| SettingChoice {
+        group: Some("Group я".into()),
+        value: format!("route:{row:064x}"),
+        name: format!("Model 🦀 {row}"),
+        description: (row % 3 != 0).then(|| "line 1\nline 2".into()),
+    }).collect();
+    let settings = vec![Setting {
+        id: "model".into(), name: "Модель".into(),
+        value: choices[4].value.clone(), options: choices,
+    }];
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "type": "options", "chat": "current", "settings": settings,
+    })).unwrap();
+    bytes.push(b'\n');
+    assert!(bytes.len() > MIN_DIRECT_CATALOG_BODY);
+    let Reply::Options { settings: old, .. } = parse_rpc(&bytes).unwrap() else { panic!() };
+    let Reply::Options { settings: new, .. } = Query::Options.decode("current", &bytes).unwrap() else { panic!() };
+    assert_eq!(serde_json::to_vec(&old).unwrap(), serde_json::to_vec(&new).unwrap());
+    assert_eq!(old.capacity(), new.capacity());
+    assert_eq!(old[0].options.capacity(), new[0].options.capacity());
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChildReplyKind {
+    Child,
+}
+
+#[derive(Deserialize)]
+struct DirectChildReply {
+    #[serde(rename = "type")]
+    _kind: ChildReplyKind,
+    chat: String,
+    watch: Uuid,
+    id: Uuid,
+    before: Option<usize>,
+    page: DirectChildPage,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct DirectChildPage {
+    #[serde(deserialize_with = "decode_child_rows")]
+    messages: Vec<Message>,
+    older: Option<usize>,
+    active: bool,
+    clipped: bool,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+fn decode_child_rows<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<Message>, D::Error> {
+    // Decode known display text straight into its final owner. Metadata
+    // still uses the old Content checks for nested fields we don't display.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Metadata<T> { Value(T) }
+    impl<T> Metadata<T> {
+        fn value(self) -> T { let Self::Value(value) = self; value }
+    }
+
+    #[derive(Deserialize)]
+    struct OwnedRow {
+        id: String,
+        role: Role,
+        text: String,
+        streaming: bool,
+        #[serde(default)]
+        outside_context: bool,
+        prefix: Option<Metadata<HistoryCursor>>,
+        child: Option<Metadata<ChildLink>>,
+        timestamp_ms: Option<i64>,
+        tool_name: Option<String>,
+        tool_status: Option<String>,
+        tool_layout: Option<Metadata<ToolLayout>>,
+        turn: Option<Metadata<TurnInfo>>,
+        #[serde(flatten)]
+        _extra: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    // Leave at most three spare slots per page rather than rounding an
+    // ordinary archive page up to the next geometric allocation.
+    let mut rows = decode_projected_rows::<D, OwnedRow, Message, _, MAX_REPLY_ROWS, 4>(de, |row| Message {
+        id: row.id,
+        role: row.role,
+        text: row.text,
+        streaming: row.streaming,
+        outside_context: row.outside_context,
+        prefix: row.prefix.map(Metadata::value),
+        child: row.child.map(Metadata::value),
+        timestamp_ms: row.timestamp_ms,
+        tool_name: row.tool_name,
+        tool_status: row.tool_status,
+        tool_layout: row.tool_layout.map(Metadata::value),
+        turn: row.turn.map(Metadata::value),
+    })?;
+    rows.shrink_to_fit();
+    Ok(rows)
+}
+
+fn parse_child_rpc(bytes: &[u8]) -> Result<Reply> {
+    let bytes = bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?;
+    const MIN_DIRECT_CHILD_BODY: usize = 8 * 1024;
+    // Opening or polling a saved child is another bounded message page.
+    // Project just one message at a time instead of keeping the page's
+    // whole staging tree. Keep the same child validation and binding.
+    if (MIN_DIRECT_CHILD_BODY..=MAX_DIRECT_HISTORY_FRAME).contains(&bytes.len())
+        && let Ok(DirectChildReply { chat, watch, id, before, page, .. }) = serde_json::from_slice(bytes)
+    {
+        return validate_reply(Reply::Child {
+            chat, watch, id, before,
+            page: ChildPage { messages: page.messages, older: page.older, active: page.active, clipped: page.clipped },
+        });
+    }
+    parse(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn recent_child_pages_match_bulk_decoding_and_keep_their_exact_row_slots() {
+    let watch = Uuid::from_u128(1);
+    let id = Uuid::from_u128(2);
+    let rows: Vec<_> = (0..43).map(|row| serde_json::json!({
+        "id": format!("reply-{row}"),
+        "role": "assistant",
+        "text": "tool result: \"code\"\nфайл отчёта\t".repeat(37),
+        "streaming": false,
+        "annotation": {"display": true},
+    })).collect();
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "type": "child", "chat":"current", "watch":watch, "id":id,
+        "page":{"messages":rows, "older":200, "active":true, "clipped":false},
+    })).unwrap();
+    bytes.push(b'\n');
+    let Reply::Child { page: bulk, .. } = parse_rpc(&bytes).unwrap() else { panic!() };
+    let Reply::Child { page: compact, .. } = Query::Child(watch, id, None)
+        .decode("current", &bytes).unwrap() else { panic!() };
+    assert_eq!(serde_json::to_vec(&bulk).unwrap(), serde_json::to_vec(&compact).unwrap());
+    assert_eq!(bulk.messages.capacity(), compact.messages.capacity());
+}
+
+fn parse_history_rpc(bytes: &[u8]) -> Result<Reply> {
+    let bytes = bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?;
+    // Decode the page envelope directly. Only a single row needs to be
+    // buffered at once instead of staging all rows in the tagged Reply.
+    // Other reply types, incompatible envelopes and large frames still go
+    // through the established decoder.
+    if (32..=MAX_DIRECT_HISTORY_FRAME).contains(&bytes.len())
+        && let Ok(DirectHistoryReply { chat, cursor, page, .. }) = serde_json::from_slice(bytes)
+    {
+        return validate_reply(Reply::History {
+            chat,
+            cursor,
+            page: HistoryPage { messages: page.messages, older: page.older, clipped: page.clipped },
+        });
+    }
+    parse(bytes)
 }
 
 fn rpc(stream: &Stream, header: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
     stream.send_with_payload(header, payload).map_err(|_| Failure::Link)?;
     read_rpc_bytes(|buffer| stream.read_into(buffer).map_err(|_| Failure::Link))
+}
+
+fn rpc_small(stream: &Stream, header: &[u8], payload: &[u8]) -> Result<SmallReplyBytes> {
+    stream.send_with_payload(header, payload).map_err(|_| Failure::Link)?;
+    read_small_rpc_bytes(|buffer| stream.read_into(buffer).map_err(|_| Failure::Link))
 }
 
 pub struct Link {
@@ -575,7 +1179,7 @@ impl Link {
                 r#"{{"op":"pair","code":"{code}","name":"Proteus GPUI"}}"#
             ));
             let stream = link.client.stream().map_err(|_| Failure::Link)?;
-            if !matches!(parse_rpc(&rpc(&stream, data.as_bytes(), &[])?)?, Reply::Paired) {
+            if !matches!(parse_rpc(&rpc_small(&stream, data.as_bytes(), &[])?)?, Reply::Paired) {
                 return Err(Failure::Protocol);
             }
         }
@@ -583,9 +1187,29 @@ impl Link {
     }
     pub fn query(&self, chat: &str, query: &Query) -> Result<Reply> {
         let request = query.encode(chat)?;
+        if query.expects_small_reply() {
+            return self.ahead.foreground_with(chat, query, || {
+                let stream = self.client.stream().map_err(|_| Failure::Link)?;
+                rpc_small(&stream, &request.header, request.payload)
+            });
+        }
         self.ahead.foreground(chat, query, || {
             let stream = self.client.stream().map_err(|_| Failure::Link)?;
             rpc(&stream, &request.header, request.payload)
+        })
+    }
+
+    pub(crate) fn request_stream(&self) -> Result<Arc<Stream>> {
+        self.client.stream().map(Arc::new).map_err(|_| Failure::Link)
+    }
+
+    pub(crate) fn read_child(
+        &self, stream: &Stream, chat: &str, watch: Uuid, id: Uuid, before: Option<usize>,
+    ) -> Result<Reply> {
+        let query = Query::Child(watch, id, before);
+        let request = query.encode(chat)?;
+        self.ahead.foreground(chat, &query, || {
+            rpc(stream, &request.header, request.payload)
         })
     }
     pub fn cancel(&self) {
@@ -596,7 +1220,7 @@ impl Link {
     /// even while the remote is still accepting its first request.
     pub fn watch_stream(&self) -> Result<Arc<Stream>> {
         self.stop_prefetch();
-        self.client.stream().map(Arc::new).map_err(|_| Failure::Link)
+        self.request_stream()
     }
 
     pub fn start_watch(stream: &Stream, chat: &str) -> Result<()> {
@@ -620,6 +1244,7 @@ pub struct Frames {
     bytes: Vec<u8>,
     smaller_frames: u8,
     idle_pings: u8,
+    legacy_state: bool,
 }
 impl Frames {
     pub fn feed(
@@ -642,10 +1267,10 @@ impl Frames {
             };
             let reply = if self.bytes.is_empty() {
                 // A line already contained in the transport chunk needs no scratch copy.
-                parse(line)?
+                parse_watch(line, &mut self.legacy_state)?
             } else {
                 append_frame_part(&mut self.bytes, line);
-                parse(&self.bytes)?
+                parse_watch(&self.bytes, &mut self.legacy_state)?
             };
             self.bytes.clear();
             let capacity = self.bytes.capacity();

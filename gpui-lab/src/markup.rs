@@ -2,11 +2,11 @@
 //! Keep the original message for copy and a separate, selectable display line.
 pub(crate) use markdown::mdast::AlignKind;
 use markdown::{ParseOptions, mdast::Node, to_mdast};
-use std::{collections::VecDeque, fmt, ops::{Deref, Range}, sync::Arc};
+use std::{collections::VecDeque, fmt, mem::size_of, ops::Range, sync::Arc};
 
 #[derive(Clone, Default, Debug)]
-pub struct Text {
-    pub value: String,
+pub struct Text<T = String> {
+    pub value: T,
     pub spans: Vec<(Range<usize>, Style)>,
 }
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
@@ -33,18 +33,109 @@ impl Placement {
     }
 }
 #[derive(Clone, Debug)]
-pub enum Block {
+pub enum Block<T = String> {
     Paragraph {
-        text: Text,
+        text: Text<T>,
         prefix: String,
         heading: u8,
         quote: bool,
         depth: usize,
     },
-    Code(String, String, Placement),
-    Table(Vec<Vec<String>>, Vec<AlignKind>, Placement),
+    Code(String, T, Placement),
+    Table(Table<T>, Box<[AlignKind]>, Placement),
     Rule(Placement),
 }
+impl Block {
+    fn into_renderable<T: From<String>>(self) -> Block<T> {
+        match self {
+            Self::Paragraph { text, prefix, heading, quote, depth } => Block::Paragraph {
+                text: Text { value: text.value.into(), spans: text.spans },
+                prefix, heading, quote, depth,
+            },
+            Self::Code(language, text, placement) => Block::Code(language, text.into(), placement),
+            Self::Table(rows, align, placement) => Block::Table(
+                Table {
+                    cells: rows.cells.into_vec().into_iter().map(T::from).collect(),
+                    row_ends: rows.row_ends,
+                },
+                align,
+                placement,
+            ),
+            Self::Rule(placement) => Block::Rule(placement),
+        }
+    }
+}
+
+// Charge the backing array lengths below. A boxed slice roundtrip makes
+// this exact without depending on Vec's in-place collection specialization.
+fn exact_vec<T>(items: impl Iterator<Item = T>) -> Vec<T> {
+    items.collect::<Vec<_>>().into_boxed_slice().into_vec()
+}
+
+// Pack the cells without allocating a Vec for every row. Equal adjacent
+// offsets represent empty rows; short rows remain short, not padded.
+#[derive(Clone)]
+pub struct Table<T = String> {
+    cells: Box<[T]>,
+    row_ends: Box<[usize]>,
+}
+
+impl Table {
+    fn new(children: Vec<Node>, columns: usize) -> Self {
+        let count = children.iter().map(|row| match row {
+            Node::TableRow(row) => row.children.len().min(columns),
+            _ => 0,
+        }).sum();
+        let mut cells = Vec::with_capacity(count);
+        let mut row_ends = Vec::with_capacity(children.len());
+        Self::append_rows(children, columns, &mut cells, &mut row_ends);
+        Self { cells: cells.into_boxed_slice(), row_ends: row_ends.into_boxed_slice() }
+    }
+
+    fn append_rows(
+        children: impl IntoIterator<Item = Node>,
+        columns: usize,
+        cells: &mut Vec<String>,
+        row_ends: &mut Vec<usize>,
+    ) {
+        for node in children {
+            let Node::TableRow(row) = node else { continue };
+            cells.extend(row.children.into_iter().take(columns).filter_map(|cell| match cell {
+                Node::TableCell(cell) => Some(table_cell(cell.children)),
+                _ => None,
+            }));
+            row_ends.push(cells.len());
+        }
+    }
+}
+
+impl<T> Table<T> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[T]> {
+        let mut start = 0;
+        self.row_ends.iter().map(move |&end| {
+            let row = &self.cells[start..end];
+            start = end;
+            row
+        })
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Table<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+#[cfg(test)]
+impl<T> std::ops::Index<usize> for Table<T> {
+    type Output = [T];
+
+    fn index(&self, index: usize) -> &Self::Output {
+        let start = index.checked_sub(1).map_or(0, |i| self.row_ends[i]);
+        &self.cells[start..self.row_ends[index]]
+    }
+}
+
 fn footnote_marker(id: &str) -> String {
     format!("[^{id}]")
 }
@@ -181,6 +272,10 @@ fn collect_children(
     }
 }
 
+const BULLET: &str = "•";
+const CHECKED: &str = "☑";
+const UNCHECKED: &str = "☐";
+
 fn empty_list_item(out: &mut Vec<Block>, depth: usize, prefix: &str, quote: bool) {
     out.push(Block::Paragraph {
         text: Text::default(),
@@ -203,10 +298,10 @@ fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: 
                 let Node::ListItem(item) = elem else { continue };
                 let first = out.len();
                 let mark = match item.checked {
-                    Some(true) => "☑".into(),
-                    Some(false) => "☐".into(),
+                    Some(true) => CHECKED.into(),
+                    Some(false) => UNCHECKED.into(),
                     None if l.ordered => format!("{}.", l.start.unwrap_or(1) as usize + n),
-                    None => "•".into(),
+                    None => BULLET.into(),
                 };
                 collect_children(out, item.children, depth + 1, &mark, quote);
                 if out.len() == first {
@@ -254,18 +349,8 @@ fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: 
             // every short row with new strings and UI elements.
             let columns = t.align.len();
             out.push(Block::Table(
-                t.children
-                    .into_iter()
-                    .filter_map(|row| match row {
-                        Node::TableRow(row) => Some(row.children),
-                        _ => None,
-                    })
-                    .map(|cells| cells.into_iter().take(columns).filter_map(|cell| match cell {
-                        Node::TableCell(cell) => Some(table_cell(cell.children)),
-                        _ => None,
-                    }).collect())
-                    .collect(),
-                t.align,
+                Table::new(t.children, columns),
+                t.align.into_boxed_slice(),
                 Placement::new(depth, prefix, quote),
             ));
         }
@@ -292,54 +377,77 @@ fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: 
         }
     }
 }
-pub(crate) enum AnswerProjection<'a> {
+pub(crate) enum AnswerProjection<'a, T> {
     Plain(&'a str),
-    Blocks(Projection),
+    SharedPlain(Arc<str>),
+    Blocks(Projection<T>),
 }
 
-pub(crate) enum Projection {
+pub(crate) enum Projection<T> {
     Transient(Vec<Block>),
-    Retained(Arc<Vec<Block>>),
+    Retained(Arc<Vec<Block<T>>>),
 }
 
-impl Deref for Projection {
-    type Target = [Block];
-
-    fn deref(&self) -> &[Block] {
+#[cfg(test)]
+impl<T: std::fmt::Debug> std::fmt::Debug for Projection<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transient(blocks) => blocks,
-            Self::Retained(blocks) => blocks,
+            Self::Transient(blocks) => blocks.fmt(f),
+            Self::Retained(blocks) => blocks.fmt(f),
         }
     }
 }
 
-impl fmt::Debug for Projection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.deref(), f)
+/// A byte-budgeted cache of the renderer's cloneable text. Source equality
+/// matters: the same row ID may get a different history fragment.
+#[derive(Default)]
+pub(crate) struct Cache<T> {
+    finished: VecDeque<Entry<T>>,
+    live: Option<LiveProjection<T>>,
+}
+
+enum LiveProjection<T> {
+    Plain(Arc<str>),
+    Rich {
+        source: Box<str>,
+        blocks: Arc<Vec<Block<T>>>,
+    },
+}
+
+impl<T> LiveProjection<T> {
+    fn source(&self) -> &str {
+        match self {
+            Self::Plain(text) => text,
+            Self::Rich { source, .. } => source,
+        }
     }
 }
 
-/// A small cache for frequently repainted finished rows. Streaming text
-/// and large documents keep the transient path. Source equality matters:
-/// the same row ID may get a different history fragment.
-#[derive(Default)]
-pub(crate) struct Cache(VecDeque<(String, Arc<Vec<Block>>)>);
+struct Entry<T> {
+    source: Box<str>,
+    blocks: Arc<Vec<Block<T>>>,
+    bytes: usize,
+}
 
-impl Cache {
+impl<T: From<String>> Cache<T> {
     const MAX_ENTRIES: usize = 8;
-    const MAX_SOURCE_BYTES: usize = 16 * 1024;
-    const MAX_ENTRY_BYTES: usize = 32 * 1024;
+    const MAX_BYTES: usize = 256 * 1024;
+    // A large answer must not use the whole cache by itself.
+    const MAX_ENTRY_BYTES: usize = Self::MAX_BYTES / 2;
+    const MIN_LIVE_SOURCE: usize = 256;
+    const MAX_LIVE_SOURCE: usize = 8 * 1024;
+    const MAX_LIVE_BYTES: usize = 32 * 1024;
 
     /// The reader discarded its paged archive. Do not retain cached
     /// Markdown unless the same source still exists in the live window.
     pub(crate) fn retain_live<'a>(&mut self, sources: impl Iterator<Item = &'a str> + Clone) {
-        self.0.retain(|(source, _)| sources.clone().any(|live| live == source));
-        if self.0.is_empty() {
-            self.0 = VecDeque::new();
+        self.finished.retain(|entry| sources.clone().any(|live| live == entry.source.as_ref()));
+        if self.finished.is_empty() {
+            self.finished = VecDeque::new();
         }
     }
 
-    pub(crate) fn answer<'a>(&mut self, source: &'a str, streaming: bool) -> AnswerProjection<'a> {
+    pub(crate) fn answer<'a>(&mut self, source: &'a str, streaming: bool) -> AnswerProjection<'a, T> {
         if plain_source(source) {
             // The renderer can build its shared text directly from the
             // message; do not allocate a temporary String and block vector.
@@ -349,81 +457,140 @@ impl Cache {
         }
     }
 
+    pub(crate) fn retain_live_answer(&mut self, source: Option<&str>) {
+        if self.live.as_ref().is_some_and(|entry| Some(entry.source()) != source) {
+            self.live = None;
+        }
+    }
+
+    /// Only the current live assistant may use this slot. A redraw of the
+    /// same text can reuse its parse; new bytes always take the full GFM path.
+    pub(crate) fn live_answer<'a>(&mut self, source: &'a str) -> AnswerProjection<'a, T> {
+        if !(Self::MIN_LIVE_SOURCE..=Self::MAX_LIVE_SOURCE).contains(&source.len()) {
+            self.live = None;
+            return self.answer(source, true);
+        }
+        if let Some(entry) = &self.live {
+            if entry.source() == source {
+                return match entry {
+                    LiveProjection::Plain(text) => AnswerProjection::SharedPlain(text.clone()),
+                    LiveProjection::Rich { blocks, .. } => {
+                        AnswerProjection::Blocks(Projection::Retained(blocks.clone()))
+                    }
+                };
+            }
+            // Retire the previous projection before parsing even when
+            // a caller has not pruned the slot.
+            self.live = None;
+        }
+        let projection = self.answer(source, true);
+        let blocks = match projection {
+            AnswerProjection::Plain(text) => {
+                // The same backing checks exact source equality and feeds the
+                // text element. No second retained copy just for matching.
+                let text = Arc::<str>::from(text);
+                self.live = Some(LiveProjection::Plain(text.clone()));
+                return AnswerProjection::SharedPlain(text);
+            }
+            AnswerProjection::Blocks(Projection::Transient(blocks)) => blocks,
+            other => return other,
+        };
+        let header = size_of::<LiveProjection<T>>() + size_of::<Vec<Block<T>>>() + 2 * size_of::<usize>();
+        if header + source.len() + projection_bytes::<T>(&blocks) > Self::MAX_LIVE_BYTES {
+            return AnswerProjection::Blocks(Projection::Transient(blocks));
+        }
+        let blocks = Arc::new(exact_vec(blocks.into_iter().map(Block::into_renderable::<T>)));
+        self.live = Some(LiveProjection::Rich {
+            source: source.into(),
+            blocks: blocks.clone(),
+        });
+        AnswerProjection::Blocks(Projection::Retained(blocks))
+    }
+
     #[cfg(test)]
-    fn blocks(&mut self, source: &str, streaming: bool) -> Projection {
+    fn blocks(&mut self, source: &str, streaming: bool) -> Projection<T> {
         match self.answer(source, streaming) {
             AnswerProjection::Plain(text) => Projection::Transient(vec![literal_paragraph(text)]),
+            AnswerProjection::SharedPlain(text) => Projection::Transient(vec![literal_paragraph(&text)]),
             AnswerProjection::Blocks(blocks) => blocks,
         }
     }
 
-    fn rich_blocks(&mut self, source: &str, streaming: bool) -> Projection {
-        if streaming || source.len() > Self::MAX_SOURCE_BYTES || source.is_empty() {
+    fn rich_blocks(&mut self, source: &str, streaming: bool) -> Projection<T> {
+        if streaming || source.len() >= Self::MAX_ENTRY_BYTES || source.is_empty() {
             return Projection::Transient(parse_blocks(source));
         }
-        if let Some(index) = self.0.iter().position(|(text, _)| text == source) {
-            let hit = self.0.remove(index).expect("located cache entry");
-            let result = hit.1.clone();
-            self.0.push_back(hit);
+        if let Some(index) = self.finished.iter().position(|entry| entry.source.as_ref() == source) {
+            let hit = self.finished.remove(index).expect("located cache entry");
+            let result = hit.blocks.clone();
+            self.finished.push_back(hit);
             return Projection::Retained(result);
         }
         let parsed = parse_blocks(source);
-        // Dense formatting can have many more bytes of runs and cells than
-        // source. Budget the projection plus the shared allocation header.
-        let header = std::mem::size_of::<Vec<Block>>() + 2 * std::mem::size_of::<usize>();
-        if source.len() + projection_bytes(&parsed) + header > Self::MAX_ENTRY_BYTES {
+        let header = size_of::<Vec<Block<T>>>() + 2 * size_of::<usize>();
+        let bytes = projection_bytes::<T>(&parsed) + header + source.len();
+        if bytes > Self::MAX_ENTRY_BYTES {
             return Projection::Transient(parsed);
         }
-        let parsed = Arc::new(parsed);
-        if self.0.len() == Self::MAX_ENTRIES {
-            self.0.pop_front();
+
+        // Budget backing capacities, not text lengths. Different sizes can
+        // use the same total budget without re-parsing a 20–60 KiB answer
+        // at every repaint. Hits don't rescan the allocation costs.
+        if self.finished.capacity() == 0 {
+            self.finished = VecDeque::with_capacity(Self::MAX_ENTRIES);
         }
-        self.0.push_back((source.to_owned(), parsed.clone()));
-        Projection::Retained(parsed)
+        let budget = Self::MAX_BYTES - self.finished.capacity() * size_of::<Entry<T>>();
+        let mut used = self.finished.iter().map(|entry| entry.bytes).sum::<usize>();
+        while self.finished.len() == Self::MAX_ENTRIES || used + bytes > budget {
+            used -= self.finished.pop_front().expect("occupied cache budget").bytes;
+        }
+        let blocks = Arc::new(exact_vec(parsed.into_iter().map(Block::into_renderable::<T>)));
+        self.finished.push_back(Entry { source: source.into(), blocks: blocks.clone(), bytes });
+        Projection::Retained(blocks)
     }
 }
 
-fn projection_bytes(blocks: &[Block]) -> usize {
-    std::mem::size_of_val(blocks)
-        + blocks
-            .iter()
-            .map(|block| match block {
-                Block::Paragraph { text, prefix, .. } => {
-                    text.value.len() + std::mem::size_of_val(text.spans.as_slice()) + prefix.len()
-                }
-                Block::Code(language, code, place) => {
-                    language.len() + code.len() + place.prefix.len()
-                }
-                Block::Table(rows, align, place) => {
-                    place.prefix.len()
-                        + std::mem::size_of_val(align.as_slice())
-                        + std::mem::size_of_val(rows.as_slice())
-                        + rows
-                            .iter()
-                            .map(|cells| {
-                                std::mem::size_of_val(cells.as_slice())
-                                    + cells.iter().map(String::len).sum::<usize>()
-                            })
-                            .sum::<usize>()
-                }
-                Block::Rule(place) => place.prefix.len(),
-            })
-            .sum::<usize>()
+fn projection_bytes<T>(blocks: &[Block]) -> usize {
+    fn vector_bytes<T>(v: &Vec<T>) -> usize {
+        v.capacity() * size_of::<T>()
+    }
+    fn shared_heap(text: &str) -> usize {
+        // A conservative bound for GPUI's shared heap string, even when a
+        // short string is actually inlined. Converted arrays use exact_vec.
+        let align = size_of::<usize>();
+        (text.len() + 2 * align).next_multiple_of(align)
+    }
+    blocks.len() * size_of::<Block<T>>()
+        + blocks.iter().map(|block| match block {
+            Block::Paragraph { text, prefix, .. } => {
+                shared_heap(&text.value) + vector_bytes(&text.spans) + prefix.capacity()
+            }
+            Block::Code(language, code, place) => {
+                language.capacity() + shared_heap(code) + place.prefix.capacity()
+            }
+            Block::Table(rows, align, place) => {
+                place.prefix.capacity()
+                    + std::mem::size_of_val(align.as_ref())
+                    + std::mem::size_of_val(rows.row_ends.as_ref())
+                    + rows.cells.len() * size_of::<T>()
+                    + rows.cells.iter().map(|cell| shared_heap(cell)).sum::<usize>()
+            }
+            Block::Rule(place) => place.prefix.capacity(),
+        }).sum::<usize>()
 }
 
-/// Streaming chat frequently has a single line of ordinary prose so far.
-/// Only skip the parser when no block/inline construct or GFM autolink
-/// can start. Everything outside this deliberately narrow case is parsed.
-fn plain_source(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let Some(&first) = bytes.first() else { return false };
-    !first.is_ascii_digit()
-        && source.trim() == source
-        && bytes.iter().enumerate().all(|(at, &byte)| match byte {
-            b'w' | b'W' => !bytes[at..]
-                .get(..4)
-                .is_some_and(|w| w.eq_ignore_ascii_case(b"www.")),
-            0xef => !bytes[at..].starts_with(&[0xef, 0xbb, 0xbf]), // UTF-8 BOM
+// Classify the byte once. Only an ASCII w or the lead byte of a
+// potential BOM needs to look at adjacent bytes before taking the fast path.
+const PROSE: u8 = 0;
+const CONTEXTUAL: u8 = 2;
+const MARKUP: u8 = 1;
+
+const PLAIN_BYTES: [u8; 256] = {
+    let mut classes = [MARKUP; 256];
+    let mut i = 0;
+    while i < classes.len() {
+        classes[i] = match i as u8 {
+            b'w' | b'W' | 0xef => CONTEXTUAL,
             b'a'..=b'z'
             | b'A'..=b'Z'
             | b'0'..=b'9'
@@ -436,9 +603,48 @@ fn plain_source(source: &str) -> bool {
             | b'"'
             | b';'
             | b'%'
-            | 128..=255 => true,
+            | 128..=255 => PROSE,
+            _ => MARKUP,
+        };
+        i += 1;
+    }
+    classes
+};
+
+/// Streaming chat frequently has a single line of ordinary prose so far.
+/// Only skip the parser when no block/inline construct or GFM autolink
+/// can start. Everything outside this deliberately narrow case is parsed.
+#[inline(never)]
+fn plain_source(source: &str) -> bool {
+    source.as_bytes().first().is_some_and(|first| !first.is_ascii_digit())
+        && literal_inline(source)
+}
+
+#[inline]
+fn literal_inline(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    source.trim() == source
+        && bytes.iter().enumerate().all(|(at, &byte)| match PLAIN_BYTES[usize::from(byte)] {
+            PROSE => true,
+            // Check the period first. Words with a w and runs of dots
+            // are common, but almost none can start a GFM autolink.
+            CONTEXTUAL if byte == 0xef => !bytes[at..].starts_with(&[0xef, 0xbb, 0xbf]),
+            CONTEXTUAL => bytes.get(at + 3) != Some(&b'.')
+                || !bytes[at..at + 3].eq_ignore_ascii_case(b"www"),
             _ => false,
         })
+}
+
+#[cfg(test)]
+#[test]
+fn plain_gate_rejects_late_markup_and_accepts_letter_or_dot_runs() {
+    let prefix = "Обычный текст 🦀. ".repeat(800);
+    for tail in ["вот слово", "W", "WWW", "w..w", "...", "wi.w", "᠎"] {
+        assert!(plain_source(&format!("{prefix}{tail}")), "{tail}");
+    }
+    for tail in ["wWw.", "**format**", "\u{feff}byte order mark", "\u{a0}", "contact@example.com", "\r\n"] {
+        assert!(!plain_source(&format!("{prefix}{tail}")), "{tail}");
+    }
 }
 
 #[cfg(test)]
@@ -464,9 +670,325 @@ fn blocks(source: &str) -> Vec<Block> {
     plain_paragraph(source).map_or_else(|| parse_blocks(source), |plain| vec![plain])
 }
 
+// Exact subset of GFM: unindented, single-line prose paragraphs
+// separated by one empty line. In particular, hard breaks, ordered lists,
+// escaping, links and all other rich cases keep the complete parser.
+fn plain_paragraphs(source: &str) -> Option<Vec<Block>> {
+    if source.len() < 4 * 1024 || PLAIN_BYTES[source.as_bytes()[0] as usize] == MARKUP {
+        return None;
+    }
+    let paragraphs = source.split("\n\n");
+    let mut check = paragraphs.clone();
+    let first = check.next()?;
+    if first.len() == source.len() || !plain_source(first) || !check.all(plain_source) {
+        return None;
+    }
+    Some(paragraphs.map(literal_paragraph).collect())
+}
+
+// These are independent top-level paragraphs. An alphabetical first
+// character rules out block prefixes, and there is no following line in a
+// paragraph for a heading/table delimiter. Brackets, angle syntax and
+// escapes (including document-wide references) stay on the complete parser.
+fn batchable_paragraph(p: &str) -> bool {
+    p.len() <= 8 * 1024
+        && p.chars().next().is_some_and(char::is_alphabetic)
+        && p.trim_end() == p
+        && !p.bytes().any(|b| b.is_ascii_control() || matches!(b, b'[' | b']' | b'<' | b'>' | b'\\'))
+}
+
+fn batched_rich_paragraphs(source: &str) -> Option<Vec<Block>> {
+    const BATCH_BYTES: usize = 16 * 1024;
+    if !(40 * 1024..=96 * 1024).contains(&source.len()) {
+        return None;
+    }
+    // Verify the entire input before producing any blocks. Each batch ends
+    // at a blank line; emphasis, inline code and autolinks are then local
+    // to one paragraph even though the parser is still the full GFM parser.
+    let mut rest = source.strip_suffix('\n').unwrap_or(source);
+    // Reject a trailing code fence, definition or other block before
+    // scanning a long prefix that would immediately go through GFM again.
+    if let Some((_, last)) = rest.rsplit_once("\n\n")
+        && !batchable_paragraph(last)
+    {
+        return None;
+    }
+    if !rest.split("\n\n").all(batchable_paragraph) {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let options = ParseOptions::gfm();
+    while !rest.is_empty() {
+        let part = if rest.len() > BATCH_BYTES {
+            let cut = rest[..rest.floor_char_boundary(BATCH_BYTES)].rfind("\n\n")?;
+            let (part, suffix) = rest.split_at(cut);
+            rest = &suffix[2..];
+            part
+        } else {
+            std::mem::take(&mut rest)
+        };
+        let Node::Root(doc) = to_mdast(part, &options).ok()? else {
+            return None;
+        };
+        if !doc.children.iter().all(|node| matches!(node, Node::Paragraph(_))) {
+            return None;
+        }
+        collect_children(&mut out, doc.children, 0, "", false);
+    }
+    Some(out)
+}
+
+// Only a verified rectangular row may be split this way. The normal
+// parser still handles escaped separators and any nonliteral cell content.
+fn literal_table_cells(row: &str) -> impl Iterator<Item = &str> {
+    row[1..row.len() - 1].split('|').map(|cell| cell.trim_matches(' '))
+}
+
+// A standalone, rectangular GFM table has independent body rows. Parse
+// bounded batches with the same header and alignment; only the packed output
+// survives a batch. A mixed document, ragged rows or escapes need the full
+// parser so neither block boundaries nor document references can change.
+fn batched_table(source: &str) -> Option<Block> {
+    const BATCH_BYTES: usize = 16 * 1024;
+    const ROW_BYTES: usize = 8 * 1024;
+    if !source.starts_with('|') || !(32 * 1024..=96 * 1024).contains(&source.len()) {
+        return None;
+    }
+    let (header, rest) = source.split_once('\n')?;
+    let (delimiter, body) = rest.split_once('\n')?;
+    let prefix = &source[..source.len() - body.len()];
+    let cells_of = |line: &str| {
+        let line = line.strip_prefix('|')?.strip_suffix('|')?;
+        if line.len() > ROW_BYTES {
+            return None;
+        }
+        let mut cols = 1;
+        for b in line.bytes() {
+            if b == b'\\' || b.is_ascii_control() {
+                return None;
+            }
+            cols += usize::from(b == b'|');
+        }
+        Some(cols)
+    };
+    if prefix.len() > 1024 || body.is_empty() {
+        return None;
+    }
+    let columns = cells_of(header)?;
+    let alignment = delimiter.strip_prefix('|')?.strip_suffix('|')?.split('|');
+    let last = body.strip_suffix('\n').unwrap_or(body).rsplit('\n').next()?;
+    if !(2..=32).contains(&columns) || cells_of(delimiter) != Some(columns)
+        || !alignment.into_iter().all(|cell| {
+            let cell = cell.trim_matches(' ');
+            let cell = cell.strip_prefix(':').unwrap_or(cell);
+            let cell = cell.strip_suffix(':').unwrap_or(cell);
+            !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+        })
+        || cells_of(last) != Some(columns)
+    {
+        return None;
+    }
+    let mut rows = 1;
+    let mut literal = literal_table_cells(last).all(literal_inline);
+    for row in body.split_terminator('\n') {
+        if cells_of(row) != Some(columns) {
+            return None;
+        }
+        literal = literal && literal_table_cells(row).all(literal_inline);
+        rows += 1;
+    }
+    let mut cells = Vec::with_capacity(rows * columns);
+    let mut row_ends = Vec::with_capacity(rows);
+    let mut align = None;
+    let mut scratch = String::new();
+    let options = ParseOptions::gfm();
+    let mut flush = |start: usize, end: usize, row_count: usize| -> Option<()> {
+        let part = if start == 0 {
+            &source[..prefix.len() + end]
+        } else {
+            scratch.clear();
+            scratch.push_str(prefix);
+            scratch.push_str(&body[start..end]);
+            &scratch
+        };
+        let Node::Root(mut root) = to_mdast(part, &options).ok()? else { return None };
+        if root.children.len() != 1 {
+            return None;
+        }
+        let Node::Table(table) = root.children.pop()? else { return None };
+        if table.align.len() != columns || table.children.len() != row_count + 1
+            || table.children.iter().any(|r| !matches!(r, Node::TableRow(r) if r.children.len() == columns))
+        {
+            return None;
+        }
+        let mut items = table.children.into_iter();
+        if start == 0 {
+            align = Some(table.align.into_boxed_slice());
+        } else {
+            items.next(); // The synthetic header was already projected.
+        }
+        Table::append_rows(items, columns, &mut cells, &mut row_ends);
+        Some(())
+    };
+    if literal {
+        // The exact GFM header/alignment is kept, including formatted header
+        // cells. A data cell with no inline grammar needs only its text.
+        flush(0, 0, 0)?;
+        for line in body.split_terminator('\n') {
+            cells.extend(literal_table_cells(line).map(str::to_owned));
+            row_ends.push(cells.len());
+        }
+    } else {
+        let (mut start, mut end, mut count) = (0, 0, 0);
+        for line in body.split_inclusive('\n') {
+            if end - start + line.len() > BATCH_BYTES {
+                flush(start, end, count)?;
+                start = end;
+                count = 0;
+            }
+            end += line.len();
+            count += 1;
+        }
+        flush(start, end, count)?;
+    }
+    debug_assert_eq!(row_ends.len(), rows);
+    debug_assert_eq!(cells.len(), rows * columns);
+    Some(Block::Table(
+        Table { cells: cells.into_boxed_slice(), row_ends: row_ends.into_boxed_slice() },
+        align?, Placement::new(0, "", false),
+    ))
+}
+
+// A top-level fenced body is literal. Keep the existing GFM parser for its
+// opener, closer and surrounding blocks, but don't tokenize the entire body
+// just to copy it into one Code node. Certify the node in the compact parse
+// before moving the original bytes into it. Other shapes keep the full parser.
+fn compact_large_fence(source: &str) -> Option<Node> {
+    const MIN_BODY: usize = 16 * 1024;
+    const MAX_CONTEXT: usize = 4 * 1024;
+    if !(MIN_BODY..=96 * 1024).contains(&source.len()) {
+        return None;
+    }
+    let head = &source[..source.floor_char_boundary(MAX_CONTEXT)];
+    // The body candidate must start at column zero. Search for the first
+    // marker in the bounded prefix; don't walk every line of other answers.
+    let opening = if head.starts_with("```") || head.starts_with("~~~") {
+        0
+    } else {
+        [head.find("\n```"), head.find("\n~~~")].into_iter().flatten().min()? + 1
+    };
+    let (fence, _) = head[opening..].split_once('\n')?;
+    let start = opening + fence.len() + 1;
+    let marker = fence.as_bytes()[0];
+    let marks = fence.bytes().take_while(|&byte| byte == marker).count();
+    let mut end = start;
+    for line in source[start..].split_inclusive('\n') {
+        if line.bytes().any(|b| matches!(b, 0 | b'\r')) {
+            return None;
+        }
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let indent = line.len() - trimmed.len();
+        if trimmed.as_bytes().first() == Some(&marker) {
+            let run = trimmed.bytes().take_while(|&b| b == marker).count();
+            if run >= marks && trimmed[run..].trim_matches([' ', '\t', '\n']).is_empty() {
+                // Do not approximate tab expansion when deciding whether a
+                // line is a closing fence. Let the regular parser handle it.
+                if line.as_bytes()[..indent].contains(&b'\t') {
+                    return None;
+                }
+                if indent <= 3 {
+                    break;
+                }
+            }
+        }
+        end += line.len();
+    }
+    if end - start < MIN_BODY || source.len() - end > MAX_CONTEXT {
+        return None;
+    }
+    let literal = &source[start..end];
+    let sentinel = if literal.ends_with('\n') { "x\n" } else { "x" };
+    let mut compact = String::with_capacity(start + sentinel.len() + source.len() - end);
+    compact.push_str(&source[..start]);
+    compact.push_str(sentinel);
+    compact.push_str(&source[end..]);
+    let Node::Root(mut root) = to_mdast(&compact, &ParseOptions::gfm()).ok()? else { return None };
+    let code = root.children.iter_mut().find_map(|node| match node {
+        Node::Code(code) if code.value == "x"
+            && code.position.as_ref().is_some_and(|pos| pos.start.offset == opening) => Some(code),
+        _ => None,
+    })?;
+    // Like the pinned GFM compiler's raw-flow trim, omit exactly one
+    // framing newline, not trailing spaces or extra blank code lines.
+    code.value = literal.strip_suffix('\n').unwrap_or(literal).to_owned();
+    Some(Node::Root(root))
+}
+
+// An entire list of simple, unindented lines needs no whole-document AST.
+// Keep the same markers and paragraph depth as the GFM projection. Blank
+// lines, wrapping, mixed markers and richer item text use the full parser.
+fn plain_list(source: &str) -> Option<Vec<Block>> {
+    if !(8 * 1024..=96 * 1024).contains(&source.len())
+        || !matches!(source.as_bytes(), [b'-' | b'+' | b'*', b' ', ..])
+    {
+        return None;
+    }
+    let marker = &source[..2];
+    fn item<'a>(line: &'a str, marker: &str) -> Option<(&'a str, &'static str)> {
+        let text = line.strip_prefix(marker)?;
+        Some(match text.as_bytes() {
+            [b'[', b' ', b']', b' ', ..] => (&text[4..], UNCHECKED),
+            [b'[', b'x' | b'X', b']', b' ', ..] => (&text[4..], CHECKED),
+            _ => (text, BULLET),
+        })
+    }
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    let mut lines = source.split('\n');
+    let eligible = |line| item(line, marker).is_some_and(|(text, _)| plain_source(text));
+    // Mixed prose after a checklist is common. Reject its last line first
+    // rather than scanning the entire list and then parsing it again.
+    if !eligible(lines.next_back()?) {
+        return None;
+    }
+    let mut count = 1;
+    for line in lines {
+        if !eligible(line) {
+            return None;
+        }
+        count += 1;
+    }
+    let mut out = Vec::with_capacity(count);
+    for line in source.split('\n') {
+        let (text, prefix) = item(line, marker).expect("checked list item");
+        out.push(Block::Paragraph {
+            text: Text { value: text.to_owned(), ..Text::default() },
+            prefix: prefix.into(),
+            heading: 0,
+            quote: false,
+            depth: 1,
+        });
+    }
+    Some(out)
+}
+
 fn parse_blocks(source: &str) -> Vec<Block> {
+    if let Some(paragraphs) = plain_paragraphs(source) {
+        return paragraphs;
+    }
+    if let Some(items) = plain_list(source) {
+        return items;
+    }
+    if let Some(paragraphs) = batched_rich_paragraphs(source) {
+        return paragraphs;
+    }
     let mut out = vec![];
-    if let Ok(Node::Root(doc)) = to_mdast(source, &ParseOptions::gfm()) {
+    if let Some(table) = batched_table(source) {
+        out.push(table);
+        return out;
+    }
+    let doc = compact_large_fence(source).or_else(|| to_mdast(source, &ParseOptions::gfm()).ok());
+    if let Some(Node::Root(doc)) = doc {
         for c in doc.children {
             collect(&mut out, c, 0, "", false);
         }
@@ -479,6 +1001,73 @@ fn parse_blocks(source: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn literal_table_cells_match_gfm_for_numbers_spaces_and_a_rich_header() {
+        let source = "| **Build** | Median | Result |\n| :--- | ---: | :---: |\n".to_string()
+            + &"| 145.25 | проверка стиля 🦀 |   |\n| counted.  | 42 | Снова текст. |\n".repeat(500);
+        let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let mut expected = Vec::new();
+        collect_children(&mut expected, doc.children, 0, "", false);
+        let block = batched_table(&source).expect("validated table");
+        assert_eq!(format!("{:?}", [block]), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn long_plain_list_keeps_gfm_bullets_and_task_markers() {
+        let body = "+ Проверить журнал работы программы.\n+ [X] Save the intermediate result.\n+ [ ] 整理测试结果。 🌱\n".repeat(128);
+        let Node::Root(doc) = to_mdast(&body, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let mut expected = Vec::new();
+        collect_children(&mut expected, doc.children, 0, "", false);
+        let items = plain_list(&body).expect("literal list");
+        assert_eq!(format!("{items:?}"), format!("{expected:?}"));
+        assert!(items.capacity() <= expected.capacity());
+        for trail in ["\n+ **formatted**\n", "\n  continuation\n", "\n- another marker\n", "\n[ref]: /page\n"] {
+            assert!(plain_list(&(body.clone() + trail)).is_none(), "{trail:?}");
+        }
+    }
+
+    #[test]
+    fn long_fenced_code_uses_the_same_bytes_inside_surrounding_gfm() {
+        let body = "\tlet value = format!(\"{}\", \"🌱\");  \n\n".repeat(870);
+        let source = format!("Intro with [label][ref].\n\n```rust\n{body}  ``` \t\n\n[ref]: https://example.test\n\n**next.**");
+        assert!(compact_large_fence(&source).is_some());
+        let Node::Root(root) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let mut full = Vec::new();
+        collect_children(&mut full, root.children, 0, "", false);
+        let compact = parse_blocks(&source);
+        assert_eq!(format!("{compact:?}"), format!("{full:?}"));
+        assert_eq!(projection_bytes::<Arc<str>>(&compact), projection_bytes::<Arc<str>>(&full));
+    }
+
+    #[test]
+    fn long_standalone_table_batches_keep_cells_alignment_and_retained_size() {
+        let source = "| Name | Current | Notes |\n| :--- | ---: | :---: |\n".to_owned()
+            + &"| **пример** 🦀 | `0.8 GiB` | [doc](https://example.test) &vert; <br> |\n".repeat(700);
+        let Node::Root(root) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let mut full = Vec::new();
+        collect_children(&mut full, root.children, 0, "", false);
+        let partitioned = parse_blocks(&source);
+        assert!(batched_table(&source).is_some());
+        assert_eq!(format!("{partitioned:?}"), format!("{full:?}"));
+        assert_eq!(
+            projection_bytes::<Arc<str>>(&partitioned),
+            projection_bytes::<Arc<str>>(&full),
+        );
+        for tail in [
+            "\nA following paragraph", "| only one cell |", "| a \\| b | c | d |",
+            "| a | b | c |\r\n", "| a | b | c |\n\n",
+        ] {
+            assert!(batched_table(&format!("{source}{tail}")).is_none(), "{tail:?}");
+        }
+    }
+
+    type Cache = super::Cache<Arc<str>>;
+
+    fn retained(projection: Projection<Arc<str>>) -> Arc<Vec<Block<Arc<str>>>> {
+        let Projection::Retained(blocks) = projection else { panic!("expected retained Markdown") };
+        blocks
+    }
+
     #[test]
     fn bold_hard_wrapped_paragraph_uses_one_contiguous_paint_run() {
         let source = format!("**{}**", vec!["Стабильный ответ"; 400].join("  \n"));
@@ -503,7 +1092,7 @@ mod tests {
         let cached = cache.blocks(&source, false);
         assert_eq!(format!("{cached:?}"), format!("{parsed:?}"));
         assert_eq!(
-            cache.0.len(),
+            cache.finished.len(),
             1,
             "compact rich paragraph should fit the existing cache budget"
         );
@@ -564,7 +1153,7 @@ mod tests {
                 "{source}"
             );
         }
-        assert!(cache.0.is_empty());
+        assert!(cache.finished.is_empty());
         for source in [
             "1. ordered",
             "www.example.com",
@@ -596,27 +1185,26 @@ mod tests {
     fn returning_to_live_drops_archived_projections_and_keeps_live_cache_hits() {
         let mut cache = Cache::default();
         let live = [format!("**{}**", "живой ".repeat(1000)), "*second live*".to_owned()];
-        let first = cache.blocks(&live[0], false);
-        let second = cache.blocks(&live[1], false);
+        let first = retained(cache.blocks(&live[0], false));
+        let second = retained(cache.blocks(&live[1], false));
         for n in 0..6 {
             cache.blocks(&format!("**{n} {}**", "архив ".repeat(1000)), false);
         }
-        let bytes = |cache: &Cache| cache.0.iter()
-            .map(|(source, projection)| source.len() + projection_bytes(projection)).sum::<usize>();
+        let bytes = |cache: &Cache| cache.finished.iter().map(|entry| entry.bytes).sum::<usize>();
         let before = bytes(&cache);
-        assert_eq!(cache.0.len(), 8);
+        assert_eq!(cache.finished.len(), 8);
 
         cache.retain_live(live.iter().map(String::as_str));
         let after = bytes(&cache);
         eprintln!("Markdown cache-owned bytes: {before} → {after}");
-        assert_eq!(cache.0.len(), 2, "paged Markdown remained after returning to live");
+        assert_eq!(cache.finished.len(), 2, "paged Markdown remained after returning to live");
         assert!(after < before / 4);
-        assert_eq!(cache.blocks(&live[0], false).as_ptr(), first.as_ptr());
-        assert_eq!(cache.blocks(&live[1], false).as_ptr(), second.as_ptr());
+        assert_eq!(retained(cache.blocks(&live[0], false)).as_ptr(), first.as_ptr());
+        assert_eq!(retained(cache.blocks(&live[1], false)).as_ptr(), second.as_ptr());
 
         cache.retain_live(std::iter::empty());
-        assert_eq!(cache.0.len(), 0);
-        assert_eq!(cache.0.capacity(), 0);
+        assert_eq!(cache.finished.len(), 0);
+        assert_eq!(cache.finished.capacity(), 0);
     }
 
 
@@ -632,10 +1220,10 @@ mod tests {
                     assert_eq!(text, source);
                     assert_eq!(text.as_ptr(), source.as_ptr());
                 }
-                AnswerProjection::Blocks(_) => panic!("plain assistant projection still allocates blocks"),
+                _ => panic!("ordinary plain answer did not borrow its source"),
             }
         }
-        assert!(cache.0.is_empty());
+        assert!(cache.finished.is_empty());
         for source in ["**bold**", "www.example.com", "a\nb", "", "\u{feff}BOM"] {
             assert!(matches!(cache.answer(source, true), AnswerProjection::Blocks(_)));
         }
@@ -645,8 +1233,8 @@ mod tests {
     fn repaint_cache_shares_projected_rows_and_text_without_copying() {
         let mut cache = Cache::default();
         let source = format!("**{}**\n\n| a | b |\n|---|---|\n| мор | код |", "длинный 🦀 ".repeat(256));
-        let first = cache.blocks(&source, false);
-        let second = cache.blocks(&source, false);
+        let first = retained(cache.blocks(&source, false));
+        let second = retained(cache.blocks(&source, false));
         assert_eq!(format!("{first:?}"), format!("{second:?}"));
         assert_eq!(first.as_ptr(), second.as_ptr(), "projected block array was copied");
         let Block::Paragraph { text: a, .. } = &first[0] else { panic!() };
@@ -655,12 +1243,12 @@ mod tests {
         let Block::Table(a, ..) = &first[1] else { panic!() };
         let Block::Table(b, ..) = &second[1] else { panic!() };
         assert_eq!(a[1][1].as_ptr(), b[1][1].as_ptr());
-        let streaming = cache.blocks(&source, true);
-        assert_ne!(streaming.as_ptr(), first.as_ptr());
+        let Projection::Transient(streaming) = cache.blocks(&source, true) else { panic!() };
+        assert_eq!(format!("{streaming:?}"), format!("{first:?}"));
         for n in 0..Cache::MAX_ENTRIES {
             cache.blocks(&format!("*other {n}*"), false);
         }
-        assert!(cache.0.iter().all(|(text, _)| text != &source));
+        assert!(cache.finished.iter().all(|entry| entry.source.as_ref() != source));
         assert_eq!(first.as_ptr(), second.as_ptr());
     }
 
@@ -675,14 +1263,14 @@ mod tests {
         for n in 1..Cache::MAX_ENTRIES {
             cache.blocks(&format!("*other {n}*"), false);
         }
-        let stored = cache.0.front().unwrap().0.as_ptr();
+        let stored = cache.finished.front().unwrap().source.as_ptr();
         assert_eq!(
             format!("{:?}", cache.blocks(source, false)),
             format!("{:?}", blocks(source))
         );
         // A hit reuses and promotes the existing source rather than parsing
         // into a new entry. Changing the source produces a distinct result.
-        assert_eq!(cache.0.back().unwrap().0.as_ptr(), stored);
+        assert_eq!(cache.finished.back().unwrap().source.as_ptr(), stored);
         assert_ne!(
             format!("{:?}", cache.blocks("*new fragment*", false)),
             format!("{:?}", cache.blocks(source, false))
@@ -691,23 +1279,54 @@ mod tests {
             cache.blocks(&format!("streaming {n}"), true);
         }
         assert!(matches!(
-            cache.blocks(&"x".repeat(Cache::MAX_SOURCE_BYTES + 1), false),
+            cache.blocks(&"x".repeat(Cache::MAX_ENTRY_BYTES + 1), false),
             Projection::Transient(_)
         ));
         assert!(matches!(cache.blocks(source, true), Projection::Transient(_)));
         assert!(matches!(cache.blocks(source, false), Projection::Retained(_)));
         let dense = "x\n\n".repeat(1500);
-        assert!(dense.len() < Cache::MAX_SOURCE_BYTES);
-        assert!(projection_bytes(&cache.blocks(&dense, false)) > Cache::MAX_ENTRY_BYTES);
-        assert!(cache.0.iter().all(|(source, _)| source != &dense));
-        assert_eq!(cache.0.len(), Cache::MAX_ENTRIES);
+        assert!(dense.len() < Cache::MAX_ENTRY_BYTES);
+        let Projection::Transient(blocks) = cache.blocks(&dense, false) else { panic!() };
+        assert!(projection_bytes::<Arc<str>>(&blocks) > Cache::MAX_ENTRY_BYTES);
+        assert!(cache.finished.iter().all(|entry| entry.source.as_ref() != dense));
+        assert_eq!(cache.finished.len(), Cache::MAX_ENTRIES);
         assert!(
             cache
-                .0
+                .finished
                 .iter()
-                .all(|(source, _)| !source.starts_with("streaming")
-                    && source.len() <= Cache::MAX_SOURCE_BYTES)
+                .all(|entry| !entry.source.starts_with("streaming")
+                    && entry.bytes <= Cache::MAX_ENTRY_BYTES)
         );
+    }
+
+    #[test]
+    fn medium_finished_answers_share_a_bounded_cache_budget() {
+        let mut cache = Cache::default();
+        let answer = |id| format!("```text\n{id} {}\n```", "данные\n".repeat(3600));
+        let a = answer(1);
+        let b = answer(2);
+        let c = answer(3);
+        assert!(a.len() > 16 * 1024);
+
+        let first = retained(cache.blocks(&a, false));
+        assert!(matches!(cache.blocks(&a, true), Projection::Transient(_)));
+        assert_eq!(format!("{first:?}"), format!("{:?}", blocks(&a)));
+        cache.blocks(&b, false);
+        assert_eq!(first.as_ptr(), retained(cache.blocks(&a, false)).as_ptr());
+
+        // Byte pressure evicts the least recently used answer before the
+        // eighth entry, without throwing away the answer we just revisited.
+        cache.blocks(&c, false);
+        assert!(cache.finished.iter().all(|entry| entry.source.as_ref() != b));
+        assert_eq!(first.as_ptr(), retained(cache.blocks(&a, false)).as_ptr());
+        assert_eq!(cache.finished.len(), 2);
+        let bytes = cache.finished.iter().map(|entry| entry.bytes).sum::<usize>()
+            + cache.finished.capacity() * size_of::<Entry<Arc<str>>>();
+        assert!(bytes <= Cache::MAX_BYTES);
+
+        cache.retain_live(std::iter::empty());
+        assert!(cache.finished.is_empty());
+        assert_eq!(cache.finished.capacity(), 0);
     }
 
     #[test]
@@ -845,10 +1464,29 @@ mod tests {
         let [Block::Table(rows, align, _)] = projected.as_slice() else {
             panic!("expected a table");
         };
-        assert_eq!(align, &[AlignKind::Left, AlignKind::Center, AlignKind::Right]);
-        assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [3, 1, 3]);
+        assert_eq!(align.as_ref(), [AlignKind::Left, AlignKind::Center, AlignKind::Right]);
+        assert_eq!(rows.iter().map(<[String]>::len).collect::<Vec<_>>(), [3, 1, 3]);
         assert_eq!(rows[1], ["one"]);
         assert_eq!(rows[2], ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn packed_tables_keep_empty_rows_and_discard_excess_cells() {
+        let source = "| left | right |\n| :--- | ---: |\n| a | b | ignored |\n| only |";
+        let Node::Root(mut root) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let Node::Table(mut table) = root.children.pop().unwrap() else { panic!() };
+        let mut empty = table.children[0].clone();
+        empty.children_mut().unwrap().clear();
+        table.children.insert(1, empty.clone());
+        table.children.push(empty);
+
+        let mut result = Vec::new();
+        collect(&mut result, Node::Table(table), 0, "", false);
+        let [Block::Table(rows, align, _)] = result.as_slice() else { panic!() };
+        assert_eq!(align.as_ref(), [AlignKind::Left, AlignKind::Right]);
+        assert_eq!(rows.iter().map(<[String]>::len).collect::<Vec<_>>(), [2, 0, 2, 1, 0]);
+        assert_eq!(rows.row_ends.as_ref(), [2, 2, 4, 5, 5]);
+        assert_eq!(rows.cells.as_ref(), ["left", "right", "a", "b", "only"]);
     }
 
     #[test]
@@ -959,5 +1597,134 @@ mod tests {
         assert!(text.spans[1].1.code);
         assert!(matches!(&layout[2],Block::Table(rows, _, _) if rows[1][1]=="2"));
         assert!(matches!(&layout[3],Block::Code(lang,src,_) if lang=="sh" && src=="ls -l"));
+    }
+}
+
+#[cfg(test)]
+mod live_projection_tests {
+    use super::*;
+    type Cache = super::Cache<Arc<str>>;
+
+    fn assert_exact(cache: &mut Cache, source: &str) {
+        let old = Cache::default().answer(source, true);
+        let recent = cache.live_answer(source);
+        match (old, recent) {
+            (AnswerProjection::Plain(a), AnswerProjection::Plain(b)) => assert_eq!(a, b),
+            (AnswerProjection::Plain(a), AnswerProjection::SharedPlain(b)) => assert_eq!(a, b.as_ref()),
+            (AnswerProjection::Blocks(a), AnswerProjection::Blocks(b)) => {
+                assert_eq!(format!("{a:?}"), format!("{b:?}"));
+            }
+            _ => panic!("projection kind changed"),
+        }
+    }
+
+    #[test]
+    fn exact_live_source_reuses_the_parse_until_changed_or_settled() {
+        let mut cache = Cache::default();
+        let prefix = "Посмотри [ссылку][key] и **числа**.\n\n".repeat(15);
+        let AnswerProjection::Blocks(Projection::Retained(first)) = cache.live_answer(&prefix)
+        else { panic!() };
+        let weak = Arc::downgrade(&first);
+        cache.retain_live_answer(Some(&prefix));
+        let AnswerProjection::Blocks(Projection::Retained(second)) = cache.live_answer(&prefix)
+        else { panic!() };
+        assert!(Arc::ptr_eq(&first, &second));
+        drop((first, second));
+        let complete = format!("{prefix}\n[key]: https://example.test\n");
+        cache.retain_live_answer(Some(&complete));
+        assert!(weak.upgrade().is_none());
+        assert_exact(&mut cache, &complete);
+        assert!(cache.live.is_some());
+        cache.retain_live_answer(None);
+        assert!(cache.live.is_none());
+        assert!(cache.finished.is_empty(), "streaming must not evict finished answers");
+    }
+
+    #[test]
+    fn large_dense_and_short_live_projections_use_the_old_transient_path() {
+        let mut cache = Cache::default();
+        for text in [
+            "Привет мир".into(),
+            "**small**".into(),
+            "**oversize** ".repeat(900),
+            "*a* **b** ".repeat(700),
+        ] {
+            assert_exact(&mut cache, &text);
+            assert!(cache.live.is_none(), "short/oversize/dense projection entered the slot");
+        }
+    }
+
+    #[test]
+    fn replacing_same_length_source_can_change_gfm_styles_and_history_text() {
+        let mut cache = Cache::default();
+        let body = "Видимый текст.\n\n".repeat(45);
+        let first = format!("**старое**\n\n{body}");
+        let second = format!("__другое__\n\n{body}");
+        assert_eq!(first.len(), second.len());
+        assert_exact(&mut cache, &first);
+        assert_exact(&mut cache, &second);
+        assert_eq!(cache.live.as_ref().unwrap().source(), second);
+    }
+}
+
+#[cfg(test)]
+mod live_prose_tests {
+    use super::*;
+    type Cache = super::Cache<Arc<str>>;
+
+    #[test]
+    fn live_prose_shares_one_backing_until_source_or_visit_changes() {
+        let mut cache = Cache::default();
+        let first_source = "Обычный текст 🦀. ".repeat(87) + "Всё.";
+        let second_source = "Другому текст 🐈. ".repeat(87) + "Всё.";
+        assert_eq!(first_source.len(), second_source.len());
+        let AnswerProjection::SharedPlain(first) = cache.live_answer(&first_source) else { panic!() };
+        assert_eq!(first.as_ref(), first_source);
+        let prior = Arc::downgrade(&first);
+        cache.retain_live_answer(Some(&first_source));
+        let AnswerProjection::SharedPlain(redraw) = cache.live_answer(&first_source.clone()) else { panic!() };
+        assert!(Arc::ptr_eq(&first, &redraw));
+        drop((first, redraw));
+        // A changed source retires the cached copy even when its byte length
+        // is identical, including when there will be no subsequent repaint.
+        cache.retain_live_answer(Some(&second_source));
+        assert!(prior.upgrade().is_none());
+        let AnswerProjection::SharedPlain(second) = cache.live_answer(&second_source) else { panic!() };
+        assert_eq!(second.as_ref(), second_source);
+        let prior = Arc::downgrade(&second);
+        drop(second);
+        // A markup byte appended to the prose must take the usual parser.
+        assert!(matches!(cache.live_answer(&(second_source + " **bold**")), AnswerProjection::Blocks(_)));
+        assert!(prior.upgrade().is_none());
+        let AnswerProjection::SharedPlain(last) = cache.live_answer(&first_source) else { panic!() };
+        let closed = Arc::downgrade(&last);
+        drop(last);
+        cache.retain_live_answer(None);
+        assert!(closed.upgrade().is_none());
+        assert!(cache.finished.is_empty());
+    }
+
+    #[test]
+    fn short_oversized_settled_and_historical_prose_still_borrow_source() {
+        let mut cache = Cache::default();
+        for size in [1, 255, 256, 257, 8191, 8192, 8193, 65_536] {
+            let source = "x".repeat(size);
+            let gets_shared = (256..=8192).contains(&size);
+            match cache.live_answer(&source) {
+                AnswerProjection::SharedPlain(text) => {
+                    assert!(gets_shared);
+                    assert_eq!(source, text.as_ref());
+                }
+                AnswerProjection::Plain(text) => {
+                    assert!(!gets_shared);
+                    assert_eq!(source.as_ptr(), text.as_ptr());
+                }
+                AnswerProjection::Blocks(_) => panic!(),
+            }
+            for streaming in [true, false] {
+                let AnswerProjection::Plain(borrowed) = cache.answer(&source, streaming) else { panic!() };
+                assert_eq!(borrowed.as_ptr(), source.as_ptr());
+            }
+        }
     }
 }

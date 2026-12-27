@@ -18,7 +18,7 @@ class ApkResourceDrift(unittest.TestCase):
             icon.parent.mkdir()
             icon.write_bytes(b"launcher")
             for name in ("apk.sh", "Cargo.toml", "Cargo.lock", "LabActivity.java",
-                         "Platform.java", "AndroidManifest.xml"):
+                         "Platform.java", "QrRaster.java", "AndroidManifest.xml"):
                 shutil.copy2(ROOT / "gpui-lab" / name, work / name)
             resources = work / "res" / "drawable"
             resources.mkdir(parents=True)

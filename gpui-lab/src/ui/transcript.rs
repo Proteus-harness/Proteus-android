@@ -6,6 +6,7 @@ use crate::{
     markup::{self, Block},
     session::{ToolGroup, ToolStatus, tool_chain},
     spacing,
+    tool_preview::{self, ToolText},
 };
 use std::cell::OnceCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -288,11 +289,52 @@ fn live_projection_reuses_small_buffer_and_releases_a_retired_archive() {
     assert!(rows.capacity() <= 256);
 }
 
+#[cfg(test)]
+#[test]
+fn changing_the_live_answer_only_invalidates_its_measurement() {
+    let mut thread = Thread::default();
+    let mut state = wire::State {
+        chat: "chat".into(),
+        run_id: Some("run".into()),
+        messages: (0..100).map(|n| serde_json::from_value(serde_json::json!({
+            "id": format!("message-{n}"),
+            "role": "assistant",
+            "text": "**ответ** 🛠\n".repeat(if n % 33 == 0 { 4000 } else { 1 }),
+            "streaming": n == 99,
+        })).unwrap()).collect(),
+        ..Default::default()
+    };
+    thread.replace(state.clone());
+    let mut items = thread.display_rows();
+    assert_eq!(items.len(), 100);
+    assert!(!thread.thinking());
+
+    for token in ["а", "б", "!"] {
+        state.messages[99].text.push_str(token);
+        let change = thread.replace(state.clone());
+        let start = replace_virtual_rows(&thread, &mut items, change.stable_rows, false, true);
+        assert_eq!(items.len() - start, 1);
+        assert_eq!(items, thread.display_rows());
+    }
+
+    // An activity row may insert before queued content; a stable raw
+    // prefix is not necessarily a stable prefix of displayed slots.
+    state.messages[99].streaming = false;
+    state.messages[98].id = "queued-new".into();
+    state.messages[98].role = Role::User;
+    let change = thread.replace(state);
+    let start = replace_virtual_rows(&thread, &mut items, change.stable_rows, false, true);
+    assert_eq!(start, 98);
+    assert_eq!(items, thread.display_rows());
+    assert!(matches!(items[98], Row::Activity));
+}
+
+
 pub(super) struct SavedAnchor {
     index: usize,
     id: String,
     offset: Pixels,
-    prepended_raw: Option<usize>,
+    raw_hint: Option<usize>,
 }
 type Anchor = Option<SavedAnchor>;
 
@@ -338,6 +380,36 @@ fn reading_anchor_row(items: &[Row], at: usize) -> Option<usize> {
         .or_else(|| items[..at].iter().rposition(has_content))
 }
 
+fn reading_anchor_hint(row: &Row, id: &str) -> Option<usize> {
+    // The old fallback can match an earlier UI row with this special key.
+    // A wire row literally named that way must keep the fallback semantics.
+    if matches!(id, "@earlier" | "@activity") {
+        None
+    } else {
+        row.first_raw()
+    }
+}
+
+fn locate_reading_anchor(
+    thread: &Thread,
+    items: &[Row],
+    anchor: &SavedAnchor,
+    stable_prefix: usize,
+) -> Option<usize> {
+    // The verified virtual prefix still maps to the same messages. A
+    // reprojected row can often be found by raw position even when its
+    // group or virtual index changed. Confirm its opaque ID first.
+    (anchor.index < stable_prefix).then_some(anchor.index)
+        .or_else(|| {
+            thread.find_projected_row(items, anchor.raw_hint?, &anchor.id)
+                .filter(|&index| index >= stable_prefix)
+        })
+        .or_else(|| {
+            thread.find_row(&items[stable_prefix..], &anchor.id)
+                .map(|relative| stable_prefix + relative)
+        })
+}
+
 #[cfg(test)]
 mod reading_anchor_tests {
     use super::*;
@@ -376,6 +448,55 @@ mod reading_anchor_tests {
     }
 
     #[test]
+    fn regrouped_rows_use_raw_hint_but_moved_or_missing_ids_use_the_old_lookup() {
+        let tool = |id: &str| serde_json::from_value(serde_json::json!({
+            "id": id, "role": "tool", "text": "answer", "streaming": false,
+            "tool_layout": {"chain":"same"}
+        })).unwrap();
+        let mut thread = Thread::default();
+        thread.replace(State {
+            messages: vec![tool("one"), tool("two"), tool("three")],
+            ..Default::default()
+        });
+        let id = "two";
+        let mut anchor = SavedAnchor {
+            index: 1,
+            id: id.into(),
+            offset: px(19.),
+            raw_hint: reading_anchor_hint(&Row::Tools(1..2, OnceCell::new()), id),
+        };
+        let items = thread.display_rows();
+        assert_eq!(anchor.raw_hint, Some(1));
+        assert_eq!(locate_reading_anchor(&thread, &items, &anchor, 0), Some(0));
+
+        thread.rows.swap(1, 2);
+        let mut items = Vec::new();
+        thread.for_each_display_row_from(0, false, false, None, |row| items.push(row));
+        assert_eq!(locate_reading_anchor(&thread, &items, &anchor, 0), Some(2));
+        anchor.id = "missing".into();
+        assert_eq!(locate_reading_anchor(&thread, &items, &anchor, 0), None);
+        assert_eq!(anchor.offset, px(19.));
+    }
+
+    #[test]
+    fn reserved_control_key_does_not_turn_into_a_new_hint() {
+        let mut thread = Thread::default();
+        thread.rows.push_back(serde_json::from_str(
+            r#"{"id":"@earlier","role":"user","text":"visible","streaming":false}"#,
+        ).unwrap());
+        let item = Row::Message(0);
+        let id = item.key(&thread);
+        let anchor = SavedAnchor {
+            index: 1,
+            id: id.into(),
+            offset: px(0.),
+            raw_hint: reading_anchor_hint(&item, id),
+        };
+        assert_eq!(anchor.raw_hint, None);
+        assert_eq!(locate_reading_anchor(&thread, &[Row::Earlier, item], &anchor, 0), Some(0));
+    }
+
+    #[test]
     fn anchor_skips_both_synthetic_rows_and_falls_back_from_trailing_activity() {
         assert_eq!(reading_anchor_row(&[Row::Earlier], 0), None);
         assert_eq!(reading_anchor_row(&[Row::Activity], 0), None);
@@ -389,6 +510,8 @@ impl Chat {
     pub(super) fn reset_transcript(&mut self) {
         self.invalidate_scroll_preload();
         self.thread = Thread::default();
+        *self.model_search.get_mut() = Default::default();
+        self.context_chart.clear();
         self.thinking = None;
         self.panel_layer = Layer::default();
         self.jump_layer = Layer::default();
@@ -513,17 +636,18 @@ impl Chat {
 
     pub(super) fn anchor(&self) -> Anchor {
         let (at, item) = self.visible_anchor()?;
+        let id = item.key(&self.thread);
         Some(SavedAnchor {
             index: at.item_ix,
-            id: item.key(&self.thread).to_owned(),
+            id: id.to_owned(),
             offset: at.offset_in_item,
-            prepended_raw: None,
+            raw_hint: reading_anchor_hint(item, id),
         })
     }
 
     pub(super) fn anchor_after_prepend(&self, added: usize) -> Anchor {
         let mut anchor = self.anchor()?;
-        anchor.prepended_raw = self.items.get(anchor.index)?.first_raw().and_then(|raw| raw.checked_add(added));
+        anchor.raw_hint = self.items.get(anchor.index)?.first_raw().and_then(|raw| raw.checked_add(added));
         Some(anchor)
     }
 
@@ -537,6 +661,8 @@ impl Chat {
         let anchor = (!reset && !self.list.is_following_tail())
             .then(|| self.anchor())
             .flatten();
+        self.context_chart
+            .update(self.thread.tail.context.as_ref(), state.context.as_ref());
         let new_run = reset || self.thread.tail.run_id != state.run_id;
         if reset {
             self.glide = None;
@@ -544,20 +670,18 @@ impl Chat {
             self.show_jump = false;
             self.disclosures = Default::default();
         }
-        let before = self.thread.retained_history_rows();
-        let shared = if reset { 0 } else { self.thread.identical_live_prefix(&state) };
         let had_activity = self.thread.thinking();
-        if !self.thread.replace(state) {
+        let change = self.thread.replace_and_measure(state, !reset);
+        if !change.same_request {
             if self.panel == Some(Panel::Request) {
                 self.dismiss(w, cx);
             }
             self.request_draft = Draft::default();
             self.question = 0;
         }
-        // A sliding live window can retire previously live tool rows and
-        // clear their watch. Only trust the prefix before both boundaries.
-        let after = self.thread.retained_history_rows();
-        let stable = if before == after { before + shared } else { before.min(after) };
+        self.markdown.get_mut().retain_live_answer(
+            self.thread.live_answer().map(|row| row.text.as_str()),
+        );
         if !self.thread.thinking() {
             self.thinking = None;
         } else if new_run || self.thinking.is_none() {
@@ -566,7 +690,7 @@ impl Chat {
                 tick: None,
             }));
         }
-        let stable = if reset { 0 } else { stable };
+        let stable = if reset { 0 } else { change.stable_rows };
         self.archived_tool_status.retain_prefix(stable);
         self.refresh_rows_from(anchor, false, stable, had_activity);
         if reset {
@@ -654,14 +778,14 @@ impl Chat {
     }
 
     pub(super) fn refresh_prepended_rows(&mut self, anchor: Anchor, added: usize) {
-        self.archived_tool_status.retain_prefix(0);
+        self.archived_tool_status.shift_after_prepend(added, self.thread.retained_history_rows());
         let old_len = self.items.len();
         let old_control = usize::from(matches!(self.items.first(), Some(Row::Earlier)));
         if !self.thread.prepend_projected_rows(&mut self.items, added, self.look.compact_tools) {
-            self.refresh_rows(anchor, true);
+            self.refresh_rows_from(anchor, true, 0, false);
             return;
         }
-        if self.list.item_count() != old_len || self.disclosures.remeasure_from(old_len) != old_len {
+        if self.list.item_count() != old_len || self.disclosures.needs_remeasure() {
             self.finish_rows_refresh(anchor, true, 0);
             return;
         }
@@ -671,9 +795,18 @@ impl Chat {
         // of invalidating every archived item from the beginning again.
         let inserted = self.items.len() - (old_len - old_control);
         self.list.splice(0..old_control, inserted);
-        if old_control == 0 && inserted > 0 {
+        let seam_end = if matches!(self.thread.rows[added - 1].role, Role::User) {
+            // The first old content row now follows a user message. An
+            // activity indicator can precede it but has no raw row itself.
+            inserted + 1 + usize::from(matches!(self.items.get(inserted), Some(Row::Activity)))
+        } else if old_control == 0 && inserted > 0 {
             // The previous first item loses its extra top padding.
-            self.list.remeasure_items(inserted..inserted + 1);
+            inserted + 1
+        } else {
+            inserted
+        };
+        if seam_end > inserted {
+            self.list.remeasure_items(inserted..seam_end);
         }
         self.finish_reading_prepend(anchor, 0);
     }
@@ -698,14 +831,17 @@ impl Chat {
             let at = size.min(old);
             self.list.splice(at..old, size - at);
         }
-        // A disclosure can change height without changing row identity.
-        // Preserve the measured history before both invalidation boundaries.
-        let measure_at = self.disclosures.remeasure_from(start);
+        // Known tool positions in the unchanged prefix only invalidate
+        // their own slots. Rebuilt rows still invalidate a whole suffix.
+        let list = &self.list;
+        let measure_at = self.disclosures.remeasure(start, |row| list.remeasure_items(row..row + 1));
         if measure_at > 0 && matches!(self.items.first(), Some(Row::Earlier)) {
             // Its loading/retry label is independent of the message rows.
             self.list.remeasure_items(0..1);
         }
-        self.list.remeasure_items(measure_at..size);
+        if measure_at < size {
+            self.list.remeasure_items(measure_at..size);
+        }
         if prepend {
             self.finish_reading_prepend(anchor, start);
         } else {
@@ -724,21 +860,12 @@ impl Chat {
     }
 
     fn restore_anchor(&self, anchor: Anchor, stable_prefix: usize) -> bool {
-        // The verified virtual prefix still maps to the same messages.
-        // An anchor outside the verified prefix cannot have moved into
-        // that unchanged prefix. Look only at the rows rebuilt below it.
-        if let Some(SavedAnchor { index, id, offset, prepended_raw }) = anchor
-            && let Some(n) = (index < stable_prefix)
-                .then_some(index)
-                .or_else(|| prepended_raw.and_then(|raw| self.thread.find_prepended_row(&self.items, raw, &id)))
-                .or_else(|| {
-                    self.thread.find_row(&self.items[stable_prefix..], &id)
-                        .map(|relative| stable_prefix + relative)
-                })
+        if let Some(anchor) = anchor
+            && let Some(n) = locate_reading_anchor(&self.thread, &self.items, &anchor, stable_prefix)
         {
             self.list.scroll_to(ListOffset {
                 item_ix: n,
-                offset_in_item: offset,
+                offset_in_item: anchor.offset,
             });
             true
         } else {
@@ -1001,7 +1128,10 @@ impl Chat {
         }
         self.list.pause_following_tail();
         if motion::moves(cx) {
-            self.disclosures.toggle(id, open, Instant::now(), index);
+            // One tool/block ID belongs to one virtual row. A chain key
+            // can appear in multiple groups, so keep its suffix fallback.
+            let exact = !matches!(target, ToolDisclosure::Group { .. });
+            self.disclosures.toggle_at(id, open, Instant::now(), index, exact);
         }
         // Reflow only this virtual row. Preserve the reader's absolute offset
         // instead of shifting the whole list proportionally with its height.
@@ -1014,9 +1144,9 @@ impl Chat {
     // Desktop: a compact text line plus the two TOOL_SPACING edges.
     // A standalone row already gets those edges from the virtual list.
     // Keep the full row tappable without a second menu-sized padding box.
-    fn tool_line(id: impl Into<ElementId>, title: &str, grouped: bool) -> Stateful<Div> {
+    fn tool_line(id: impl Into<ElementId>, title: SharedString, grouped: bool) -> Stateful<Div> {
         let edges = spacing::TOOL_SPACING.top_px(false) + spacing::TOOL_SPACING.bottom_px();
-        row().id(id).aria_label(title.to_owned()).w_full().min_w_0().flex_none()
+        row().id(id).aria_label(title).w_full().min_w_0().flex_none()
             .min_h(px(24. + if grouped { edges } else { 0. }))
             .gap_2().text_size(px(14.)).line_height(px(23.))
             .text_color(rgb(DIM)).active(|d| d.text_color(rgb(INK)))
@@ -1037,12 +1167,12 @@ impl Chat {
             let progress = self.disclosures.progress(&id, open, now);
             let status = *status.get_or_init(|| self.archived_tool_status.status(&self.thread, r.clone()));
             let (glyph, color) = status_icon(status.status);
-            let header = Self::tool_line(("chain", group), "Вызовы инструментов", true)
+            let header = Self::tool_line(("chain", group), SharedString::new_static("Вызовы инструментов"), true)
                 .child(status_glyph(glyph, color))
                 .child(div().min_w_0().truncate().child(shared::tool_count(r.len(), 0)))
-                .when(!open && status.excluded > 0, |header| {
+                .when(!open && status.has_excluded(), |header| {
                     header.child(icon("archive", 13., QUIET))
-                        .when(status.excluded == r.len(), |h| h.opacity(shared::OUTSIDE_CONTEXT_OPACITY))
+                        .when(status.all_excluded(), |h| h.opacity(shared::OUTSIDE_CONTEXT_OPACITY))
                 })
                 .child(motion::chevron("group-chevron", open, 14., cx))
                 .on_click(cx.listener(move |chat, _, _, cx| {
@@ -1066,8 +1196,8 @@ impl Chat {
             let (glyph, color) = status_icon(ToolStatus::for_message(m));
             let layout = m.tool_layout.as_ref();
             if let Some(handle) = m.child.clone() {
-                let label = handle.title.clone();
-                let entry = Self::tool_line(("child", key(&m.id, 0)), &label, true)
+                let label = SharedString::from(handle.title.as_str());
+                let entry = Self::tool_line(("child", key(&m.id, 0)), label.clone(), true)
                     .when(compact.is_some(), |d| d.pl_4())
                     .child(icon("messages-square", 15., DIM))
                     .child(div().flex_1().min_w_0().truncate().child(label))
@@ -1081,36 +1211,39 @@ impl Chat {
                 continue;
             }
             let watch = layout.and_then(|l| l.watch);
-            let id = m.id.clone();
-            let k = key(&id, 0);
+            let k = key(&m.id, 0);
             let inline = crate::session::inline_tool_body(m);
             let expandable = inline || watch.is_some();
-            let expanded = expandable && self.thread.open.contains(&id);
-            let name = match m.tool_name.as_deref() {
+            let expanded = expandable && self.thread.open.contains(&m.id);
+            // One immutable label feeds both text and accessibility.
+            let name = SharedString::from(match m.tool_name.as_deref() {
                 Some("exec_command") => "shell",
                 Some(n) => n,
                 None => m.text.split(" · ").next().unwrap_or("Tool"),
-            };
+            });
             let grouped = compact.is_some();
             let mut tool = col().min_w_0()
                 .when(grouped, |d| d.pl_4())
                 .when(layout.is_some_and(|l| l.parent.is_some()), |d| d.ml_4());
-            let heading = Self::tool_line(("tool", k), name, grouped)
+            let heading = Self::tool_line(("tool", k), name.clone(), grouped)
                 .child(status_glyph(glyph, color))
-                .child(div().text_size(px(14.)).truncate().child(name.to_string()))
+                .child(div().text_size(px(14.)).truncate().child(name))
                 .when_some(layout.and_then(|l| l.patch), |d, (a, b)| {
                     d.child(small().text_color(rgb(GREEN)).child(format!("+{a}")))
                         .child(small().text_color(rgb(RED)).child(format!("−{b}")))
                 })
                 .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)))
-                .when(expandable, |d| d.child(motion::chevron("tool-chevron", expanded, 13., cx))
-                .on_click(cx.listener(move |chat, _, w, cx| {
-                    if chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx)
-                        && let Some(watch) = watch
-                    {
-                        chat.request_tool_detail(watch, &id, w, cx);
-                    }
-                })));
+                // A plain status row has no action or owned callback ID.
+                .when_some(expandable.then(|| m.id.clone()), |d, id| {
+                    d.child(motion::chevron("tool-chevron", expanded, 13., cx))
+                        .on_click(cx.listener(move |chat, _, w, cx| {
+                            if chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx)
+                                && let Some(watch) = watch
+                            {
+                                chat.request_tool_detail(watch, &id, w, cx);
+                            }
+                        }))
+                });
             tool = tool.child(heading);
             let progress = self.disclosures.progress(&m.id, expanded, now);
             if expanded || progress.is_some() {
@@ -1118,20 +1251,20 @@ impl Chat {
                 let shell = matches!(m.tool_name.as_deref(), Some("exec_command" | "shell"));
                 if let Some(detail) = self.thread.tool_detail(&m.id) {
                     if !detail.subject.is_empty() {
-                        details = details.child(self.tool_block(index, m, true, detail.subject.clone().into(), shell.then_some(&detail.syntax), cx));
+                        details = details.child(self.tool_block(index, m, true, &detail.subject, shell.then_some(&detail.syntax), cx));
                     }
                     if !detail.output.is_empty() {
-                        details = details.child(self.tool_block(index, m, false, detail.output.clone().into(), None, cx));
+                        details = details.child(self.tool_block(index, m, false, &detail.output, None, cx));
                     }
                     if detail.truncated {
                         details = details.child(small().child("Вывод сокращён"));
                     }
                 } else if self.demo && shell && let Some((cmd, output)) = m.text.split_once("\n\n") {
                     // Only the built-in example stores a command and its output inline.
-                    details = details.child(self.tool_block(index, m, true, cmd.into(), Some(&Default::default()), cx))
-                        .child(self.tool_block(index, m, false, output.into(), None, cx));
+                    details = details.child(self.tool_block(index, m, true, &ToolText::new(cmd), Some(&Default::default()), cx))
+                        .child(self.tool_block(index, m, false, &ToolText::new(output), None, cx));
                 } else if inline {
-                    details = details.child(self.tool_block(index, m, false, m.text.as_str().into(), None, cx));
+                    details = details.child(self.tool_block(index, m, false, &ToolText::new(m.text.as_str()), None, cx));
                 }
                 tool = tool.child(motion::reveal(("details", k), progress, details));
             }
@@ -1150,7 +1283,7 @@ impl Chat {
         index: usize,
         message: &Message,
         subject: bool,
-        source: SharedString,
+        source: &ToolText,
         syntax: Option<&crate::shell_syntax::Cache>,
         cx: &Context<Self>,
     ) -> Div {
@@ -1160,32 +1293,32 @@ impl Chat {
                 d.border_1().border_color(Hsla::from(rgb(RED)).opacity(0.5))
             });
         let command = |text: SharedString, preview| {
-            let spans = syntax.map_or(&[][..], |parser| parser.spans(&text, preview));
-            let styles = spans.iter().filter_map(|(range, name)| {
-                Some((range.clone(), HighlightStyle {
-                    color: Some(rgb(syntax_color(name)?).into()),
-                    ..Default::default()
-                }))
-            }).collect();
+            let styles = syntax.map(|parser| parser.spans(&text, preview))
+                .into_iter().flatten().map(|(range, color)| {
+                    (range, HighlightStyle {
+                        color: Some(rgb(color).into()),
+                        ..Default::default()
+                    })
+                });
             self.selectable(k, text, styles, cx)
                 .text_size(px(13.))
                 .line_height(px(19.))
                 .when_some(self.mono.clone(), |d, f| d.font_family(f))
         };
-        let Some(peek) = crate::tool_preview::preview(&source) else {
-            return surface.px_3().py_2().child(command(source, false));
+        if !source.needs_preview() {
+            return surface.px_3().py_2().child(command(source.original().into(), false));
         };
         let member = message.id.clone();
         let id = format!("{}:{member}", if subject { "subject" } else { "output" });
         let open = self.thread.open.contains(&id);
         let progress = self.disclosures.progress(&id, open, Instant::now());
-        let label = if open {
-            "Свернуть"
+        let label: SharedString = if open {
+            "Свернуть".into()
         } else {
-            peek.label.as_str()
+            source.label().clone().into()
         };
         let visit = self.visit;
-        let block = |text: String, preview| {
+        let block = |text: Arc<str>, preview| {
             col().w_full().min_w_0().px_3().pt_2().pb_1().child(command(text.into(), preview))
         };
         let content = motion::preview(
@@ -1193,15 +1326,15 @@ impl Chat {
             open,
             progress,
             || {
-                block(peek.text, true)
+                block(source.preview().clone(), true)
                     .relative()
-                    .max_h(px(crate::tool_preview::PREVIEW_ROWS as f32 * 19. + 12.))
+                    .max_h(px(tool_preview::PREVIEW_ROWS as f32 * 19. + 12.))
                     .overflow_hidden()
                     .child(fades::bottom(rgb(SURFACE).into(), rems(3.5)).max_h(relative(1.)))
             },
-            || block(crate::tool_preview::expanded(&source), false),
+            || block(source.expanded(), false),
         );
-        let clipboard = source;
+        let clipboard = source.original();
         surface
             .child(content)
             .child(
@@ -1210,7 +1343,7 @@ impl Chat {
                     .child(
                         row()
                             .id(("more", k))
-                            .aria_label(label.to_owned())
+                            .aria_label(label.clone())
                             .min_h(px(42.))
                             .flex_1()
                             .min_w_0()
@@ -1219,7 +1352,7 @@ impl Chat {
                             .text_color(rgb(QUIET))
                             .text_size(px(13.))
                             .child(motion::chevron("more-chevron", open, 13., cx))
-                            .child(div().min_w_0().child(label.to_owned()))
+                            .child(div().min_w_0().child(label))
                             .on_click(cx.listener(move |chat, _, _, cx| {
                                 chat.toggle_tool(
                                     ToolDisclosure::Block {
@@ -1241,7 +1374,7 @@ impl Chat {
                             })
                             .on_click(cx.listener(move |chat, _, _, cx| {
                                 if chat.visit == visit {
-                                    chat.copy(clipboard.as_str().to_owned(), k, false, cx);
+                                    chat.copy(clipboard.as_ref().to_owned(), k, false, cx);
                                 }
                             })),
                     ),
@@ -1314,17 +1447,46 @@ impl Chat {
     }
 
     fn answer(&self, m: &Message, cx: &Context<Self>) -> Div {
-        let mut body = col().gap(px(14.)).min_w_0();
-        let blocks = match self.markdown.borrow_mut().answer(&m.text, m.streaming) {
-            markup::AnswerProjection::Plain(text) => {
-                return body.child(Self::answer_shell("", false, 0, false).child(
-                    self.selectable(key(&m.id, 0), text, vec![], cx).min_w_0().flex_1(),
-                ));
+        let projection = {
+            let mut markdown = self.markdown.borrow_mut();
+            if self.thread.live_answer().is_some_and(|row| std::ptr::eq(row, m)) {
+                markdown.live_answer(&m.text)
+            } else {
+                markdown.answer(&m.text, m.streaming)
             }
-            markup::AnswerProjection::Blocks(blocks) => blocks,
         };
+        let plain = |text: SharedString| col().gap(px(14.)).min_w_0().child(
+            Self::answer_shell("", false, 0, false).child(
+                self.selectable(key(&m.id, 0), text, vec![], cx).min_w_0().flex_1(),
+            ),
+        );
+        match projection {
+            markup::AnswerProjection::Plain(text) => plain(text.into()),
+            markup::AnswerProjection::SharedPlain(text) => plain(text.into()),
+            markup::AnswerProjection::Blocks(markup::Projection::Transient(blocks)) => {
+                self.rich_answer::<String>(m, blocks, cx)
+            }
+            markup::AnswerProjection::Blocks(markup::Projection::Retained(blocks)) => {
+                self.rich_answer::<SharedString>(m, blocks.iter(), cx)
+            }
+        }
+    }
+
+    // Move transient blocks through the renderer one by one, but only
+    // borrow the shared, already-renderable blocks of retained answers.
+    fn rich_answer<T>(
+        &self,
+        m: &Message,
+        blocks: impl IntoIterator<Item = impl std::borrow::Borrow<Block<T>>>,
+        cx: &Context<Self>,
+    ) -> Div
+    where
+        for<'a> SharedString: From<&'a T>,
+    {
+        let body = col().gap(px(14.)).min_w_0();
         let mut was_item = false;
-        for (i, block) in blocks.iter().enumerate() {
+        blocks.into_iter().enumerate().fold(body, |body, (i, block)| {
+            let block = block.borrow();
             let k = key(&m.id, i);
             let (place, content) = match block {
                 Block::Paragraph {
@@ -1337,7 +1499,6 @@ impl Chat {
                     let spans = text
                         .spans
                         .iter()
-                        .cloned()
                         .map(|(r, s)| {
                             (
                                 r.clone(),
@@ -1353,8 +1514,7 @@ impl Chat {
                                     ..Default::default()
                                 },
                             )
-                        })
-                        .collect();
+                        });
                     let p = Self::answer_shell(prefix, *quote, *depth, was_item)
                     .when(*heading > 0, |d| {
                         d.font_weight(FontWeight::SEMIBOLD)
@@ -1362,8 +1522,7 @@ impl Chat {
                     })
                     .child(self.selectable(k, SharedString::from(&text.value), spans, cx).min_w_0().flex_1());
                     was_item = *depth > 0;
-                    body = body.child(p);
-                    continue;
+                    return body.child(p);
                 }
                 Block::Code(language, text, place) => (place, self.code(k, language, SharedString::from(text), cx)),
                 Block::Table(rows, align, place) => {
@@ -1399,14 +1558,14 @@ impl Chat {
                 Block::Rule(place) => (place, div().h(px(1.)).bg(rgb(EDGE))),
             };
             let item = place.depth > 0;
-            body = body.child(if item || place.quote {
+            let child = if item || place.quote {
                 Self::answer_shell(&place.prefix, place.quote, place.depth, was_item).child(content.min_w_0().flex_1())
             } else {
                 content
-            });
+            };
             was_item = item;
-        }
-        body
+            body.child(child)
+        })
     }
     fn code(
         &self,
@@ -1482,7 +1641,7 @@ impl Chat {
         &self,
         target: usize,
         text: impl Into<SharedString>,
-        highlights: Vec<(Range<usize>, HighlightStyle)>,
+        highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
         cx: &Context<Self>,
     ) -> Div {
         let text = text.into();
@@ -1491,8 +1650,11 @@ impl Chat {
             .as_ref()
             .filter(|s| s.target == target && s.text == text)
             .map(|s| s.range.clone());
-        let styled = StyledText::new(text.clone())
-            .with_highlights(selection_highlights(highlights, range));
+        let styled = StyledText::new(text.clone());
+        let styled = match range.filter(|r| !r.is_empty()) {
+            Some(range) => styled.with_highlights(selection_highlights(highlights, range)),
+            None => styled.with_highlights(highlights),
+        };
         let layout = styled.layout().clone();
         let chat = cx.weak_entity();
         let visit = self.visit;
@@ -1543,21 +1705,25 @@ fn status_glyph(glyph: &'static str, color: u32) -> AnyElement {
 }
 /// Merge the selection background with the sorted, disjoint Markdown runs.
 /// Dropping their font weights/styles while dragging can change hit testing.
+/// Consume the style projection directly, instead of holding a second vector
+/// of every formatted run while building the selection overlay.
 fn selection_highlights(
-    spans: Vec<(Range<usize>, HighlightStyle)>,
-    selected: Option<Range<usize>>,
+    spans: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    selected: Range<usize>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let Some(selected) = selected.filter(|r| !r.is_empty()) else {
-        return spans;
-    };
+    let mut spans = spans.into_iter().peekable();
     let mark = |style| HighlightStyle {
         background_color: Some(rgb(0x435683).into()),
         ..style
     };
-    if spans.is_empty() {
+    if spans.peek().is_none() {
         return vec![(selected, mark(HighlightStyle::default()))];
     }
-    let mut result = Vec::with_capacity(spans.len() + 3);
+    let (minimum, maximum) = spans.size_hint();
+    // Markdown reports an exact count. Bound speculative allocation
+    // for lazy highlight iterators whose length is not known up front.
+    let slots = maximum.unwrap_or(minimum).min(minimum.saturating_add(32));
+    let mut result = Vec::with_capacity(slots.saturating_add(3));
     let mut covered = selected.start;
     for (span, style) in spans {
         if span.end <= selected.start {
@@ -1624,7 +1790,7 @@ mod selection_highlight_tests {
         // Byte ranges over "абcd🦀efgh", splitting both styled and plain text.
         let runs = selection_highlights(
             vec![(0..4, bold), (5..10, link), (11..14, code)],
-            Some(2..12),
+            2..12,
         );
         assert_eq!(
             runs,
@@ -1643,7 +1809,7 @@ mod selection_highlight_tests {
     #[test]
     fn plain_text_still_uses_one_background_run() {
         assert_eq!(
-            selection_highlights(Vec::new(), Some(2..5)),
+            selection_highlights([], 2..5),
             vec![(
                 2..5,
                 HighlightStyle {
@@ -1655,15 +1821,42 @@ mod selection_highlight_tests {
     }
 
     #[test]
-    fn empty_selection_leaves_the_original_spans_in_place() {
-        let spans = vec![(
-            2..4,
-            HighlightStyle {
-                font_weight: Some(FontWeight::SEMIBOLD),
-                ..Default::default()
-            },
-        )];
-        assert_eq!(selection_highlights(spans.clone(), Some(3..3)), spans);
-        assert_eq!(selection_highlights(spans.clone(), None), spans);
+    fn selected_gaps_stay_in_order_when_the_style_iterator_filters_captures() {
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let runs = selection_highlights(
+            [(0..2, true), (2..4, false), (4..6, true), (8..10, true)]
+                .into_iter()
+                .filter_map(|(range, known)| known.then_some((range, bold))),
+            1..9,
+        );
+        let selected = |style| HighlightStyle {
+            background_color: Some(rgb(0x435683).into()),
+            ..style
+        };
+        assert_eq!(runs, [
+            (0..1, bold), (1..2, selected(bold)),
+            (2..4, selected(HighlightStyle::default())),
+            (4..6, selected(bold)),
+            (6..8, selected(HighlightStyle::default())),
+            (8..9, selected(bold)), (9..10, bold),
+        ]);
+    }
+
+    #[test]
+    fn selection_after_the_styles_retains_the_original_runs() {
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let marked = HighlightStyle {
+            background_color: Some(rgb(0x435683).into()),
+            ..Default::default()
+        };
+        assert_eq!(selection_highlights([(2..4, bold)], 5..7), [
+            (2..4, bold), (5..7, marked),
+        ]);
     }
 }

@@ -10,7 +10,7 @@ case $abi in
 esac
 # A checkout update must not mix this native build with newer APK inputs.
 cargo_inputs=$(sha256sum -- Cargo.toml Cargo.lock)
-apk_sources=(LabActivity.java Platform.java AndroidManifest.xml)
+apk_sources=(LabActivity.java Platform.java QrRaster.java AndroidManifest.xml)
 apk_inputs=$(sha256sum -- "${apk_sources[@]}")
 resource_inputs() {
     sha256sum -- ../branding/icon.png || return 1
@@ -113,7 +113,7 @@ PYTHON
 javac -encoding UTF-8 --release 11 -classpath "$android:$jar" -d "$work/classes" \
     "$work/GpuiInputActivity.java" \
     "$gp/src/android/java/dev/gpui/mobile/GpuiPlatformView.java" \
-    "$gp/src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java" LabActivity.java Platform.java
+    "$gp/src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java" LabActivity.java Platform.java QrRaster.java
 "$tools/d8" --lib "$android" --min-api 29 --release --output "$work/dex" "$jar" "$work"/classes/dev/gpui/mobile/*.class "$work"/classes/dev/proteus/gpuilab/*.class
 # One source for both launcher shapes: the original transparent Desktop PNG.
 cp -R res "$work/res"

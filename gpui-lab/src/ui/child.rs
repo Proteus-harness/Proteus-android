@@ -4,11 +4,22 @@ use super::*;
 use crate::remote::{Failure, Reply};
 use wire::{ChildLink, ChildPage, HistoryCursor, HistoryPage};
 
+// The background task also owns the transport handle. Retiring the view
+// must cancel before dropping its copy, not wait for the task's deadline.
+struct ChildRead(Arc<proteus_phone::Stream>);
+impl Drop for ChildRead {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub(super) struct Document {
     parent: WeakEntity<Chat>,
     transport: Option<Arc<Link>>,
     root: String,
     handle: ChildLink,
+    read: Option<ChildRead>,
+    closing: bool,
     active: bool,
     depth: usize,
     poll: Option<Task<()>>,
@@ -41,6 +52,8 @@ impl Chat {
                 transport,
                 root,
                 handle,
+                read: None,
+                closing: false,
                 active: false,
                 depth,
                 poll: None,
@@ -52,9 +65,16 @@ impl Chat {
         cx.notify();
     }
 
-    pub(super) fn close_document(&self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_document(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let doc = self.document.as_mut().unwrap();
+        if doc.closing {
+            return;
+        }
+        doc.closing = true;
+        doc.read = None;
+        doc.poll = None;
         let id = cx.entity_id();
-        let parent = self.document.as_ref().unwrap().parent.clone();
+        let parent = doc.parent.clone();
         w.defer(cx, move |w, cx| {
             let _ = parent.update(cx, |chat, cx| {
                 if chat
@@ -74,31 +94,55 @@ impl Chat {
         });
     }
 
+    fn can_poll_document(&self, window_active: bool) -> bool {
+        window_active
+            && self.document.as_ref().is_some_and(|doc| doc.active)
+            && !self.loading
+            && self.child.is_none()
+            && self.selected.is_none()
+            && !self.show_jump
+            && !self.disclosures.active()
+            && self.thread.retained_history_rows() == 0
+    }
+
     pub(super) fn poll_document(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // Keep the explicit wake on foreground activation or closing a
+        // nested reader, including a retry after a transient failure.
+        self.reconcile_document_poll(w, cx, true);
+    }
+
+    pub(super) fn reconcile_document_poll(
+        &mut self, w: &mut Window, cx: &mut Context<Self>, allow_retry: bool,
+    ) {
+        let eligible = self.can_poll_document(w.is_window_active());
+        let Some(doc) = self.document.as_mut() else {
+            return;
+        };
+        if !eligible {
+            doc.poll = None;
+            return;
+        }
+        // A visible tail owns one deadline, not a fresh timer per frame.
+        // Reading old pages or selecting text needs no periodic wake at all.
+        // A repaint alone must not silently retry a failed read.
+        if doc.poll.is_none() && (allow_retry || !doc.retry) {
+            doc.poll = Some(cx.spawn_in(w, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update_in(cx, |chat, w, cx| chat.document_poll_due(w, cx));
+            }));
+        }
+    }
+
+    fn document_poll_due(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.document.as_mut() else {
             return;
         };
         doc.poll = None;
-        if !doc.active || self.loading || self.child.is_some() || !w.is_window_active() {
-            return;
+        // A scroll or selection can arrive after the timer was armed but
+        // before its callback, even if a repaint hasn't reconciled it yet.
+        if self.can_poll_document(w.is_window_active()) {
+            self.read_document(None, w, cx);
         }
-        doc.poll = Some(cx.spawn_in(w, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let _ = this.update_in(cx, |chat, w, cx| {
-                if chat.child.is_some() || !w.is_window_active() {
-                    return;
-                }
-                if chat.selected.is_some()
-                    || chat.show_jump
-                    || chat.disclosures.active()
-                    || chat.thread.retained_history_rows() != 0
-                {
-                    chat.poll_document(w, cx);
-                } else {
-                    chat.read_document(None, w, cx);
-                }
-            });
-        }));
     }
 
     pub(super) fn read_document(
@@ -111,6 +155,7 @@ impl Chat {
             return;
         };
         if self.loading
+            || doc.closing
             || self.child.is_some()
             || (earlier.is_some() && earlier != self.thread.previous())
         {
@@ -132,7 +177,9 @@ impl Chat {
         };
         let retry = std::mem::take(&mut doc.retry);
         let root = doc.root.clone();
-        let query = Query::Child(doc.handle.watch, doc.handle.id, earlier.map(|at| at.before));
+        let (watch, child) = (doc.handle.watch, doc.handle.id);
+        let stream = link.request_stream();
+        doc.read = stream.as_ref().ok().map(|stream| ChildRead(stream.clone()));
         self.loading = true;
         let repaint = self.notice.take().is_some() || retry || !self.ready || earlier.is_some();
         let revision = self.scroll_revision.get();
@@ -145,9 +192,17 @@ impl Chat {
         cx.spawn_in(w, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { link.query(&root, &query) })
+                .spawn(async move {
+                    let stream = stream?;
+                    link.read_child(&stream, &root, watch, child, earlier.map(|at| at.before))
+                })
                 .await;
             let _ = this.update_in(cx, |chat, w, cx| {
+                let doc = chat.document.as_mut().unwrap();
+                if doc.closing {
+                    return;
+                }
+                doc.read = None;
                 chat.loading = false;
                 if let Some(cursor) = earlier
                     && !chat.pager.finish(cursor, chat.thread.previous())

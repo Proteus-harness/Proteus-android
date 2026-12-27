@@ -10,6 +10,35 @@ mod metric;
 mod quota;
 use crate::indicators::Usage;
 
+#[derive(Default)]
+pub(super) struct ModelViewport {
+    projection: crate::catalog::ModelProjection,
+    list: Option<ListState>,
+}
+
+impl ModelViewport {
+    const HEIGHT_HINT: f32 = 37.;
+
+    fn rows(
+        &mut self,
+        view: OptionsView,
+        query: &str,
+        options: &[wire::SettingChoice],
+    ) -> Option<(Rc<[crate::catalog::ModelLine]>, Option<ListState>)> {
+        let Some((rows, changed)) = self.projection.rows((view.visit, view.revision), query, options) else {
+            self.list = None;
+            return None;
+        };
+        if changed {
+            self.list = (rows.len() > crate::catalog::ModelProjection::EAGER_ROWS).then(|| {
+                ListState::new(rows.len(), ListAlignment::Top, px(72.))
+                    .with_uniform_item_height(px(Self::HEIGHT_HINT))
+            });
+        }
+        Some((rows, self.list.clone()))
+    }
+}
+
 type Rect = Bounds<Pixels>;
 #[derive(Default, Clone)]
 pub(super) struct Geometry {
@@ -446,12 +475,12 @@ impl Chat {
                 .iter()
                 .find(|item| item.value == self.thread.selected(f))
                 .map_or("Модель", |v| v.name.as_str());
+            let (entry, title) = labeled_line("choose-model", name);
             body = body.child(
-                line("choose-model", name)
-                    .min_h(px(36.))
+                entry.min_h(px(36.))
                     .px_1()
                     .child(icon("chevron-right", 14., INK))
-                    .child(div().flex_1().truncate().child(name.to_owned()))
+                    .child(div().flex_1().truncate().child(title))
                     .when(self.pending || self.loading, |d| {
                         d.child(motion::spinner(14., QUIET))
                     })
@@ -495,6 +524,42 @@ impl Chat {
         }
         body
     }
+    fn model_provider(provider: &str) -> Div {
+        small().text_color(rgb(QUIET)).px_1().py_1().child(provider.to_owned())
+    }
+
+    fn model_choice(&self, f: &wire::Setting, i: usize, view: OptionsView, cx: &Context<Self>) -> Stateful<Div> {
+        let option = &f.options[i];
+        let selected = option.value == self.thread.selected(f);
+        let (entry, title) = labeled_line(("choice", i), &option.name);
+        entry
+            .min_h(px(36.))
+            .px_1()
+            .rounded(self.corners() * 0.5)
+            .when(selected, |d| d.bg(choice_fill()))
+            .child(div().min_w_0().flex_1().truncate().child(title))
+            .when(selected, |d| d.child(icon("check", 15., BLUE)))
+            .on_click(cx.listener(move |chat, _, w, cx| chat.choose_option(view, "model", i, w, cx)))
+    }
+
+    fn model_line(
+        &self, f: &wire::Setting, item: crate::catalog::ModelLine, view: OptionsView, cx: &Context<Self>,
+    ) -> AnyElement {
+        match item {
+            crate::catalog::ModelLine::Provider(i) => {
+                if let Some(provider) = f.options.get(i as usize).and_then(|o| o.group.as_deref()) {
+                    Self::model_provider(provider).into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
+            crate::catalog::ModelLine::Choice(i) if (i as usize) < f.options.len() => {
+                self.model_choice(f, i as usize, view, cx).into_any_element()
+            }
+            _ => div().into_any_element(),
+        }
+    }
+
     fn model_list(&self, w: &Window, cx: &Context<Self>) -> Div {
         let view = self.options_view();
         let header = row()
@@ -506,52 +571,61 @@ impl Chat {
                     .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
             )
             .child(self.catalog_header(Panel::ModelList, "Модель", w, cx));
-        let mut list = col()
-            .id("choices")
-            .min_h_0()
-            .overflow_y_scroll()
-            .gap(px(1.));
+        let surface = col().min_h_0().max_h(px(356.)).child(header);
+        let eager = col().id("choices").min_h_0().overflow_y_scroll().gap(px(1.));
+        let Some(f) = self.thread.settings.iter().find(|f| f.id == "model") else {
+            *self.model_viewport.borrow_mut() = ModelViewport::default();
+            *self.model_search.borrow_mut() = Default::default();
+            return surface.child(eager.child(small().p_2().child("Подходящих моделей нет")));
+        };
+        let projection = self.model_viewport.borrow_mut().rows(view, &self.search.text, &f.options);
+        if let Some((rows, state)) = projection {
+            let count = rows.len();
+            return match state {
+                Some(state) => surface.child(
+                    list(state, cx.processor(move |chat, index, _, cx| {
+                        let mut wrapper = div().w_full().pb(px(if index + 1 < count { 1. } else { 0. }));
+                        if chat.options_view() == view
+                            && let Some(field) = chat.thread.settings.iter().find(|f| f.id == "model")
+                            && let Some(&item) = rows.get(index)
+                        {
+                            wrapper = wrapper.child(chat.model_line(field, item, view, cx));
+                        } else {
+                            // A retired layout must not collapse to zero height
+                            // and measure its entire old range before replacement.
+                            wrapper = wrapper.min_h(px(ModelViewport::HEIGHT_HINT));
+                        }
+                        wrapper.into_any_element()
+                    }))
+                    .with_sizing_behavior(ListSizingBehavior::Infer)
+                    .w_full()
+                    .min_h_0(),
+                ),
+                None if count != 0 => surface.child(eager.children(
+                    rows.iter().map(|&item| self.model_line(f, item, view, cx)),
+                )),
+                None => surface.child(eager.child(small().p_2().child("Подходящих моделей нет"))),
+            };
+        }
+
+        // Short catalogs and inputs over the projection budget keep the
+        // ordinary eager list, including its exact search and click behavior.
+        let mut body = eager;
         let mut group = None;
         let mut any = false;
-        let mut filter = crate::catalog::CatalogFilter::new(&self.search.text);
-        if let Some(f) = self.thread.settings.iter().find(|f| f.id == "model") {
-            for (i, option) in f.options.iter().enumerate() {
-                if !filter.includes(&option.name, option.group.as_deref()) {
-                    continue;
+        let mut search = self.model_search.borrow_mut();
+        for i in search.matching((view.visit, view.revision), &self.search.text, &f.options) {
+            let option = &f.options[i];
+            any = true;
+            if group != option.group.as_deref() {
+                group = option.group.as_deref();
+                if let Some(provider) = group {
+                    body = body.child(Self::model_provider(provider));
                 }
-                any = true;
-                if group != option.group.as_deref() {
-                    group = option.group.as_deref();
-                    if let Some(provider) = group {
-                        list = list.child(
-                            small()
-                                .text_color(rgb(QUIET))
-                                .px_1()
-                                .py_1()
-                                .child(provider.to_owned()),
-                        );
-                    }
-                }
-                let selected = option.value == self.thread.selected(f);
-                list =
-                    list.child(
-                        line(("choice", i), &option.name)
-                            .min_h(px(36.))
-                            .px_1()
-                            .rounded(self.corners() * 0.5)
-                            .when(selected, |d| d.bg(choice_fill()))
-                            .child(div().min_w_0().flex_1().truncate().child(option.name.clone()))
-                            .when(selected, |d| d.child(icon("check", 15., BLUE)))
-                            .on_click(cx.listener(move |chat, _, w, cx| {
-                                chat.choose_option(view, "model", i, w, cx)
-                            })),
-                    );
             }
+            body = body.child(self.model_choice(f, i, view, cx));
         }
-        if !any {
-            list = list.child(small().p_2().child("Подходящих моделей нет"));
-        }
-        col().min_h_0().max_h(px(356.)).child(header).child(list)
+        surface.child(body.when(!any, |d| d.child(small().p_2().child("Подходящих моделей нет"))))
     }
     fn metrics(&self, turn: Option<&wire::TurnInfo>, cx: &Context<Self>) -> Div {
         if self.popup_widget == Widget::Context {

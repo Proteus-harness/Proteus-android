@@ -2,6 +2,7 @@
 //! replies from a previous visit even if the user reopens the same chat.
 use super::*;
 use crate::platform::Pick;
+use crate::session_catalog::{apply_watch_summary, prepare_catalog, refresh_session_cards};
 use crate::remote::{Action, Failure, Frames, Identity, Link, Query, Reply, Ticket};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -26,54 +27,32 @@ impl Drop for Chat {
     }
 }
 
-fn apply_watch_summary(
-    chats: &mut [crate::wire::Chat],
-    state: &crate::wire::State,
-    previous: Option<&crate::wire::State>,
-) {
-    let running = state.run_id.is_some();
-    let pending = state.requests.len();
-    // Most streaming snapshots only replace message text. The previous
-    // ready snapshot already described the same selected row.
-    if previous.is_some_and(|before| {
-        before.chat == state.chat
-            && before.title == state.title
-            && before.run_id.is_some() == running
-            && before.requests.len() == pending
-    }) {
-        return;
-    }
-    if let Some(summary) = chats.iter_mut().find(|s| s.id == state.chat) {
-        if summary.title != state.title {
-            summary.title.clone_from(&state.title);
-        }
-        summary.running = running;
-        summary.pending = pending;
-    }
-}
-
 impl Chat {
-    fn replace_session_catalog(&mut self, mut chats: Vec<crate::wire::Chat>, folders: bool) {
+    fn replace_session_catalog(&mut self, chats: Vec<crate::wire::Chat>, folders: bool) {
         // The catalog owns membership and placement. For the selected, ready
         // chat the watch already owns the live title and activity badges.
-        if self.ready && self.active.as_deref() == Some(self.thread.tail.chat.as_str()) {
-            // New membership may contain a stale projection or the selected
-            // chat may be listed for the first time. Always overlay the watch.
-            apply_watch_summary(&mut chats, &self.thread.tail, None);
-        }
-        // The drawer groups are lists of positions keyed only by project.
-        // New titles and activity badges can reuse that layout, even if a
-        // different session now occupies a position in the same project.
-        if self.session_groups.get().is_some()
-            && !self
-                .sessions
-                .iter()
-                .map(|chat| chat.project)
-                .eq(chats.iter().map(|chat| chat.project))
-        {
+        let watch = (self.ready && self.active.as_deref() == Some(self.thread.tail.chat.as_str()))
+            .then_some(&self.thread.tail);
+        let (projects_changed, labels_changed) = if self.sessions.len() == chats.len() {
+            refresh_session_cards(&mut self.sessions, chats, watch)
+        } else {
+            // Release the obsolete backing after shrink/growth instead of
+            // keeping capacity for a potentially much larger old catalog.
+            let mut cards = prepare_catalog(chats);
+            if let Some(state) = watch {
+                apply_watch_summary(&mut cards, state, None);
+            }
+            self.sessions = cards;
+            (true, true)
+        };
+        // Groups own positions by project. Search owns only match bits for
+        // the current labels at those positions, not IDs or activity flags.
+        if projects_changed {
             self.session_groups.take();
         }
-        self.sessions = chats;
+        if projects_changed || labels_changed {
+            self.session_search.get_mut().invalidate();
+        }
         self.folders_supported = folders;
     }
 
@@ -154,7 +133,7 @@ impl Chat {
         // validate it in watch() instead of blocking on another full catalog.
         // Stale handles still take the ordinary watch_failed → List path.
         let rewatch = restoring && self.paired && self.active.as_ref().is_some_and(|id| {
-            self.thread.tail.chat == *id && self.sessions.iter().any(|s| s.id == *id)
+            self.thread.tail.chat == *id && self.sessions.iter().any(|s| s.id.as_str() == id.as_str())
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = cx
@@ -208,7 +187,7 @@ impl Chat {
                         if let Some(id) = chat
                             .active
                             .clone()
-                            .filter(|id| chat.sessions.iter().any(|s| s.id == *id))
+                            .filter(|id| chat.sessions.iter().any(|s| s.id.as_str() == id.as_str()))
                         {
                             chat.select(id, w, cx);
                         } else {
@@ -474,7 +453,9 @@ impl Chat {
                         let (state, failure) = watch.1.take();
                         if let Some(state) = state {
                             let previous = chat.ready.then_some(&chat.thread.tail);
-                            apply_watch_summary(&mut chat.sessions, &state, previous);
+                            if apply_watch_summary(&mut chat.sessions, &state, previous) {
+                                chat.session_search.get_mut().invalidate();
+                            }
                             chat.replace(state, !chat.ready && !resume, w, cx);
                             chat.ready = true;
                             chat.retry = 0;
@@ -703,10 +684,27 @@ impl Chat {
         }
     }
 
-    pub(super) fn query(&mut self, q: Query, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn submit_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(link) = self.link.clone() else {
             return;
         };
+        if self.pending || !self.ready {
+            return;
+        }
+        // Check the exact same write conditions before taking the draft.
+        let (text, attachment) = self.submissions.begin(&mut self.editor, &mut self.attachment);
+        self.query_with_link(Query::Do(Action::Send(text, attachment)), link, w, cx);
+    }
+
+    pub(super) fn query(&mut self, q: Query, w: &mut Window, cx: &mut Context<Self>) {
+        debug_assert!(!matches!(q, Query::Do(Action::Send(..))), "use submit_editor for a send");
+        let Some(link) = self.link.clone() else {
+            return;
+        };
+        self.query_with_link(q, link, w, cx);
+    }
+
+    fn query_with_link(&mut self, q: Query, link: Arc<Link>, w: &mut Window, cx: &mut Context<Self>) {
         let input_revision = if let Query::Do(Action::Answer(request, _)) = &q {
             let Some(revision) = self.thread.pending_input_revision(request) else {
                 return;
@@ -740,7 +738,6 @@ impl Chat {
             }
             self.pending = true;
             if matches!(q, Query::Do(Action::Send(..))) {
-                self.submissions.begin(&mut self.editor, &mut self.attachment);
                 w.notify_text_input_changed(&self.focus);
             }
         } else {
@@ -856,6 +853,10 @@ impl Chat {
                     Err(e) if stale_detail_error && !matches!(e, Failure::Link | Failure::Denied) => {}
                     Err(e) => {
                         let sending = matches!(q, Query::Do(Action::Send(..)));
+                        let tool_detail = matches!(q, Query::Detail(..));
+                        // The request is finished. Release its text handle
+                        // before recovering the draft, so it can move back.
+                        drop(q);
                         if sending {
                             chat.submissions.interrupted(&mut chat.editor, &mut chat.attachment);
                             chat.unconfirmed = e.send_delivery_uncertain();
@@ -868,7 +869,7 @@ impl Chat {
                         if let Some(cursor) = history {
                             chat.pager.failed = Some(cursor);
                             chat.pager.stale = e == Failure::Stale;
-                        } else if !matches!(q, Query::Detail(..)) || chat.notice.is_none() {
+                        } else if !tool_detail || chat.notice.is_none() {
                             chat.notice = Some(e.label());
                         }
                     }

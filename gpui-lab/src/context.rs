@@ -1,16 +1,56 @@
 //! Adapt the current Desktop sample, never the phone's partial transcript.
 use crate::{
     context_map::{Part, chart},
-    wire::ContextUsage,
+    wire::{ContextBreakdown, ContextUsage},
 };
+
+use std::cell::OnceCell;
 
 #[path = "../../branding/token_format.rs"]
 pub(crate) mod format;
 
-pub(crate) fn parts(sample: &ContextUsage) -> Option<(Vec<Part>, f64)> {
-    let breakdown = sample.breakdown.as_ref().filter(|data| {
+fn breakdown(sample: &ContextUsage) -> Option<&ContextBreakdown> {
+    sample.breakdown.as_ref().filter(|data| {
         data.categories.len() <= 128 && data.categories.iter().all(|c| c.name.len() <= 256)
-    });
+    })
+}
+
+type Chart = (Vec<Part>, f64);
+
+/// Only the currently visible popup keeps a chart. Use the same bounded
+/// input as the projector when deciding if a new snapshot invalidates it.
+#[derive(Default)]
+pub(crate) struct ChartMemo(OnceCell<Option<Chart>>);
+
+impl ChartMemo {
+    pub(crate) fn get(&self, sample: &ContextUsage) -> Option<&Chart> {
+        self.0.get_or_init(|| parts(sample)).as_ref()
+    }
+
+    pub(crate) fn update(&mut self, old: Option<&ContextUsage>, next: Option<&ContextUsage>) {
+        if self.0.get().is_none() {
+            return;
+        }
+        let (Some(old), Some(next)) = (old, next) else {
+            self.clear();
+            return;
+        };
+        if old.used != next.used
+            || old.max != next.max
+            || old.trigger != next.trigger
+            || breakdown(old) != breakdown(next)
+        {
+            self.clear();
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = OnceCell::new();
+    }
+}
+
+pub(crate) fn parts(sample: &ContextUsage) -> Option<Chart> {
+    let breakdown = breakdown(sample);
     // These are local category estimates even for a measured total. Desktop
     // omits the provider origin from the lightweight inline sample as well.
     let categories = breakdown
@@ -101,4 +141,67 @@ mod tests {
         sample.used = 0;
         assert!(parts(&sample).is_none());
     }
+
+    #[test]
+    fn chart_memo_tracks_current_totals_breakdowns_and_popup_lifetime() {
+        let sample = serde_json::from_str::<State>(include_str!("preview.json"))
+            .unwrap()
+            .context
+            .unwrap();
+        let mut memo = ChartMemo::default();
+        let latest = sample.clone();
+        let saved = memo.get(&sample).unwrap() as *const Chart;
+        memo.update(Some(&sample), Some(&latest));
+        assert!(std::ptr::eq(memo.get(&latest).unwrap(), saved));
+        let mut changed = latest.clone();
+        changed.used = latest.used + 1;
+        memo.update(Some(&latest), Some(&changed));
+        assert!(memo.0.get().is_none());
+        assert_eq!(
+            memo.get(&changed).unwrap().0.iter().map(|part| part.cells).sum::<u8>(),
+            CELLS
+        );
+        let mut renamed = changed.clone();
+        let category = &mut renamed.breakdown.as_mut().unwrap().categories[0];
+        category.name = "новая_категория".into();
+        memo.update(Some(&changed), Some(&renamed));
+        assert!(memo.0.get().is_none());
+        let (parts, _) = memo.get(&renamed).unwrap();
+        assert!(parts.iter().any(|part| part.label == "новая категория"));
+        memo.update(Some(&renamed), None);
+        assert!(memo.0.get().is_none());
+        memo.get(&renamed);
+        memo.clear(); // Dismissed or hidden behind a child.
+        assert!(memo.0.get().is_none());
+    }
+
+    #[test]
+    fn invalid_breakdowns_compare_as_unavailable_without_retaining_names() {
+        let category = |name| crate::wire::ContextCategory { name, tokens: 5 };
+        let mut data = ContextUsage {
+            used: 100,
+            max: None,
+            trigger: None,
+            breakdown: Some(ContextBreakdown {
+                estimated: false,
+                categories: vec![category("x".repeat(257))],
+            }),
+        };
+        let mut memo = ChartMemo::default();
+        assert_eq!(memo.get(&data).unwrap().0[0].label, "занято");
+        let mut bad = data.clone();
+        bad.breakdown.as_mut().unwrap().categories = vec![category("один".into()); 129];
+        memo.update(Some(&data), Some(&bad));
+        assert!(memo.0.get().is_some());
+        data.breakdown.as_mut().unwrap().categories = vec![category("сообщение".into())];
+        memo.update(Some(&bad), Some(&data));
+        assert!(memo.0.get().is_none());
+        assert_eq!(memo.get(&data).unwrap().0[0].label, "сообщение");
+        memo.clear();
+        data.used = 0;
+        assert!(memo.get(&data).is_none());
+        memo.update(Some(&data), Some(&data));
+        assert!(matches!(memo.0.get(), Some(None)));
+    }
+
 }

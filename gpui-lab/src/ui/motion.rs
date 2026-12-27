@@ -2,6 +2,7 @@
 use super::*;
 use crate::animation::{FAST, Frame, Layer, SLOW, Tween, ease_enter};
 use crate::appearance::Motion;
+use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 #[path = "../../../branding/reveal.rs"]
@@ -135,8 +136,8 @@ pub(super) fn surface<E: Styled + ParentElement, T>(
     }
 }
 
-/// Desktop's 1.2 s turn. Only a mounted indicator owns a timer, not the
-/// transcript or an entry for every running command in saved history.
+/// Desktop's 1.2 s turn. Only an indicator that intersects the paint clip
+/// requests a shared tick, not every running chat in a scrollable sheet.
 #[derive(IntoElement)]
 pub(super) struct Spinner {
     size: f32,
@@ -158,7 +159,8 @@ impl RenderOnce for Spinner {
                 let view = view.unwrap_or_else(|| {
                     cx.new(|_| SpinnerView {
                         started: std::time::Instant::now(),
-                        tick: None,
+                        queued: false,
+                        moving: false,
                         glyph: self,
                     })
                 });
@@ -170,26 +172,159 @@ impl RenderOnce for Spinner {
 
 struct SpinnerView {
     started: std::time::Instant,
-    tick: Option<Task<()>>,
+    queued: bool,
+    moving: bool,
     glyph: Spinner,
 }
 
-impl Render for SpinnerView {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let moving = moves(cx) && w.is_window_active();
-        if moving && self.tick.is_none() {
-            self.tick = Some(cx.spawn(async move |this, cx| {
+#[derive(Default)]
+struct SpinnerClock(RefCell<SpinnerTick>);
+
+#[derive(Default)]
+struct SpinnerTick {
+    views: Vec<WeakEntity<SpinnerView>>,
+    task: Option<Task<()>>,
+}
+
+impl Global for SpinnerClock {}
+
+impl SpinnerClock {
+    fn request(view: WeakEntity<SpinnerView>, cx: &mut App) {
+        let clock = match cx.try_global::<Self>() {
+            Some(clock) => clock,
+            None => {
+                cx.set_global(Self::default());
+                cx.global::<Self>()
+            }
+        };
+        // This queue is not observed UI state. Don't notify global observers
+        // for each view that joins the same tick.
+        let mut tick = clock.0.borrow_mut();
+        tick.views.push(view);
+        if tick.task.is_none() {
+            tick.task = Some(cx.spawn(async |cx| {
                 cx.background_executor()
                     .timer(Duration::from_secs_f32(1. / 24.))
                     .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.tick = None;
-                    cx.notify();
-                });
+                cx.update(Self::notify_views);
             }));
         }
+    }
+
+    fn notify_views(cx: &mut App) {
+        let mut ready = {
+            let mut tick = cx.global::<Self>().0.borrow_mut();
+            tick.task = None;
+            std::mem::take(&mut tick.views)
+        };
+        for view in ready.drain(..) {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |view, cx| {
+                    view.queued = false;
+                    if view.moving {
+                        cx.notify();
+                    }
+                });
+            }
+        }
+        // Avoid retaining the high-water mark of an unusually crowded view.
+        // A normal visible batch can reuse its allocation on the next frame.
+        if ready.capacity() <= 64 {
+            let mut tick = cx.global::<Self>().0.borrow_mut();
+            if tick.views.is_empty() {
+                tick.views = ready;
+            }
+        }
+    }
+}
+
+impl SpinnerView {
+    fn sync_tick(&mut self, moving: bool, cx: &mut Context<Self>) {
+        self.moving = moving;
+        if moving && !self.queued {
+            self.queued = true;
+            SpinnerClock::request(cx.weak_entity(), cx);
+        }
+    }
+}
+
+impl Render for SpinnerView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = (self.started.elapsed().as_millis() % 1200) as f32 / 1200.;
-        icon("loader-circle", self.glyph.size, self.glyph.color)
-            .with_transformation(Transformation::rotate(radians(phase * TAU)))
+        SpinnerPaint {
+            glyph: icon("loader-circle", self.glyph.size, self.glyph.color)
+                .with_transformation(Transformation::rotate(radians(phase * TAU))),
+            view: cx.weak_entity(),
+            ticking: self.queued && self.moving,
+        }
+    }
+}
+
+// Keep the SVG's existing layout/paint and accessibility tree. Render is
+// too early to see the scroll clip: the sheet still builds offscreen rows.
+struct SpinnerPaint {
+    glyph: Svg,
+    view: WeakEntity<SpinnerView>,
+    ticking: bool,
+}
+
+impl IntoElement for SpinnerPaint {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+fn visible_spinner(bounds: &Bounds<Pixels>, clip: &Bounds<Pixels>) -> bool {
+    bounds.size.width > px(0.)
+        && bounds.size.height > px(0.)
+        && clip.size.width > px(0.)
+        && clip.size.height > px(0.)
+        && bounds.intersects(clip)
+}
+
+impl Element for SpinnerPaint {
+    type RequestLayoutState = <Svg as Element>::RequestLayoutState;
+    type PrepaintState = <Svg as Element>::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        Element::id(&self.glyph)
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.glyph.source_location()
+    }
+
+    fn request_layout(
+        &mut self, id: Option<&GlobalElementId>, inspector: Option<&InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.glyph.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self, id: Option<&GlobalElementId>, inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>, layout: &mut Self::RequestLayoutState,
+        window: &mut Window, cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.glyph.prepaint(id, inspector, bounds, layout, window, cx)
+    }
+
+    fn paint(
+        &mut self, id: Option<&GlobalElementId>, inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>, layout: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState, window: &mut Window, cx: &mut App,
+    ) {
+        let moving = window.is_window_active() && moves(cx)
+            && visible_spinner(&bounds, &window.content_mask().bounds);
+        if moving != self.ticking {
+            let view = self.view.clone();
+            // Do not mutate an entity while GPUI still paints its frame.
+            window.defer(cx, move |window, cx| {
+                let moving = moving && window.is_window_active() && moves(cx);
+                let _ = view.update(cx, |view, cx| view.sync_tick(moving, cx));
+            });
+        }
+        self.glyph.paint(id, inspector, bounds, layout, hitbox, window, cx);
     }
 }

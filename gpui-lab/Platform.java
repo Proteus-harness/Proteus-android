@@ -11,7 +11,7 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.AtomicFile;
 import com.google.zxing.BinaryBitmap;
-import com.google.zxing.RGBLuminanceSource;
+import com.google.zxing.GrayscaleLuminanceSource;
 import com.google.zxing.common.HybridBinarizer;
 import com.google.zxing.qrcode.QRCodeReader;
 import java.io.*;
@@ -26,6 +26,8 @@ final class Platform {
     private static final String ALIAS = "proteus-lab-identity-v1";
     private static final int LIMIT = 5 * 1024 * 1024;
     private static native void picked(int kind, long token, String name, byte[] payload);
+    private static native int fileChunk(long token, byte[] payload, int length, int sizeHint);
+    private static native void filePicked(long token, String name);
 
     // Called on a worker. Keys in the Android Keystore never leave the device.
     static synchronized byte[] identity(Context context, byte[] input) throws Exception {
@@ -80,10 +82,18 @@ final class Platform {
         picked(kind, token, "error", null);
     }
 
+    static void pickerCancelled(int kind, long token) {
+        picked(kind, token, "", null);
+    }
+
     static void result(Context ctx,int kind,long token,Intent data) {
+        if (data == null) {
+            // Nothing to read off the UI thread on Android cancellation.
+            pickerCancelled(kind, token);
+            return;
+        }
         new Thread(() -> {
             try {
-                if (data==null){picked(kind,token,"",null);return;}
                 if (kind!=PICK_FILE) {
                     Bitmap img;
                     if (kind==SCAN) img=(Bitmap)data.getExtras().get("data");
@@ -93,17 +103,14 @@ final class Platform {
                         decoder.setTargetSampleSize(Math.max(1,(edge+1535)/1536));
                     });
                     if (img == null) throw new IOException();
-                    int w,h;
-                    int[] rgb;
+                    GrayscaleLuminanceSource source;
                     try {
-                        w=img.getWidth();h=img.getHeight();
-                        if ((long)w*h>4000000) throw new IOException();
-                        rgb=new int[w*h];
-                        img.getPixels(rgb,0,w,0,0,w,h);
+                        int w = img.getWidth(), h = img.getHeight();
+                        source = new GrayscaleLuminanceSource(w, h, QrRaster.luminance(w, h, img::getPixels));
                     } finally {
                         img.recycle();
                     }
-                    String code=new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(new RGBLuminanceSource(w,h,rgb)))).getText();
+                    String code = new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(source))).getText();
                     picked(kind,token,"",code.getBytes(java.nio.charset.StandardCharsets.UTF_8));return;
                 }
                 android.net.Uri uri=data.getData();
@@ -123,51 +130,53 @@ final class Platform {
                     // The name is optional; the stream still has to open
                     // through the same resolver and URI.
                 }
-                byte[] bytes;
+                DocumentRead result;
                 try(InputStream in=ctx.getContentResolver().openInputStream(uri)) {
-                    bytes = readDocument(in);
+                    result = readDocument(in, (bytes, length, hint) -> fileChunk(token, bytes, length, hint));
                 }
-                if (bytes == null) picked(kind,token,"large",null);
-                else picked(kind,token,name,bytes);
+                if (result == DocumentRead.TOO_LARGE) picked(kind,token,"large",null);
+                else if (result == DocumentRead.COMPLETE) filePicked(token,name);
             }catch(Exception e){picked(kind,token,"error",null);}
         },"ProteusDocument").start();
     }
 
-    /** Keep backing storage within the attachment limit, even on growth. */
-    private static byte[] readDocument(InputStream in) throws IOException {
+    private enum DocumentRead { COMPLETE, TOO_LARGE, RETIRED }
+    private interface DocumentSink {
+        // Positive: accepted; zero: picker retired; negative: transfer failed.
+        int append(byte[] bytes, int length, int sizeHint);
+    }
+
+    /** Borrow one Java block; native code owns the bytes that reach the composer. */
+    private static DocumentRead readDocument(InputStream in, DocumentSink sink) throws IOException {
         final int block = 32 * 1024;
-        // For streams backed by an ordinary file, available() often
-        // covers the whole attachment. Other providers may report zero or a
-        // partial amount, so the read loop still enforces the actual limit.
         int hint = 0;
-        try {
-            hint = in.available();
-        } catch (IOException | UnsupportedOperationException ignored) {
-            // A provider need not support a size hint to supply the file.
-        }
-        // A generic provider may overestimate what it can return in this
-        // stream. Commit at most two blocks up front in that case. Ordinary
-        // file streams keep the one-buffer path for a known available size.
-        int initialLimit = in instanceof FileInputStream ? LIMIT : 2 * block;
-        int initial = hint > block && hint <= LIMIT ? Math.min(hint, initialLimit) : block;
-        byte[] bytes = new byte[initial];
-        int size = 0;
-        for (;;) {
-            int room = bytes.length - size;
-            int n = room == 0 ? 0 : in.read(bytes, size, Math.min(block, room));
-            if (n < 0) break;
-            if (n > 0) {
-                size += n;
-                continue;
+        if (in instanceof FileInputStream) {
+            try {
+                int available = in.available();
+                if (available > 0 && available <= LIMIT) hint = available;
+            } catch (IOException | UnsupportedOperationException ignored) {
+                // Not all descriptors support a size hint.
             }
-            // Check EOF before growing. One extra byte distinguishes a full
-            // attachment from an oversized one, without retaining that byte.
-            int next = in.read();
-            if (next < 0) break;
-            if (size == LIMIT) return null;
-            if (room == 0) bytes = Arrays.copyOf(bytes, Math.min(LIMIT, size * 2));
-            bytes[size++] = (byte) next;
         }
-        return size == bytes.length ? bytes : Arrays.copyOf(bytes, size);
+        byte[] bytes = new byte[block];
+        int size = 0;
+        while (size < LIMIT) {
+            int n = in.read(bytes, 0, Math.min(bytes.length, LIMIT - size));
+            if (n < 0) return DocumentRead.COMPLETE;
+            if (n == 0) {
+                // Some content providers stall a bulk read instead of
+                // returning EOF. Keep the existing single-byte fallback.
+                int next = in.read();
+                if (next < 0) return DocumentRead.COMPLETE;
+                bytes[0] = (byte) next;
+                n = 1;
+            }
+            int status = sink.append(bytes, n, hint);
+            if (status == 0) return DocumentRead.RETIRED;
+            if (status < 0) throw new IOException("Attachment transfer failed");
+            size += n;
+            hint = 0;
+        }
+        return in.read() < 0 ? DocumentRead.COMPLETE : DocumentRead.TOO_LARGE;
     }
 }

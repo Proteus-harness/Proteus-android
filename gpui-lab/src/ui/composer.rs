@@ -10,6 +10,128 @@ enum InputTarget {
     Search,
 }
 
+// GPUI owns this string after layout. Convert directly from the draft's
+// bytes instead of making a temporary owned String first.
+pub(super) fn draft_display(text: &str, empty: &'static str) -> SharedString {
+    if text.is_empty() {
+        SharedString::new_static(empty)
+    } else {
+        SharedString::from(text)
+    }
+}
+
+fn retained_draft_caption(text: &str) -> SharedString {
+    // Preserve the former 200 Unicode-scalar limit, including a boundary
+    // inside a multi-scalar glyph, without collecting a second string.
+    let end = text.char_indices().nth(200).map_or(text.len(), |(i, _)| i);
+    SharedString::from(&text[..end])
+}
+
+// Android may drain input before painting the replacement handler. Never let
+// a callback for the previous field edit or read the next field's draft.
+struct PaintedInput {
+    chat: Entity<Chat>,
+    bounds: Bounds<Pixels>,
+    epoch: u64,
+    visit: u64,
+    panel: Option<Panel>,
+    target: InputTarget,
+    question: Option<InputQuestionView>,
+}
+
+impl PaintedInput {
+    fn with_editor<R>(
+        &self,
+        w: &mut Window,
+        cx: &mut App,
+        use_editor: impl FnOnce(&mut Chat, &mut Window, &mut Context<Chat>) -> R,
+    ) -> Option<R> {
+        self.chat.update(cx, |chat, cx| {
+            if chat.editor_epoch == self.epoch
+                && chat.panel == self.panel
+                && chat.child.is_none()
+                && chat.owns_editor(self.visit, self.target, self.question.as_ref())
+                && chat.focus.is_focused(w)
+            {
+                Some(use_editor(chat, w, cx))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+impl InputHandler for PaintedInput {
+    fn selected_text_range(
+        &mut self, ignore_disabled: bool, w: &mut Window, cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.with_editor(w, cx, |chat, w, cx| chat.selected_text_range(ignore_disabled, w, cx))
+            .flatten()
+    }
+
+    fn marked_text_range(&mut self, w: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.with_editor(w, cx, |chat, w, cx| chat.marked_text_range(w, cx)).flatten()
+    }
+
+    fn text_for_range(
+        &mut self, range: Range<usize>, actual: &mut Option<Range<usize>>,
+        w: &mut Window, cx: &mut App,
+    ) -> Option<String> {
+        self.with_editor(w, cx, |chat, w, cx| chat.text_for_range(range, actual, w, cx))
+            .flatten()
+    }
+
+    fn replace_text_in_range(
+        &mut self, range: Option<Range<usize>>, text: &str, w: &mut Window, cx: &mut App,
+    ) {
+        let _ = self.with_editor(w, cx, |chat, w, cx| chat.replace_text_in_range(range, text, w, cx));
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self, range: Option<Range<usize>>, text: &str, selection: Option<Range<usize>>,
+        w: &mut Window, cx: &mut App,
+    ) {
+        let _ = self.with_editor(w, cx, |chat, w, cx| {
+            chat.replace_and_mark_text_in_range(range, text, selection, w, cx)
+        });
+    }
+
+    fn unmark_text(&mut self, w: &mut Window, cx: &mut App) {
+        let _ = self.with_editor(w, cx, |chat, w, cx| chat.unmark_text(w, cx));
+    }
+
+    fn set_selected_text_range(&mut self, range: Range<usize>, w: &mut Window, cx: &mut App) {
+        let _ = self.with_editor(w, cx, |chat, w, cx| chat.set_selected_text_range(range, w, cx));
+    }
+
+    fn bounds_for_range(
+        &mut self, range: Range<usize>, w: &mut Window, cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        self.with_editor(w, cx, |chat, w, cx| chat.bounds_for_range(range, self.bounds, w, cx))
+            .flatten()
+    }
+
+    fn element_bounds(&mut self, w: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        self.with_editor(w, cx, |_, _, _| self.bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self, point: Point<Pixels>, w: &mut Window, cx: &mut App,
+    ) -> Option<usize> {
+        self.with_editor(w, cx, |chat, w, cx| chat.character_index_for_point(point, w, cx))
+            .flatten()
+    }
+
+    fn accepts_text_input(&mut self, w: &mut Window, cx: &mut App) -> bool {
+        self.with_editor(w, cx, |chat, w, cx| chat.accepts_text_input(w, cx))
+            .unwrap_or(false)
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, w: &mut Window, cx: &mut App) -> bool {
+        self.accepts_text_input(w, cx)
+    }
+}
+
 impl Chat {
     fn input_target(&self) -> InputTarget {
         if self.panel == Some(Panel::Request) {
@@ -79,8 +201,7 @@ impl Chat {
             cx.notify();
             return;
         }
-        let action = Action::Send(self.editor.text.clone(), self.attachment.clone());
-        self.query(Query::Do(action), w, cx);
+        self.submit_editor(w, cx);
     }
     fn discard_attachment(&mut self, visit: u64, rendered: &Weak<Upload>, cx: &mut Context<Self>) {
         if self.visit == visit
@@ -149,7 +270,7 @@ impl Chat {
         question: Option<InputQuestionView>,
     ) -> AnyElement {
         let click_question = question.clone();
-        let key_question = question;
+        let key_question = question.clone();
         let focused = self.focus.is_focused(w);
         let target = self.input_target();
         let visit = self.visit;
@@ -161,15 +282,13 @@ impl Chat {
             InputTarget::Search if self.panel == Some(Panel::Sessions) => "Чат или проект",
             InputTarget::Search => "Модель или провайдер",
         };
-        let styled = StyledText::new(if empty {
-            label.to_owned()
-        } else {
-            input.text.clone()
-        });
+        let styled = StyledText::new(draft_display(&input.text, label));
         let layout = styled.layout().clone();
         let hit = layout.clone();
         let focus = self.focus.clone();
         let entity = cx.entity();
+        let editor_epoch = self.editor_epoch;
+        let panel = self.panel;
         let cursor = input.selection.end;
         let editor = div()
             .relative()
@@ -181,7 +300,15 @@ impl Chat {
                     |_, _, _| (),
                     move |bounds, _, w, cx| {
                         if focused {
-                            w.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                            w.handle_input(&focus, PaintedInput {
+                                chat: entity,
+                                bounds,
+                                epoch: editor_epoch,
+                                visit,
+                                panel,
+                                target,
+                                question,
+                            }, cx);
                             if let Some(position) = layout.position_for_index(cursor) {
                                 w.paint_quad(fill(
                                     Bounds::new(position, size(px(1.6), layout.line_height())),
@@ -442,7 +569,7 @@ impl Chat {
                             .px(px(9.))
                             .pt(px(10.))
                             .truncate()
-                            .child(self.editor.text.clone()),
+                            .child(draft_display(&self.editor.text, "")),
                     )
                 } else {
                     body.child(self.field(w, cx))
@@ -459,7 +586,7 @@ impl Chat {
             .when(self.submissions.has_retained(), |el| {
                 el.child(col().id("unsent").max_h(px(96.)).overflow_y_scroll()
                     .children(self.submissions.drafts().map(|(id, caption)| {
-                        let label: String = caption.chars().take(200).collect();
+                        let label = retained_draft_caption(caption);
                         row().id(SharedString::from(id.to_string())).flex_none().min_h(px(36.)).gap_2()
                             .child(small().text_color(rgb(BLUE)).child("Черновик"))
                             .child(small().min_w_0().truncate().child(label))
@@ -486,9 +613,9 @@ impl EntityInputHandler for Chat {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let bytes = self.input().bytes(r);
-        *actual = Some(self.input().utf16(bytes.clone()));
-        Some(self.input().text[bytes].to_owned())
+        let (text, range) = self.input().text_for_utf16(r);
+        *actual = Some(range);
+        Some(text.to_owned())
     }
     fn selected_text_range(
         &mut self,
@@ -554,5 +681,46 @@ impl EntityInputHandler for Chat {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod draft_display_tests {
+    use super::*;
+
+    #[test]
+    fn active_and_passive_drafts_keep_exact_text() {
+        for raw in ["", "  ", "явь 🐦‍🔥\\n", "中文🏁\r\n", "x\0z"] {
+            let text = draft_display(raw, "Сообщение для Proteus");
+            assert_eq!(
+                text.as_str(),
+                if raw.is_empty() { "Сообщение для Proteus" } else { raw }
+            );
+            assert_eq!(draft_display(raw, "").as_str(), raw);
+        }
+        let mut draft = Draft::default();
+        draft.paste("旧".repeat(24_000));
+        let old = draft_display(&draft.text, "");
+        draft.selection = 0..draft.text.len();
+        draft.paste("новый 🪶".into());
+        assert_eq!(old.as_str(), "旧".repeat(24_000));
+        assert_eq!(draft_display(&draft.text, "").as_str(), "новый 🪶");
+        assert_eq!(draft.selection, draft.text.len()..draft.text.len());
+    }
+
+    #[test]
+    fn retained_caption_matches_the_old_scalar_limit_and_keeps_suffix_bytes() {
+        for (unit, count) in [
+            ("", 0),
+            ("e\u{301}", 105),
+            ("界🪶", 103),
+            ("я\r\n", 71),
+            ("x", 201),
+        ] {
+            let raw = unit.repeat(count);
+            let display = retained_draft_caption(&raw);
+            assert_eq!(display.as_str(), raw.chars().take(200).collect::<String>());
+            assert_eq!(raw.len(), unit.len() * count);
+        }
     }
 }

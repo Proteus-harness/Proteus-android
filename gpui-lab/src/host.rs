@@ -38,7 +38,7 @@ pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_attach<'local>(
         mobile::set_host_activity(env, &activity)
             .map_err(|_| jni::errors::Error::NullPtr("Android host activity"))?;
         let os = Platform::attach(env, &activity, &context)?;
-        host::start(move |cx| {
+        host::start_with_assets(crate::icons::Icons, move |cx| {
             cx.open_window(gpui::WindowOptions::default(), move |window, cx| {
                 cx.new(|cx| ui::Chat::new(os, window, cx))
             })

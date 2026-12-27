@@ -1,6 +1,6 @@
 //! JNI calls are limited to Android-owned capabilities; no raw pointers are
 //! carried between threads. Picker returns are tied to the initiating visit.
-use crate::remote::{Failure, Result, Upload};
+use crate::remote::{Failure, MAX_UPLOAD_BYTES, Result, Upload};
 use jni::{
     Env, EnvUnowned, JavaVM,
     errors::ThrowRuntimeExAndDefault,
@@ -23,8 +23,47 @@ pub enum Pick {
     Cancel,
     Error(Failure),
 }
-type Pending = (i64, async_channel::Sender<Pick>);
+const PICK_FILE: i32 = 51;
+const FILE_CHUNK: usize = 32 * 1024;
+
+struct Pending {
+    token: i64,
+    kind: i32,
+    tx: async_channel::Sender<Pick>,
+    bytes: Vec<u8>,
+}
+impl Pending {
+    fn matches(&self, kind: i32, token: i64) -> bool {
+        self.token == token && self.kind == kind
+    }
+
+    fn append_file(&mut self, bytes: &[i8], size_hint: usize) -> bool {
+        let needed = self.bytes.len() + bytes.len();
+        if needed > MAX_UPLOAD_BYTES {
+            return false;
+        }
+        let capacity = self.bytes.capacity();
+        if needed > capacity {
+            let target = if capacity == 0 {
+                size_hint.min(MAX_UPLOAD_BYTES).max(FILE_CHUNK)
+            } else {
+                capacity.saturating_mul(2).min(MAX_UPLOAD_BYTES)
+            }
+            .max(needed);
+            if self.bytes.try_reserve_exact(target - self.bytes.len()).is_err() {
+                return false;
+            }
+        }
+        self.bytes.extend(bytes.iter().map(|&byte| byte as u8));
+        true
+    }
+}
 static PICK: Mutex<Option<Pending>> = Mutex::new(None);
+
+fn take_pick(kind: i32, token: i64) -> Option<Pending> {
+    PICK.lock().unwrap().take_if(|pending| pending.matches(kind, token))
+}
+
 impl Platform {
     pub fn attach(
         env: &mut Env,
@@ -112,7 +151,13 @@ impl Platform {
     pub fn pick(&self, kind: i32) -> Result<async_channel::Receiver<Pick>> {
         let (tx, rx) = async_channel::bounded(1);
         let token = getrandom::u64().map_err(|_| Failure::Storage)? as i64;
-        *PICK.lock().unwrap() = Some((token, tx));
+        let previous = PICK.lock().unwrap().replace(Pending {
+            token,
+            kind,
+            tx,
+            bytes: Vec::new(),
+        });
+        drop(previous);
         if let Err(error) = self.access(|env, activity| {
             env.call_method(
                 activity,
@@ -124,7 +169,7 @@ impl Platform {
         }) {
             // A launch that throws cannot hand ownership to Android.
             // Retire only this request; a newer launch may already own the slot.
-            let retired = PICK.lock().unwrap().take_if(|(id, _)| *id == token);
+            let retired = take_pick(kind, token);
             drop(retired);
             return Err(error);
         }
@@ -140,9 +185,10 @@ pub extern "system" fn Java_dev_proteus_gpuilab_Platform_picked<'a>(
     name: JString<'a>,
     data: JByteArray<'a>,
 ) {
-    let Some((_, tx)) = PICK.lock().unwrap().take_if(|(id, _)| *id == token) else {
+    let Some(Pending { tx, bytes, .. }) = take_pick(kind, token) else {
         return;
     };
+    drop(bytes);
     raw.with_env(|env| -> jni::errors::Result<()> {
         let name = name.try_to_string(env)?;
         let result = if data.is_null() {
@@ -151,10 +197,11 @@ pub extern "system" fn Java_dev_proteus_gpuilab_Platform_picked<'a>(
                 "large" => Pick::Error(Failure::TooLarge),
                 _ => Pick::Error(Failure::Rejected),
             }
+        } else if kind == PICK_FILE {
+            // Files are committed only after the streamed read reaches EOF.
+            Pick::Error(Failure::Rejected)
         } else if let Ok(bytes) = env.convert_byte_array(&data) {
-            if kind == 51 {
-                Pick::File(Upload { name, bytes })
-            } else if let Ok(s) = String::from_utf8(bytes) {
+            if let Ok(s) = String::from_utf8(bytes) {
                 Pick::Code(Zeroizing::new(s))
             } else {
                 Pick::Error(Failure::Pairing)
@@ -163,6 +210,63 @@ pub extern "system" fn Java_dev_proteus_gpuilab_Platform_picked<'a>(
             Pick::Error(Failure::Storage)
         };
         let _ = tx.try_send(result);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_proteus_gpuilab_Platform_fileChunk<'a>(
+    mut raw: EnvUnowned<'a>,
+    _: JClass<'a>,
+    token: i64,
+    data: JByteArray<'a>,
+    length: i32,
+    size_hint: i32,
+) -> i32 {
+    if !(1..=FILE_CHUNK as i32).contains(&length) {
+        return -1;
+    }
+    raw.with_env(|env| -> jni::errors::Result<i32> {
+        // One fixed JNI scratch block. Don't take the picker lock across
+        // a call to the JVM; recheck the owner before appending anything.
+        let mut scratch = [0i8; FILE_CHUNK];
+        let bytes = &mut scratch[..length as usize];
+        data.get_region(env, 0, bytes)?;
+        let mut slot = PICK.lock().unwrap();
+        if let Some(retired) =
+            slot.take_if(|pick| pick.matches(PICK_FILE, token) && pick.tx.is_closed())
+        {
+            drop(slot);
+            drop(retired);
+            return Ok(0);
+        }
+        let Some(pending) = slot.as_mut().filter(|pick| pick.matches(PICK_FILE, token)) else {
+            return Ok(0);
+        };
+        Ok(if pending.append_file(bytes, size_hint.max(0) as usize) {
+            1
+        } else {
+            -1
+        })
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_proteus_gpuilab_Platform_filePicked<'a>(
+    mut raw: EnvUnowned<'a>,
+    _: JClass<'a>,
+    token: i64,
+    name: JString<'a>,
+) {
+    let Some(Pending { tx, mut bytes, .. }) = take_pick(PICK_FILE, token) else {
+        return;
+    };
+    raw.with_env(|env| -> jni::errors::Result<()> {
+        let name = name.try_to_string(env)?;
+        bytes.shrink_to_fit();
+        let _ = tx.try_send(Pick::File(Upload { name, bytes }));
         Ok(())
     })
     .resolve::<ThrowRuntimeExAndDefault>();

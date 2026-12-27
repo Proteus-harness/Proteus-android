@@ -1,12 +1,18 @@
 //! The queue belongs to Desktop. Keep the original input only until the RPC
 //! settles, independently of any newer edits (including identical text).
-use crate::{draft::Draft, remote::Upload};
+use crate::{
+    draft::Draft,
+    remote::{SendText, Upload},
+};
 use std::sync::Arc;
 use uuid::Uuid;
 
 type Attachment = Option<Arc<Upload>>;
 struct Original {
     input: Draft,
+    // The RPC owns another handle until it settles. Leave selection and
+    // revision in the original Draft while sharing just the byte buffer.
+    sending: Option<Arc<String>>,
     file: Attachment,
 }
 impl Original {
@@ -14,8 +20,22 @@ impl Original {
         editor.marked = None;
         Self {
             input: std::mem::take(editor),
+            sending: None,
             file: file.take(),
         }
+    }
+    fn text(&self) -> &str {
+        self.sending.as_deref().unwrap_or(&self.input.text)
+    }
+
+    fn restore(mut self, editor: &mut Draft, file: &mut Attachment) {
+        if let Some(text) = self.sending.take() {
+            // A connection can close while the worker is still encoding.
+            // Only that overlapping recovery needs a new editable buffer.
+            self.input.text = Arc::unwrap_or_clone(text);
+        }
+        *editor = self.input;
+        *file = self.file;
     }
 }
 
@@ -25,9 +45,26 @@ pub(crate) struct Submissions {
     retained: Vec<(Uuid, Original)>,
 }
 impl Submissions {
-    pub fn begin(&mut self, editor: &mut Draft, file: &mut Attachment) {
+    pub fn begin(
+        &mut self,
+        editor: &mut Draft,
+        file: &mut Attachment,
+    ) -> (SendText, Attachment) {
         debug_assert!(self.pending.is_none());
-        self.pending = Some(Original::take(editor, file));
+        let mut original = Original::take(editor, file);
+        // A short clone is cheaper than allocating a shared owner.
+        // Keep file-only and ordinary small sends on their old path.
+        const SHARE_BYTES: usize = 4 * 1024;
+        let text = if original.input.text.len() >= SHARE_BYTES {
+            let buffer = Arc::new(std::mem::take(&mut original.input.text));
+            original.sending = Some(buffer.clone());
+            SendText::Shared(buffer)
+        } else {
+            SendText::Owned(original.input.text.clone())
+        };
+        let upload = original.file.clone();
+        self.pending = Some(original);
+        (text, upload)
     }
     pub fn acknowledge(&mut self) {
         self.pending = None;
@@ -37,8 +74,7 @@ impl Submissions {
             return false;
         };
         if editor.text.is_empty() && file.is_none() {
-            *editor = old.input;
-            *file = old.file;
+            old.restore(editor, file);
         } else {
             self.retained.push((Uuid::new_v4(), old));
         }
@@ -50,8 +86,7 @@ impl Submissions {
     pub fn drafts(&self) -> impl Iterator<Item = (Uuid, &str)> {
         self.retained.iter().map(|(id, draft)| {
             let caption = draft
-                .input
-                .text
+                .text()
                 .trim()
                 .lines()
                 .next()
@@ -68,8 +103,7 @@ impl Submissions {
             self.retained
                 .push((Uuid::new_v4(), Original::take(editor, file)));
         }
-        *editor = old.input;
-        *file = old.file;
+        old.restore(editor, file);
     }
 }
 
@@ -82,7 +116,8 @@ mod tests {
         let mut editor = Draft::default();
         let mut file = None;
         editor.paste("текст".into());
-        sends.begin(&mut editor, &mut file);
+        let (text, _) = sends.begin(&mut editor, &mut file);
+        assert!(matches!(text, SendText::Owned(_)));
         assert!(editor.text.is_empty());
         editor.paste("текст".into());
         sends.acknowledge();
@@ -99,12 +134,12 @@ mod tests {
         });
         let mut file = Some(upload.clone());
         editor.paste("А".into());
-        sends.begin(&mut editor, &mut file);
+        let _ = sends.begin(&mut editor, &mut file);
         assert!(file.is_none());
         assert!(sends.interrupted(&mut editor, &mut file));
         assert!(!sends.interrupted(&mut editor, &mut file));
         assert_eq!(editor.text, "А");
-        sends.begin(&mut editor, &mut file);
+        let _ = sends.begin(&mut editor, &mut file);
         editor.paste("Б".into());
         sends.interrupted(&mut editor, &mut file);
         assert_eq!(editor.text, "Б");
@@ -113,5 +148,66 @@ mod tests {
         assert_eq!(editor.text, "А");
         assert!(Arc::ptr_eq(file.as_ref().unwrap(), &upload));
         assert_eq!(sends.drafts().next().unwrap().1, "Б");
+    }
+
+    #[test]
+    fn sending_and_recovery_move_the_original_utf8_buffer_when_the_worker_is_done() {
+        let mut sends = Submissions::default();
+        let mut editor = Draft::default();
+        editor.paste("данные 🦀
+".repeat(1000));
+        editor.selection = 0..2;
+        editor.marked = Some(0..2);
+        let revision = editor.text_revision();
+        let ptr = editor.text.as_ptr();
+        let upload = Arc::new(Upload {
+            name: "файл".into(),
+            bytes: vec![1, 10, 3],
+        });
+        let mut file = Some(upload.clone());
+        let (text, worker_file) = sends.begin(&mut editor, &mut file);
+        assert_eq!(text.as_ptr(), ptr);
+        assert!(Arc::ptr_eq(worker_file.as_ref().unwrap(), &upload));
+        assert!(editor.text.is_empty() && file.is_none());
+
+        drop(text); // The completed query is released before recovery.
+        assert!(sends.interrupted(&mut editor, &mut file));
+        assert_eq!(editor.text.as_ptr(), ptr);
+        assert_eq!(editor.text_revision(), revision);
+        assert_eq!(editor.selection, 0..2);
+        assert_eq!(editor.marked, None);
+        assert!(Arc::ptr_eq(file.as_ref().unwrap(), &upload));
+        assert!(!sends.interrupted(&mut editor, &mut file));
+    }
+
+    #[test]
+    fn early_disconnect_keeps_in_flight_text_and_restored_edits_independent() {
+        let mut sends = Submissions::default();
+        let mut editor = Draft::default();
+        let mut file = None;
+        let prefix = format!("Первое {} ", "x".repeat(4096));
+        let original = format!("{prefix}🦀");
+        editor.paste(original.clone());
+        let (first, _) = sends.begin(&mut editor, &mut file);
+        assert!(sends.interrupted(&mut editor, &mut file));
+        assert_eq!(editor.text, original);
+        assert_eq!(first.as_str(), editor.text);
+        assert_ne!(editor.text.as_ptr(), first.as_ptr());
+        editor.backspace();
+        assert_eq!(editor.text, prefix);
+        assert_eq!(first.as_str(), original);
+
+        let (second, _) = sends.begin(&mut editor, &mut file);
+        let ptr = second.as_ptr();
+        editor.paste("Текст с нового ввода".into());
+        assert!(sends.interrupted(&mut editor, &mut file));
+        let (id, caption) = sends.drafts().next().unwrap();
+        assert_eq!(caption, prefix.trim());
+        assert_eq!(editor.text, "Текст с нового ввода");
+        drop(second);
+        sends.restore(id, &mut editor, &mut file);
+        assert_eq!(editor.text.as_ptr(), ptr);
+        assert_eq!(editor.text, prefix);
+        assert_eq!(sends.drafts().next().unwrap().1, "Текст с нового ввода");
     }
 }

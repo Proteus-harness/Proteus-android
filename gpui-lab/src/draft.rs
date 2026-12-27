@@ -22,14 +22,62 @@ fn ascii_prefix(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
-fn from_utf16(text: &str, units: Range<usize>, editing: bool) -> Range<usize> {
+fn utf16_len(text: &str) -> usize {
+    if text.len() < 64 {
+        return text.encode_utf16().count();
+    }
+    utf16_len_words(text)
+}
+
+#[inline(never)]
+fn utf16_len_words(text: &str) -> usize {
+    // A valid UTF-8 slice contributes one UTF-16 unit per leading byte
+    // (including ASCII), plus one per four-byte scalar. A scalar may
+    // straddle two words: only its leading byte changes these counts.
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let (words, tail) = text.as_bytes().as_chunks::<8>();
+    let whole = words.iter().fold(0, |units, word| {
+        let w = u64::from_ne_bytes(*word);
+        let continuation = w & !(w << 1) & HIGH; // 10......
+        let supplementary = w & (w << 1) & (w << 2) & (w << 3) & HIGH; // 1111....
+        units + 8 - continuation.count_ones() as usize + supplementary.count_ones() as usize
+    });
+    whole + tail.iter().map(|&b| {
+        usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0)
+    }).sum::<usize>()
+}
+
+const SKIP_UTF8_BYTES: usize = 512;
+
+#[inline(never)]
+fn skip_utf8_blocks(
+    text: &str, mut byte: usize, mut units: usize, target: usize,
+) -> (usize, usize) {
+    // UTF-16 length never exceeds UTF-8 byte length. A bounded block whose
+    // entire byte length fits before the requested position cannot cross
+    // it (including a position inside a surrogate pair).
+    while target.saturating_sub(units) >= SKIP_UTF8_BYTES && byte < text.len() {
+        let end = text.floor_char_boundary((byte + SKIP_UTF8_BYTES).min(text.len()));
+        units += utf16_len(&text[byte..end]);
+        byte = end;
+    }
+    (byte, units)
+}
+
+#[inline]
+fn from_utf16_ranges(
+    text: &str,
+    units: Range<usize>,
+    editing: bool,
+) -> (Range<usize>, Range<usize>) {
     // Before the first non-ASCII byte, UTF-16 units and UTF-8 offsets
     // agree. Only inspect the requested prefix, even in a mixed draft.
     let end = units.end.max(units.start).min(text.len());
     let prefix = if end >= 256 {
         let prefix = ascii_prefix(&text.as_bytes()[..end]);
         if prefix == end {
-            return units.start.min(end)..end;
+            let range = units.start.min(end)..end;
+            return (range.clone(), range);
         }
         prefix
     } else {
@@ -41,20 +89,76 @@ fn from_utf16(text: &str, units: Range<usize>, editing: bool) -> Range<usize> {
     // rounding unchanged when Android only inspects a range.
     let cover_start = editing && units.start < units.end;
     let stop = units.end.max(units.start);
-    let mut offset = prefix;
-    let mut start = (units.start < prefix).then_some(units.start);
-    for (relative, ch) in text[prefix..].char_indices() {
-        let byte = prefix + relative;
+    // A near caret uses the existing single scalar walk. A wide selection
+    // (e.g. Android's get-text, select-all or replace) only needs scalar
+    // rounding near its endpoints; its middle has no visible boundary.
+    const WIDE: usize = 4 * SKIP_UTF8_BYTES;
+    if stop - units.start >= WIDE && text.len() - prefix >= WIDE {
+        return wide_utf16_range(text, prefix, units.start..stop, cover_start);
+    }
+    let (scan_start, mut offset) = if units.start.saturating_sub(prefix) >= SKIP_UTF8_BYTES {
+        skip_utf8_blocks(text, prefix, prefix, units.start)
+    } else {
+        (prefix, prefix)
+    };
+    let mut start = (units.start < prefix).then_some((units.start, units.start));
+    for (relative, ch) in text[scan_start..].char_indices() {
+        let byte = scan_start + relative;
         let next = offset + ch.len_utf16();
-        if offset >= units.start || (cover_start && next > units.start) {
-            start.get_or_insert(byte);
+        if start.is_none() && (offset >= units.start || (cover_start && next > units.start)) {
+            start = Some((byte, offset));
         }
         if offset >= stop {
-            return start.unwrap_or(byte)..byte;
+            let (byte_start, unit_start) = start.unwrap_or((byte, offset));
+            return (byte_start..byte, unit_start..offset);
         }
         offset = next;
     }
-    start.unwrap_or(text.len())..text.len()
+    let (byte_start, unit_start) = start.unwrap_or((text.len(), offset));
+    (byte_start..text.len(), unit_start..offset)
+}
+
+fn scalar_utf16_position(
+    text: &str, byte: usize, mut units: usize, target: usize, cover: bool,
+) -> (usize, usize) {
+    for (relative, ch) in text[byte..].char_indices() {
+        let next = units + ch.len_utf16();
+        if units >= target || (cover && next > target) {
+            return (byte + relative, units);
+        }
+        units = next;
+    }
+    (text.len(), units)
+}
+
+#[cold]
+#[inline(never)]
+fn wide_utf16_range(
+    text: &str, prefix: usize, target: Range<usize>, cover_start: bool,
+) -> (Range<usize>, Range<usize>) {
+    let start = (target.start < prefix).then_some(target.start);
+    let (byte, offset) = if target.start.saturating_sub(prefix) >= SKIP_UTF8_BYTES {
+        skip_utf8_blocks(text, prefix, prefix, target.start)
+    } else {
+        (prefix, prefix)
+    };
+    let (byte, units) = if start.is_some() {
+        (byte, offset)
+    } else {
+        scalar_utf16_position(text, byte, offset, target.start, cover_start)
+    };
+    let start_byte = start.unwrap_or(byte);
+    let start_units = start.unwrap_or(units);
+    // Preserve the first endpoint before skipping blocks towards the
+    // second. Resume with the UTF-16 count at this actual scalar boundary,
+    // not at the requested offset (which can split a surrogate pair).
+    let (byte, units) = skip_utf8_blocks(text, byte, units, target.end);
+    let (end, end_units) = scalar_utf16_position(text, byte, units, target.end, false);
+    (start_byte..end, start_units..end_units)
+}
+
+fn from_utf16(text: &str, units: Range<usize>, editing: bool) -> Range<usize> {
+    from_utf16_ranges(text, units, editing).0
 }
 
 impl Draft {
@@ -65,6 +169,13 @@ impl Draft {
     pub fn bytes(&self, range: Range<usize>) -> Range<usize> {
         from_utf16(&self.text, range, false)
     }
+    /// Get an IME query's borrowed UTF-8 text and the UTF-16 range after
+    /// rounding/clamping. Both offsets are already known during the walk.
+    pub(crate) fn text_for_utf16(&self, range: Range<usize>) -> (&str, Range<usize>) {
+        let (bytes, actual) = from_utf16_ranges(&self.text, range, false);
+        (&self.text[bytes], actual)
+    }
+
     pub fn utf16(&self, range: Range<usize>) -> Range<usize> {
         // Report IME ranges without re-encoding a long plain prefix just
         // because the selection reaches into a Unicode suffix.
@@ -81,9 +192,9 @@ impl Draft {
             0
         };
         let unicode_at = prefix.min(range.start);
-        let before = unicode_at + self.text[unicode_at..range.start].encode_utf16().count();
+        let before = unicode_at + utf16_len(&self.text[unicode_at..range.start]);
         let selected_ascii = prefix.saturating_sub(range.start);
-        let selected_unicode = self.text[prefix.max(range.start)..range.end].encode_utf16().count();
+        let selected_unicode = utf16_len(&self.text[prefix.max(range.start)..range.end]);
         before..before + selected_ascii + selected_unicode
     }
     pub fn edit(
@@ -207,9 +318,12 @@ impl Draft {
 
 const WORD_LOOKBEHIND: usize = 4096;
 
-// LF and ASCII space followed by an ASCII letter or digit are guaranteed
-// boundaries. Other cases still need the original Unicode context.
+// LF and ASCII space before an ASCII letter/digit are cheap restart
+// points. A space also starts or extends a WSegSpace segment for the
+// Unicode iterator. Its next observed boundary is safe even when the
+// space belongs to a longer run on the left.
 fn word_restart(text: &str, at: usize) -> usize {
+    const UNICODE_SPACE_PROBES: usize = 8;
     if at < WORD_LOOKBEHIND {
         return 0;
     }
@@ -217,15 +331,39 @@ fn word_restart(text: &str, at: usize) -> usize {
     let hi = text.floor_char_boundary(at);
     let before = &text.as_bytes()[lo..hi];
     if before.last() == Some(&b'\n') {
-        hi
-    } else {
-        before
-            .windows(2)
-            .rposition(|pair| {
-                pair[0] == b'\n' || (pair[0] == b' ' && pair[1].is_ascii_alphanumeric())
-            })
-            .map_or(0, |i| lo + i + 1)
+        return hi;
     }
+
+    const UNICODE_PROBE_BYTES: usize = 128;
+    let mut probes = 0;
+    for (i, pair) in before.windows(2).enumerate().rev() {
+        match pair[0] {
+            b'\n' => return lo + i + 1,
+            b' ' if pair[1].is_ascii_alphanumeric() => return lo + i + 1,
+            b' ' if !pair[1].is_ascii() && probes < UNICODE_SPACE_PROBES => {
+                // ' ' is always a scalar boundary. Let the existing Unicode
+                // iterator, not script guesses, handle WSegSpace, format,
+                // combining and ZWJ cases. Try one bounded fragment, then
+                // only a single following scalar for earlier candidates.
+                let start = lo + i;
+                let cap = if probes == 0 {
+                    text.floor_char_boundary(hi.min(start + UNICODE_PROBE_BYTES))
+                } else {
+                    text.ceil_char_boundary(start + 2)
+                };
+                probes += 1;
+                let slice = &text[start..cap];
+                if let Some(first) = slice.split_word_bounds().next()
+                    && first.len() < slice.len()
+                {
+                    // A boundary at the truncated end is not evidence.
+                    return start + first.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    0
 }
 
 fn word_bounds_at(text: &str, restart: usize, at: usize) -> Range<usize> {
@@ -291,6 +429,32 @@ mod tests {
                 for b in offsets.clone() {
                     let range = a..b;
                     assert_eq!(from_utf16(text, range.clone(), false), scalar(text, range));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queried_text_and_actual_units_match_the_two_conversions() {
+        for text in [
+            String::new(),
+            "ascii only".repeat(40),
+            "x".repeat(255) + "🦀e\u{301} বাংলা",
+            "x".repeat(257) + "🦀\u{200d}🛠я",
+            "я🦀e\u{301}💧".repeat(100),
+        ] {
+            let draft = Draft { text, ..Draft::default() };
+            let len = draft.text.encode_utf16().count();
+            let units = [0, 1, 2, 3, 4, 253, 254, 255, 256, 257, 258, 259,
+                len.saturating_sub(1), len, len + 1, usize::MAX];
+            for a in units {
+                for b in units {
+                    let bytes = draft.bytes(a..b);
+                    assert_eq!(
+                        draft.text_for_utf16(a..b),
+                        (&draft.text[bytes.clone()], draft.utf16(bytes)),
+                        "{a}..{b}, UTF-16 length {len}",
+                    );
                 }
             }
         }
@@ -531,6 +695,56 @@ mod tests {
     }
 
     #[test]
+    fn unicode_word_restart_checks_real_boundaries_and_keeps_full_range_selection() {
+        let body = "длинная строка с несколькими словами ".repeat(600);
+        let before = body.len();
+        for (tail, valid) in [
+            ("язык", true), ("日本語", true), ("🇷🇺", true),
+            ("\u{200d}🦀", false), ("\u{0345}я", false), ("\u{200e}я", false), ("\u{2003}я", false),
+        ] {
+            let text = format!("{body}{tail}");
+            assert_eq!(word_restart(&text, text.len()) == before, valid, "{tail:?}");
+        }
+
+        let complex = "Русский  также \u{200d}🧑‍💻 и \u{200e}текст \u{2003}с \u{0345}языком 1,234 אב\"ג 🇦🇺🇧🇪 カタカナ";
+        let text = format!("{body}{complex}");
+        let ranges: Vec<_> = text.split_word_bound_indices().map(|(start, word)| start..start+word.len()).collect();
+        let at = |at:usize| ranges.iter().find(|word| word.contains(&at.min(text.len()-1))).unwrap();
+        for a in (before - 32)..text.len() {
+            for b in [before - 5000, a, (a+17).min(text.len()-1), text.len()] {
+                let expected = at(a.min(b)).start..at(a.max(b)).end;
+                assert_eq!(words(&text, a, b), expected, "{a}..{b}");
+                assert_eq!(words(&text, b, a), expected, "{b}..{a}");
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_word_restart_uses_a_proven_boundary_not_the_truncated_end() {
+        for tail in ["Русская строка", "λέξη και άλλη", "العربية العربية", "🦀 тесно"] {
+            let text = "Кириллица без латиницы ".repeat(600) + tail;
+            let at = text.len() - 1;
+            let floor = word_restart(&text, at);
+            assert!(floor > at - 80, "{tail}");
+            assert!(text.split_word_bound_indices().any(|(byte, _)| byte == floor));
+            let expected = text.split_word_bound_indices().find(|(byte, word)| {
+                *byte <= at && at < *byte + word.len()
+            }).map(|(byte, word)| byte..byte + word.len()).unwrap();
+            assert_eq!(words(&text, at, at), expected);
+        }
+
+        // The last space joins these format characters. No boundary at
+        // the probe's artificial end may become the start of the drag.
+        let text = "я".repeat(3000) + " \u{200d}🦀";
+        let at = text.len() - 1;
+        assert_eq!(word_restart(&text, at), 0);
+
+        let text = "я".repeat(3000) + " " + &"\u{301}".repeat(1200);
+        assert_eq!(word_restart(&text, text.len() - 1), 0);
+
+    }
+
+    #[test]
     fn far_drag_expands_both_ends_without_losing_unicode_context() {
         let prefix = "🦀 begin ";
         let middle = "different words ".repeat(400);
@@ -628,6 +842,61 @@ fn selection_utf16_counts_mixed_prefix_ranges_with_exact_rounding() {
                 let expected = at..at + text[start..end].encode_utf16().count();
                 assert_eq!(draft.utf16(start..end), expected, "range {start}..{end} in size {size}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wide_selection_and_edit_round_both_surrogate_endpoints() {
+    let source = format!("A🦀{}👩B", "中文яe\u{301}".repeat(2050));
+    let bytes_before_emoji = source.len() - "👩B".len();
+    let units_before_emoji = source[..bytes_before_emoji].encode_utf16().count();
+    let requested = 2..units_before_emoji + 1;
+    assert_eq!(from_utf16(&source, requested.clone(), false), 5..source.len() - 1);
+    assert_eq!(from_utf16(&source, requested.clone(), true), 1..source.len() - 1);
+    assert_eq!(from_utf16_ranges(&source, requested.clone(), false).1, 3..units_before_emoji + 2);
+    assert_eq!(from_utf16_ranges(&source, requested.clone(), true).1, 1..units_before_emoji + 2);
+    let mut draft = Draft { text: source, ..Draft::default() };
+    draft.edit(Some(requested), "é", false, None);
+    assert_eq!(draft.text, "AéB");
+    assert_eq!(draft.selection, 3..3);
+    assert_eq!(draft.text_revision(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn utf16_word_lanes_and_skip_boundaries_match_scalar_coordinates() {
+    // Every valid lead length, misalignment through word boundaries,
+    // a split surrogate pair, combining marks and a ZWJ sequence.
+    let mixture = "\0Aя\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}🦀\u{10ffff}👩‍💻e\u{301}";
+    for alignment in 0..16 {
+        let text = format!("{}{}", "a".repeat(alignment), mixture.repeat(160));
+        let mut utf16 = 0;
+        let mut boundaries: Vec<_> = text.char_indices().map(|(b, ch)| {
+            let pair = (b, utf16);
+            utf16 += ch.len_utf16();
+            pair
+        }).collect();
+        boundaries.push((text.len(), utf16));
+        let ceil = |wanted| boundaries.get(boundaries.partition_point(|&(_, n)| n < wanted))
+            .map_or(text.len(), |&(b, _)| b);
+        let floor = |wanted| boundaries[boundaries.partition_point(|&(_, n)| n <= wanted)
+            .saturating_sub(1)].0;
+        let draft = Draft { text: text.clone(), ..Draft::default() };
+        for first in [0, 1, 63, 64, 254, 255, 256, 507, 508, 509, 510, 511,
+            512, 513, 514, 1023, 1024, 1025, utf16 - 2, utf16 - 1, utf16, usize::MAX] {
+            for last in [first.saturating_sub(1), first, first.saturating_add(1), 2816, usize::MAX] {
+                assert_eq!(draft.bytes(first..last), ceil(first)..ceil(first.max(last)));
+                let begin = if first < last { floor(first) } else { ceil(first) };
+                assert_eq!(from_utf16(&text, first..last, true), begin..ceil(first.max(last)));
+            }
+        }
+        for i in (0..boundaries.len()).step_by(7) {
+            let (byte, units) = boundaries[i];
+            let (end, end_units) = boundaries[(i + i % 133).min(boundaries.len() - 1)];
+            assert_eq!(utf16_len(&text[byte..end]), end_units - units);
+            assert_eq!(draft.utf16(byte..end), units..end_units);
         }
     }
 }
