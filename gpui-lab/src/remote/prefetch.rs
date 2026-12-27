@@ -27,12 +27,16 @@ struct Step {
 
 impl Step {
     fn after(self, page: &HistoryPage) -> Option<Self> {
+        self.follow(HistoryContinuation::from_page(page))
+    }
+
+    fn follow(self, page: HistoryContinuation) -> Option<Self> {
         let rows = if self.cursor.text_end.is_some() {
             self.rows
         } else {
             page.older
         };
-        let cursor = page.messages.first().and_then(|m| m.prefix).or(rows)?;
+        let cursor = page.prefix.or(rows)?;
         Some(Self { cursor, rows })
     }
 }
@@ -100,7 +104,14 @@ fn fits_decoded_page(chat: &String, page: &HistoryPage, charged_bytes: usize) ->
 }
 
 fn buffer_page(step: Step, chat: &str, bytes: Vec<u8>, first: bool) -> Result<(BufferedPage, Option<Step>)> {
-    let reply = Query::History(step.cursor).decode(chat, &bytes)?;
+    let query = Query::History(step.cursor);
+    if !first && step.cursor.text_end.is_none()
+        && (16 * 1024..=MAX_DIRECT_HISTORY_FRAME + 1).contains(&bytes.len())
+    {
+        let next = step.follow(prefetch_history_continuation(&query, chat, &bytes)?);
+        return Ok((BufferedPage::Wire(bytes.into_boxed_slice()), next));
+    }
+    let reply = query.decode(chat, &bytes)?;
     let Reply::History { chat, page, .. } = &reply else {
         return Err(Failure::Protocol);
     };
@@ -401,6 +412,29 @@ mod tests {
             assert_eq!(state.interactive, 0);
             assert_eq!(state.wanted(), Some(step));
         }
+    }
+
+    #[test]
+    fn cursor_only_speculation_leaves_the_full_history_payload_for_foreground() {
+        let step = rows(808);
+        let previous = rows(800);
+        let text = "Earlier assistant output with a literal substring. 🦀 ".repeat(118);
+        let messages: Vec<_> = (0..8).map(|i| json!({
+            "id": format!("row-{i}"), "role": "assistant",
+            "text": text, "streaming": false,
+        })).collect();
+        let mut bytes = serde_json::to_vec(&json!({
+            "type":"history","chat":"a","cursor":step.cursor,
+            "page":{"messages":messages,"older":previous.cursor,"clipped":false},
+        })).unwrap();
+        bytes.push(b'\n');
+        let (page, next) = buffer_page(step, "a", bytes, false).unwrap();
+        assert_eq!(next, Some(previous));
+        assert!(matches!(&page, BufferedPage::Wire(_)));
+        let Reply::History { page, .. } = page.deliver("a", &Query::History(step.cursor)).unwrap()
+            else { panic!("expected history page"); };
+        assert_eq!(page.messages.len(), 8);
+        assert!(page.messages.iter().all(|row| row.text == text));
     }
 
     fn rows(before: usize) -> Step {

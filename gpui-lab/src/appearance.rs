@@ -3,7 +3,7 @@
 use crate::layout::{Layout, Widget};
 use crate::turn_caption::{Caption, TurnField};
 use crate::wire::TurnInfo;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -223,10 +223,17 @@ impl Appearance {
             .filter(|_| self.show_time)
             .and_then(DateTime::from_timestamp_millis)
             .map(|t| {
+                // The footer shows local wall time, never the UTC offset.
                 let date = t.with_timezone(&Local);
-                let today = date.date_naive() == Local::now().date_naive();
-                date.format(if today { "%H:%M" } else { "%H:%M %d.%m.%Y" })
-                    .to_string()
+                let local = date.naive_local();
+                let today = local.date() == Local::now().date_naive();
+                let (pattern, capacity) = if today { ("%H:%M", 5) } else { ("%H:%M %d.%m.%Y", 16) };
+                if !today && !(0..=9999).contains(&local.year()) {
+                    return date.format(pattern).to_string();
+                }
+                let mut text = String::with_capacity(capacity);
+                local.format(pattern).write_to(&mut text).expect("fixed turn time format");
+                text
             });
         Caption {
             time,
@@ -252,6 +259,24 @@ pub fn tick(fraction: f32, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn footer_uses_local_wall_time_and_keeps_signed_years() {
+        use chrono::{TimeZone as _, Utc};
+
+        let look = Appearance { show_model: false, show_tps: false, ..Appearance::default() };
+        let turn = TurnInfo {
+            input_tokens: None, cached_input_tokens: None, output_tokens: None,
+            tps: None, model: String::new(),
+        };
+        for year in [-12001, 0, 2017, 12001] {
+            let timestamp = Utc.with_ymd_and_hms(year, 7, 3, 0, 2, 0).single().unwrap();
+            let local = timestamp.with_timezone(&Local);
+            let today = local.date_naive() == Local::now().date_naive();
+            let expected = local.format(if today { "%H:%M" } else { "%H:%M %d.%m.%Y" }).to_string();
+            assert_eq!(look.caption(Some(timestamp.timestamp_millis()), &turn), expected);
+        }
+    }
+
     #[test]
     fn motion_preserves_opt_out_and_new_modes_survive_upgrades() {
         assert_eq!(Appearance::load("{}").motion, Motion::Full);

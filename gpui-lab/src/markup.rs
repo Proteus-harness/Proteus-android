@@ -686,6 +686,42 @@ fn plain_paragraphs(source: &str) -> Option<Vec<Block>> {
     Some(paragraphs.map(literal_paragraph).collect())
 }
 
+// A soft LF between unindented literal lines stays a LF in the existing
+// paragraph display text. Keep the GFM parser for hard breaks, line-leading
+// block syntax and any inline construct, including one late in the input.
+fn wrapped_plain_paragraphs(source: &str) -> Option<Vec<Block>> {
+    if !(8 * 1024..=96 * 1024).contains(&source.len())
+        || PLAIN_BYTES[source.as_bytes()[0] as usize] == MARKUP
+    {
+        return None;
+    }
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    let (_, last) = source.rsplit_once('\n')?;
+    if !plain_source(last) {
+        return None;
+    }
+    let paragraphs = source.split("\n\n");
+    let mut wrapped = false;
+    let mut count = 0;
+    for paragraph in paragraphs.clone() {
+        if let Some((first, rest)) = paragraph.split_once('\n') {
+            if !plain_source(first) || !rest.split('\n').all(plain_source) {
+                return None;
+            }
+            wrapped = true;
+        } else if !plain_source(paragraph) {
+            return None;
+        }
+        count += 1;
+    }
+    if !wrapped {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    out.extend(paragraphs.map(literal_paragraph));
+    Some(out)
+}
+
 // These are independent top-level paragraphs. An alphabetical first
 // character rules out block prefixes, and there is no following line in a
 // paragraph for a heading/table delimiter. Brackets, angle syntax and
@@ -860,25 +896,28 @@ fn batched_table(source: &str) -> Option<Block> {
     ))
 }
 
-// A top-level fenced body is literal. Keep the existing GFM parser for its
-// opener, closer and surrounding blocks, but don't tokenize the entire body
-// just to copy it into one Code node. Certify the node in the compact parse
-// before moving the original bytes into it. Other shapes keep the full parser.
-fn compact_large_fence(source: &str) -> Option<Node> {
-    const MIN_BODY: usize = 16 * 1024;
-    const MAX_CONTEXT: usize = 4 * 1024;
-    if !(MIN_BODY..=96 * 1024).contains(&source.len()) {
-        return None;
-    }
-    let head = &source[..source.floor_char_boundary(MAX_CONTEXT)];
-    // The body candidate must start at column zero. Search for the first
-    // marker in the bounded prefix; don't walk every line of other answers.
+const FENCE_CONTEXT: usize = 4 * 1024;
+const FENCE_COUNT: usize = 4;
+
+#[derive(Clone, Copy)]
+struct LiteralFence {
+    opening: usize,
+    start: usize,
+    end: usize,
+    after: usize,
+}
+
+fn scan_fence(source: &str, from: usize) -> Option<LiteralFence> {
+    let head = &source[from..source.floor_char_boundary((from + FENCE_CONTEXT).min(source.len()))];
+    // The body candidate must start at column zero. Search only a short
+    // context before the opener, not every line of an unrelated answer.
     let opening = if head.starts_with("```") || head.starts_with("~~~") {
         0
     } else {
         [head.find("\n```"), head.find("\n~~~")].into_iter().flatten().min()? + 1
     };
     let (fence, _) = head[opening..].split_once('\n')?;
+    let opening = from + opening;
     let start = opening + fence.len() + 1;
     let marker = fence.as_bytes()[0];
     let marks = fence.bytes().take_while(|&byte| byte == marker).count();
@@ -898,31 +937,94 @@ fn compact_large_fence(source: &str) -> Option<Node> {
                     return None;
                 }
                 if indent <= 3 {
-                    break;
+                    return Some(LiteralFence { opening, start, end, after: end + line.len() });
                 }
             }
         }
         end += line.len();
     }
-    if end - start < MIN_BODY || source.len() - end > MAX_CONTEXT {
+    Some(LiteralFence { opening, start, end, after: end })
+}
+
+// Keep GFM in charge of the whole surrounding document. Only after it
+// confirms every proposed body is a top-level Code node, restore its bytes.
+fn parse_fence_outline(source: &str, fences: &[LiteralFence]) -> Option<Node> {
+    let removed: usize = fences.iter().map(|f| f.end - f.start).sum();
+    let mut outline = String::with_capacity(source.len() - removed + 2 * fences.len());
+    let mut kept = 0;
+    let mut offsets = [0; FENCE_COUNT];
+    for (fence, offset) in fences.iter().zip(&mut offsets) {
+        *offset = outline.len() + (fence.opening - kept);
+        outline.push_str(&source[kept..fence.start]);
+        let body = &source[fence.start..fence.end];
+        outline.push_str(if body.ends_with('\n') { "x\n" } else { "x" });
+        kept = fence.end;
+    }
+    outline.push_str(&source[kept..]);
+    let Node::Root(mut root) = to_mdast(&outline, &ParseOptions::gfm()).ok()? else { return None };
+    let mut indices = [0; FENCE_COUNT];
+    for (index, offset) in indices[..fences.len()].iter_mut().zip(offsets) {
+        *index = root.children.iter().position(|node| matches!(node,
+            Node::Code(code) if code.value == "x"
+              && code.position.as_ref().is_some_and(|pos| pos.start.offset == offset)))?;
+    }
+    drop(outline);
+    for (fence, index) in fences.iter().zip(indices) {
+        let Node::Code(code) = &mut root.children[index] else { return None };
+        let body = &source[fence.start..fence.end];
+        // The pinned compiler removes exactly the framing LF, not trailing
+        // spaces, line indentation, extra blank lines or any Unicode bytes.
+        code.value = body.strip_suffix('\n').unwrap_or(body).to_owned();
+    }
+    Some(Node::Root(root))
+}
+
+#[inline(never)]
+fn compact_fence_sections(source: &str, first: LiteralFence) -> Option<Node> {
+    // Angle markup can absorb a would-be root fence into a larger HTML
+    // block. Leave it and non-LF context to the ordinary full parse.
+    let context = |text: &str| !text.bytes().any(|b| matches!(b, 0 | b'\r' | b'<'));
+    if !context(&source[..first.start]) {
         return None;
     }
-    let literal = &source[start..end];
-    let sentinel = if literal.ends_with('\n') { "x\n" } else { "x" };
-    let mut compact = String::with_capacity(start + sentinel.len() + source.len() - end);
-    compact.push_str(&source[..start]);
-    compact.push_str(sentinel);
-    compact.push_str(&source[end..]);
-    let Node::Root(mut root) = to_mdast(&compact, &ParseOptions::gfm()).ok()? else { return None };
-    let code = root.children.iter_mut().find_map(|node| match node {
-        Node::Code(code) if code.value == "x"
-            && code.position.as_ref().is_some_and(|pos| pos.start.offset == opening) => Some(code),
-        _ => None,
-    })?;
-    // Like the pinned GFM compiler's raw-flow trim, omit exactly one
-    // framing newline, not trailing spaces or extra blank code lines.
-    code.value = literal.strip_suffix('\n').unwrap_or(literal).to_owned();
-    Some(Node::Root(root))
+    let mut fences = [first; FENCE_COUNT];
+    let (mut count, mut removed) = (1, first.end - first.start);
+    while source.len() - fences[count - 1].end > FENCE_CONTEXT {
+        let previous = fences[count - 1];
+        let slot = fences.get_mut(count)?;
+        let next = scan_fence(source, previous.after)?;
+        if next.end - next.start < 8 * 1024
+            || next.start - previous.end > FENCE_CONTEXT
+            || !context(&source[previous.end..next.start])
+        {
+            return None;
+        }
+        removed += next.end - next.start;
+        *slot = next;
+        count += 1;
+    }
+    if source.len() - removed > 2 * FENCE_CONTEXT || !context(&source[fences[count - 1].end..]) {
+        return None;
+    }
+    parse_fence_outline(source, &fences[..count])
+}
+
+// A top-level fenced body is literal. Leave small or ordinary rich answers
+// alone and preserve the existing single-fence path and surrounding syntax.
+fn compact_large_fence(source: &str) -> Option<Node> {
+    const MIN_BODY: usize = 16 * 1024;
+    if !(MIN_BODY..=96 * 1024).contains(&source.len()) {
+        return None;
+    }
+    let first = scan_fence(source, 0)?;
+    if first.end - first.start < MIN_BODY {
+        return None;
+    }
+    if source.len() - first.end <= FENCE_CONTEXT {
+        parse_fence_outline(source, std::slice::from_ref(&first))
+    } else {
+        compact_fence_sections(source, first)
+    }
 }
 
 // An entire list of simple, unindented lines needs no whole-document AST.
@@ -972,12 +1074,113 @@ fn plain_list(source: &str) -> Option<Vec<Block>> {
     Some(out)
 }
 
+// A flat list with one line per item has no inline state between items.
+// Keep the full GFM parser in each batch for formatting and task markers,
+// and leave nesting, references, continuation lines, etc. to one full parse.
+fn batched_flat_list(source: &str) -> Option<Vec<Block>> {
+    const BATCH_BYTES: usize = 8 * 1024;
+    const ITEM_BYTES: usize = BATCH_BYTES / 2;
+    if !(16 * 1024..=96 * 1024).contains(&source.len()) {
+        return None;
+    }
+    fn marker(line: &str) -> Option<(u8, &str)> {
+        let bytes = line.as_bytes();
+        if let [mark @ (b'-' | b'+' | b'*'), b' ', ..] = bytes {
+            return Some((*mark, &line[2..]));
+        }
+        if !bytes.first()?.is_ascii_digit() {
+            return None;
+        }
+        let digits = bytes.iter().take(10).take_while(|b| b.is_ascii_digit()).count();
+        if digits > 9 {
+            return None;
+        }
+        match bytes.get(digits..)? {
+            [mark @ (b'.' | b')'), b' ', ..] => Some((*mark, &line[digits + 2..])),
+            _ => None,
+        }
+    }
+    let mut rest = source.strip_suffix('\n').unwrap_or(source);
+    let (mark, _) = marker(rest)?;
+    let ordered = matches!(mark, b'.' | b')');
+    let eligible = |line: &str| {
+        if line.len() > ITEM_BYTES {
+            return false;
+        }
+        let Some((same, text)) = marker(line) else { return false };
+        if same != mark {
+            return false;
+        }
+        let text = match text.as_bytes() {
+            [b'[', b' ' | b'x' | b'X', b']', b' ', ..] => &text[4..],
+            _ => text,
+        };
+        let leading = text.strip_prefix("**").or_else(|| text.strip_prefix("__")).unwrap_or(text);
+        // An alphabetic start (possibly bold) excludes child block syntax.
+        // Brackets outside a task marker could depend on document definitions.
+        leading.chars().next().is_some_and(char::is_alphabetic)
+            && text.trim_end() == text
+            && !text.bytes().any(|b| b.is_ascii_control() || matches!(b, b'[' | b']' | b'<' | b'>' | b'\\'))
+    };
+    let mut lines = rest.split('\n');
+    if !eligible(lines.next_back()?) {
+        return None;
+    }
+    let mut count = 1;
+    for line in lines {
+        if !eligible(line) {
+            return None;
+        }
+        count += 1;
+    }
+    let options = ParseOptions::gfm();
+    let mut first_ordinal = None;
+    let mut out = Vec::with_capacity(count);
+    while !rest.is_empty() {
+        let part = if rest.len() > BATCH_BYTES {
+            let cut = rest[..rest.floor_char_boundary(BATCH_BYTES)].rfind('\n')?;
+            let (part, suffix) = rest.split_at(cut);
+            rest = &suffix[1..];
+            part
+        } else {
+            std::mem::take(&mut rest)
+        };
+        let Node::Root(mut root) = to_mdast(part, &options).ok()? else { return None };
+        if root.children.len() != 1 {
+            return None;
+        }
+        let Node::List(mut list) = root.children.pop()? else { return None };
+        if list.ordered != ordered
+            || list.spread
+            || list.children.len() != part.lines().count()
+            || !list.children.iter().all(|node| matches!(node, Node::ListItem(item)
+                if !item.spread && matches!(item.children.as_slice(), [Node::Paragraph(_)])))
+        {
+            return None;
+        }
+        if ordered {
+            // The renderer numbers from the first item, ignoring all other
+            // typed ordinals. Continue that sequence across batch boundaries.
+            let first = *first_ordinal.get_or_insert(list.start?);
+            list.start = Some(first.checked_add(u32::try_from(out.len()).ok()?)?);
+        }
+        collect(&mut out, Node::List(list), 0, "", false);
+    }
+    (out.len() == count).then_some(out)
+}
+
 fn parse_blocks(source: &str) -> Vec<Block> {
     if let Some(paragraphs) = plain_paragraphs(source) {
         return paragraphs;
     }
     if let Some(items) = plain_list(source) {
         return items;
+    }
+    if let Some(items) = batched_flat_list(source) {
+        return items;
+    }
+    if let Some(paragraphs) = wrapped_plain_paragraphs(source) {
+        return paragraphs;
     }
     if let Some(paragraphs) = batched_rich_paragraphs(source) {
         return paragraphs;
@@ -1001,6 +1204,80 @@ fn parse_blocks(source: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separate_large_fences_keep_code_bytes_and_rich_interstitial_blocks() {
+        let a = "fn body<T>() {}   \n\tстрока 🦀\n".repeat(650);
+        let b = "parameter = value\n  \t\n".repeat(700);
+        let source = format!("Before **output**.\n\n```rust meta\n{a}\n```\n\nIn _between_.\n\n~~~~toml\n{b}~~~~\n\n[Done](https://example.test).");
+        let Node::Root(expected) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let Node::Root(actual) = compact_large_fence(&source).expect("verified top-level fences") else { panic!() };
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        collect_children(&mut left, expected.children, 0, "", false);
+        collect_children(&mut right, actual.children, 0, "", false);
+        assert_eq!(format!("{left:?}"), format!("{right:?}"));
+    }
+
+    #[test]
+    fn a_fence_like_line_in_an_html_section_does_not_replace_its_payload() {
+        let body = "Example row.\n".repeat(2_100);
+        let source = format!("```text\n{body}```\n\n<pre>\n~~~~text\n{body}~~~~\n</pre>\n");
+        assert!(compact_large_fence(&source).is_none());
+    }
+
+    #[test]
+    fn batched_flat_lists_keep_order_and_task_marks_across_batches() {
+        let mut source = "37. **Первый** проход.\n".to_owned();
+        source.push_str(&"1. **Проверка** `cargo test` с тем же выводом.\n9. [X] Verify the _next_ result.\n42. [ ] Wait for the same old log.\n".repeat(200));
+        let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let mut expected = Vec::new();
+        collect_children(&mut expected, doc.children, 0, "", false);
+        let actual = batched_flat_list(&source).expect("one verified list");
+        assert!(actual.len() > 600);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn batched_flat_list_leaves_nonlocal_syntax_to_single_document() {
+        let plain = "+ **Result** based on the recorded run.\n".repeat(500);
+        for line in [
+            "  + Nested step.", "Continuation", "+ [a][ref]", "+ > Quote",
+            "+ `code`\r", "+ **Item**  ", "+ <inline>", "+  indented",
+            "+ ```", "+ ---", "+ 1. Ordered child.", "* Another list.",
+        ] {
+            assert!(batched_flat_list(&format!("{plain}{line}\n+ Last row.")).is_none());
+        }
+        assert!(batched_flat_list("+ **Short** example.").is_none());
+    }
+
+    #[test]
+    fn unindented_wrapped_plain_text_retains_all_soft_breaks() {
+        let source = "Последние расчёты прошли успешно. 🐢\nLine wrap stays in the paragraph.\n普通のテキスト。\n\nNext paragraph.\nKeep another soft break.\n\n".repeat(100)
+            + "Последняя строка.\nSame paragraph.";
+        for candidate in [source.clone(), source + "\n"] {
+            let Node::Root(doc) = to_mdast(&candidate, &ParseOptions::gfm()).unwrap() else { panic!() };
+            let mut expected = Vec::new();
+            collect_children(&mut expected, doc.children, 0, "", false);
+            let actual = wrapped_plain_paragraphs(&candidate).expect("verified soft breaks");
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+    }
+
+    #[test]
+    fn wrapped_shortcut_leaves_hard_breaks_block_starts_and_inline_syntax_to_gfm() {
+        let plain = "Literal prose with a soft line break.\n".repeat(250);
+        for line in [
+            "Keep two spaces  \nThe next line.", "Ordinary\n1. Ordered item.",
+            "A heading\n----", "Whitespace\tinside.", "  Indented text.", "Hard break\\\nAfter.",
+            "One line\r\nCRLF", "References [one].", "www.example.test", "&amp; escaped.",
+            "Line\n\n\nToo many blank lines.", "Middle \u{feff} BOM.",
+        ] {
+            let input = format!("{plain}{line}\nFinal plain line.");
+            assert!(wrapped_plain_paragraphs(&input).is_none(), "{line:?}");
+        }
+        assert!(wrapped_plain_paragraphs("Short line.\nSecond line.").is_none());
+    }
+
     #[test]
     fn literal_table_cells_match_gfm_for_numbers_spaces_and_a_rich_header() {
         let source = "| **Build** | Median | Result |\n| :--- | ---: | :---: |\n".to_string()

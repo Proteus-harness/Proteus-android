@@ -343,8 +343,11 @@ impl Thread {
         let same = self.tail.chat == state.chat && view == Some(true);
         self.reconcile_tool_details(&state.messages, view == Some(false), identical);
         let mut keep = same && self.reading;
+        let mut shared_archive = identical;
         let mut rewound = false;
         if keep && self.tail.older != state.older {
+            // Recheck all IDs when the cursor may have moved the seam.
+            shared_archive = 0;
             // Bridge a sliding 100-row window only via a verified shared ID.
             let anchor = live.filter(|m| !m.id.starts_with("queued-"));
             if let Some(at) = anchor.and_then(|m| self.live_window_anchor(&m.id)) {
@@ -406,11 +409,8 @@ impl Thread {
         // A replacement can reuse the cursor while moving a live row back
         // into the archived range. Never splice across an overlapping ID:
         // a repeated row would also give two GPUI elements the same key.
-        if keep && self.start > 0 && !self.rows.range(self.start..).map(|m| &m.id)
-            .eq(state.messages.iter().map(|m| &m.id))
-        {
-            let incoming: HashSet<_> = state.messages.iter().map(|m| m.id.as_str()).collect();
-            keep = !self.duplicates_archived_rows(&incoming);
+        if keep && self.start > 0 {
+            keep = self.archive_accepts_suffix(&state.messages, shared_archive);
         }
         let stable_archive = if keep { previous_start.min(self.start) } else { 0 };
         let stable_live = if self.start == previous_start
@@ -491,6 +491,20 @@ impl Thread {
         self.tail = state;
         SnapshotChange { same_request, stable_rows: stable_archive + stable_live }
     }
+    #[inline(never)]
+    fn archive_accepts_suffix(&mut self, messages: &[Message], shared: usize) -> bool {
+        // Exactly matching live rows already belonged to this archive.
+        let incoming = &messages[shared..];
+        if (shared != 0 && incoming.is_empty())
+            || self.rows.range(self.start + shared..).map(|m| &m.id)
+                .eq(incoming.iter().map(|m| &m.id))
+        {
+            return true;
+        }
+        let ids: HashSet<_> = incoming.iter().map(|m| m.id.as_str()).collect();
+        !self.duplicates_archived_rows(&ids)
+    }
+
     fn live_window_anchor(&self, id: &str) -> Option<usize> {
         let matches_id = |row: &Message| row.id == id;
         if let Some(offset) = self.rows.range(self.start..).rposition(matches_id) {
@@ -632,9 +646,12 @@ impl Thread {
     pub fn previous(&self) -> Option<HistoryCursor> {
         self.rows.front().and_then(|m| m.prefix).or(self.older)
     }
+    fn duplicates_live_rows(&self, ids: &HashSet<&str>) -> bool {
+        self.rows.range(self.start..).any(|m| ids.contains(m.id.as_str()))
+    }
+
     fn duplicates_retained_rows(&mut self, ids: &HashSet<&str>) -> bool {
-        let has_id = |m: &Message| ids.contains(m.id.as_str());
-        self.rows.range(self.start..).any(has_id) || self.duplicates_archived_rows(ids)
+        self.duplicates_live_rows(ids) || self.duplicates_archived_rows(ids)
     }
 
     fn duplicates_archived_rows(&mut self, ids: &HashSet<&str>) -> bool {
@@ -693,11 +710,53 @@ impl Thread {
             }
             part.id = history::fragment_id(&part.id, end);
             part.streaming = false;
+        } else if (16..=Self::PREHASHED_PAGE_ROWS).contains(&page.messages.len())
+            && self.archived_ids.is_some()
+            // Let the regular path upgrade a compact index that crossed its cap.
+            && !(self.start > COMPACT_ARCHIVE_ROWS
+                && matches!(self.archived_ids, Some(ArchiveIds::Compact(_))))
+        {
+            return self.prepend_indexed_page(page);
         } else {
             let ids: HashSet<_> = page.messages.iter().map(|m| m.id.as_str()).collect();
             if ids.len() != page.messages.len() || self.duplicates_retained_rows(&ids) {
                 return false;
             }
+        }
+        self.commit_prepend(page, cursor.text_end.is_none(), None)
+    }
+
+    // Only bounds the temporary stack array, not which pages are valid.
+    const PREHASHED_PAGE_ROWS: usize = 100;
+
+    // A normal page already checks every incoming ID against the warm
+    // archive index. Keep those fingerprints just until this prepend is
+    // committed rather than hashing all the IDs again to insert them.
+    #[inline(never)]
+    fn prepend_indexed_page(&mut self, page: HistoryPage) -> bool {
+        let ids: HashSet<_> = page.messages.iter().map(|m| m.id.as_str()).collect();
+        let count = page.messages.len();
+        if ids.len() != count || self.duplicates_live_rows(&ids) {
+            return false;
+        }
+        let index = self.archived_ids.as_ref().expect("initialized archive index");
+        let mut fingerprints = [0; Self::PREHASHED_PAGE_ROWS];
+        let fingerprints = &mut fingerprints[..count];
+        let seen = fingerprints.iter_mut().zip(&page.messages).any(|(slot, row)| {
+            *slot = index.hasher().hash_one(row.id.as_str());
+            index.contains(*slot)
+        });
+        // A positive still needs exact comparison. The regular path upgrades
+        // a compact index on a false positive, so discard the old hashes.
+        if seen && self.duplicates_archived_rows(&ids) {
+            return false;
+        }
+        drop(ids);
+        self.commit_prepend(page, true, (!seen).then_some(fingerprints))
+    }
+
+    fn commit_prepend(&mut self, page: HistoryPage, whole_rows: bool, fingerprints: Option<&[u64]>) -> bool {
+        if whole_rows {
             self.older = page.older;
             self.clipped |= page.clipped && !page.messages.iter().any(|m| m.prefix.is_some());
         }
@@ -726,8 +785,12 @@ impl Thread {
         // here unless the deque needs more backing storage.
         self.reserve_rows(page.messages.len());
         if let Some(index) = &mut self.archived_ids {
-            let hash = index.hasher().clone();
-            index.extend(page.messages.iter().map(|row| hash.hash_one(row.id.as_str())));
+            if let Some(fingerprints) = fingerprints {
+                index.extend(fingerprints.iter().copied());
+            } else {
+                let hash = index.hasher().clone();
+                index.extend(page.messages.iter().map(|row| hash.hash_one(row.id.as_str())));
+            }
         }
         for mut row in page.messages.into_iter().rev() {
             // History can render inline text, never a live detail handle.
@@ -1055,57 +1118,88 @@ impl Thread {
     }
 
     pub fn answer_with_coverage<'a>(&'a self, end: usize) -> (String, bool) {
-        // The reverse scan already visits this turn to locate its User
-        // boundary. Size the clipboard text during that pass, including
-        // separators between responses but not between their fragments.
-        // An assistant placeholder is not a clipboard paragraph. Both
-        // passes skip it so a tool-only turn still has no answer text.
-        let has_answer_text = |m: &Message| matches!(m.role, Role::Assistant) && !m.text.is_empty();
-        let mut bytes = 0;
-        let mut next = None;
-        // A tool-heavy turn often only has a few assistant text rows.
-        // Remember their positions inline, so copying need not walk the
-        // intervening command rows a second time. Dense turns keep a scan.
+        // Common turns only need the same eight recent raw indices. Hand
+        // off the already-advanced iterator on the ninth text row.
         let mut recent = [0; 8];
         let mut count = 0;
-        let start = self.rows
-            .range(..=end)
-            .enumerate()
-            .rposition(|(index, m)| {
-                if has_answer_text(m) {
-                    if let Some(slot) = recent.get_mut(count) {
-                        *slot = index;
-                    }
-                    count += 1;
-                    let source = history::source(&m.id);
-                    if next.is_some_and(|id| id != source) {
-                        bytes += 2;
-                    }
-                    bytes += m.text.len();
-                    next = Some(source);
-                }
-                matches!(m.role, Role::User)
-            })
-            .map_or(0, |i| i + 1);
-        // If we did not see the User boundary, an earlier page may contain
-        // the start of this same answer (even when individual rows are whole).
+        let mut bytes = 0;
+        let mut next = None;
+        let mut ninth = None;
+        let mut rows = self.rows.range(..=end).enumerate();
+        let start = rows.rposition(|(index, row)| {
+            if has_answer_text(row) {
+                let Some(slot) = recent.get_mut(count) else {
+                    ninth = Some((index, row));
+                    return true;
+                };
+                *slot = index;
+                count += 1;
+                measure_answer_part(row, &mut bytes, &mut next);
+            }
+            matches!(row.role, Role::User)
+        }).map_or(0, |i| i + 1);
+        if let Some(first) = ninth {
+            return self.copy_fragmented_answer(rows, first, recent, bytes, next);
+        }
         let partial = start == 0 && (self.previous().is_some() || self.clipped);
         let mut text = String::with_capacity(bytes);
         let mut previous = None;
-        let mut append = |m: &'a Message| {
-            let source = history::source(&m.id);
-            if previous.is_some_and(|id| id != source) {
-                text.push_str("\n\n");
+        for &i in recent[..count].iter().rev() {
+            append_answer_part(&self.rows[i], &mut text, &mut previous);
+        }
+        (text, partial)
+    }
+
+    // Reserve the range plan only for a fragmented answer. A fully
+    // recorded range has no non-answer rows to check during the copy.
+    #[inline(never)]
+    fn copy_fragmented_answer<'a>(
+        &'a self,
+        mut rows: std::iter::Enumerate<std::collections::vec_deque::Iter<'a, Message>>,
+        first: (usize, &'a Message),
+        recent: [usize; 8],
+        mut bytes: usize,
+        mut next: Option<&'a str>,
+    ) -> (String, bool) {
+        let mut runs = [(0, 0); 16];
+        runs[0] = (first.0, first.0 + 1);
+        let mut used = 1;
+        let mut unrecorded = None;
+        measure_answer_part(first.1, &mut bytes, &mut next);
+        let start = rows.rposition(|(index, row)| {
+            if has_answer_text(row) {
+                if unrecorded.is_none() {
+                    if runs[used - 1].0 == index + 1 {
+                        runs[used - 1].0 = index;
+                    } else if let Some(slot) = runs.get_mut(used) {
+                        *slot = (index, index + 1);
+                        used += 1;
+                    } else {
+                        unrecorded = Some(index);
+                    }
+                }
+                measure_answer_part(row, &mut bytes, &mut next);
             }
-            text.push_str(&m.text);
-            previous = Some(source);
-        };
-        if let Some(indices) = recent.get(..count) {
-            for &i in indices.iter().rev() {
-                append(&self.rows[i]);
+            matches!(row.role, Role::User)
+        }).map_or(0, |i| i + 1);
+        let partial = start == 0 && (self.previous().is_some() || self.clipped);
+        let mut text = String::with_capacity(bytes);
+        let mut previous = None;
+        let mut append = |row: &'a Message| append_answer_part(row, &mut text, &mut previous);
+        if let Some(last) = unrecorded {
+            // When the inline plan fills, only the unrecorded older portion
+            // needs a second scan. The recorded suffix is already known.
+            self.rows.range(start..=last).filter(|m| has_answer_text(m)).for_each(&mut append);
+        }
+        for &(a, b) in runs[..used].iter().rev() {
+            if b - a == 1 {
+                append(&self.rows[a]);
+            } else {
+                self.rows.range(a..b).for_each(&mut append);
             }
-        } else {
-            self.rows.range(start..=recent[0]).filter(|m| has_answer_text(m)).for_each(append);
+        }
+        for &i in recent.iter().rev() {
+            append(&self.rows[i]);
         }
         (text, partial)
     }
@@ -1264,23 +1358,36 @@ impl Thread {
                 activity = false;
             }
             if matches!(row.role, Role::Tool) {
-                let chain = |i: usize| {
-                    self.rows[i]
-                        .tool_layout
-                        .as_ref()
-                        .and_then(|l| l.chain.as_deref())
-                };
-                if compact_tools && let Some(id) = chain(start) {
+                if compact_tools
+                    && let Some(id) = row.tool_layout.as_ref().and_then(|l| l.chain.as_deref())
+                {
                     // The preceding projection certified these first members
                     // inside the unchanged archive. Test the live seam anew.
-                    if let Some(end_of_prefix) = tool_end {
-                        at = at.max(end_of_prefix.min(end));
-                    }
-                    while at < end
-                        && self.rows[at - 1].turn.is_none()
-                        && chain(at) == Some(id)
-                    {
-                        at += 1;
+                    let certified = tool_end.unwrap_or(at).clamp(at, end);
+                    let last = if certified == at { row } else { &self.rows[certified - 1] };
+                    at = certified;
+                    let same_chain =
+                        |next: &Message| next.tool_layout.as_ref().and_then(|l| l.chain.as_deref()) == Some(id);
+                    if at < end && last.turn.is_none() {
+                        let next = &self.rows[at];
+                        if same_chain(next) {
+                            at += 1;
+                            // Singletons and two-member groups need no range
+                            // setup. Walk longer groups through the deque's
+                            // slices, without repeatedly indexing the row just
+                            // consumed or redoing its wraparound calculation.
+                            if at < end && next.turn.is_none() {
+                                for next in self.rows.range(at..end) {
+                                    if !same_chain(next) {
+                                        break;
+                                    }
+                                    at += 1;
+                                    if next.turn.is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 emit(Row::tools(start..at));
@@ -1292,6 +1399,28 @@ impl Thread {
             emit(Row::Activity)
         }
     }
+}
+
+fn has_answer_text(row: &Message) -> bool {
+    matches!(row.role, Role::Assistant) && !row.text.is_empty()
+}
+
+fn measure_answer_part<'a>(row: &'a Message, bytes: &mut usize, next: &mut Option<&'a str>) {
+    let source = history::source(&row.id);
+    if next.is_some_and(|id| id != source) {
+        *bytes += 2;
+    }
+    *bytes += row.text.len();
+    *next = Some(source);
+}
+
+fn append_answer_part<'a>(row: &'a Message, text: &mut String, previous: &mut Option<&'a str>) {
+    let source = history::source(&row.id);
+    if previous.is_some_and(|id| id != source) {
+        text.push_str("\n\n");
+    }
+    text.push_str(&row.text);
+    *previous = Some(source);
 }
 
 fn disclosure_owner(key: &str) -> &str {
@@ -1508,6 +1637,37 @@ fn return_to_a_large_form_moves_only_the_first_committed_nonchoice() {
 mod tests {
     use super::*;
     use uuid::Uuid;
+    #[test]
+    fn compact_tool_projection_crosses_ring_seam_but_stops_at_turn_footer() {
+        let mut thread = Thread::default();
+        for row in page(0).messages {
+            thread.rows.push_back(row);
+        }
+        // Keep the same grouping after the deque wraps. IDs are opaque and
+        // only the verified first group may skip its already measured prefix.
+        let shift = thread.rows.capacity() - thread.rows.len() + 4;
+        for _ in 0..shift {
+            let first = thread.rows.pop_front().unwrap();
+            thread.rows.push_back(first);
+        }
+        let seam = thread.rows.as_slices().0.len();
+        assert!(seam < thread.rows.len() - 2);
+        thread.rows[seam + 1].turn = Some(TurnInfo {
+            input_tokens: Some(32),
+            cached_input_tokens: None,
+            output_tokens: None,
+            tps: None,
+            model: String::new(),
+        });
+        let mut projected = Vec::new();
+        thread.for_each_display_row_from(seam - 4, true, true, Some(seam), |row| projected.push(row));
+        assert_eq!(projected, [
+            Row::tools(seam - 4..seam + 2),
+            Row::tools(seam + 2..thread.rows.len()),
+            Row::Activity,
+        ]);
+    }
+
     fn cursor(i: usize) -> HistoryCursor {
         HistoryCursor {
             watch: Uuid::from_u128(1),
@@ -2205,6 +2365,28 @@ mod tests {
     }
 
     #[test]
+    fn warm_prepend_indexes_accepted_rows_before_next_duplicate_check() {
+        let mut thread = Thread::default();
+        thread.replace(page(1001));
+        for at in (3..10).rev().map(|n| n * 100 + 1) {
+            assert!(thread.prepend(cursor(at + 100), ordinary_page(at)));
+        }
+        assert!(thread.archived_ids.is_some());
+        assert!(thread.prepend(cursor(301), ordinary_page(201)));
+        let mut duplicate = ordinary_page(101);
+        duplicate.messages[17].id = "row-201".into();
+        assert!(!thread.prepend(cursor(201), duplicate));
+        assert_eq!(thread.previous(), Some(cursor(201)));
+        assert_eq!(thread.rows.len(), 900);
+        // Model a false positive by inserting an extra index entry, without
+        // changing the actual archived rows or compromising exact checks.
+        let index = thread.archived_ids.as_mut().unwrap();
+        index.insert(index.hasher().hash_one("row-105"));
+        assert!(thread.prepend(cursor(201), ordinary_page(101)));
+        assert_eq!(thread.rows[0].id, "row-101");
+    }
+
+    #[test]
     fn archived_queue_boundary_tracks_shift_prepend_rewind_and_release() {
         let mut thread = Thread::default();
         let mut live = page(201);
@@ -2721,6 +2903,23 @@ mod tests {
     }
 
     #[test]
+    fn matched_live_rows_do_not_hide_a_new_archive_overlap() {
+        let mut thread = Thread::default();
+        thread.replace(page(201));
+        assert!(thread.prepend(cursor(201), ordinary_page(101)));
+        let mut short = page(201);
+        short.messages.truncate(99);
+        assert_eq!(thread.replace_and_measure(short, true).stable_rows, 199);
+        assert_eq!(thread.retained_history_rows(), 100);
+
+        let mut overlapping = page(201);
+        overlapping.messages[99].id = "row-150".to_owned();
+        assert_eq!(thread.replace_and_measure(overlapping, true).stable_rows, 0);
+        assert_eq!(thread.retained_history_rows(), 0);
+        assert_eq!(thread.rows.len(), 100);
+    }
+
+    #[test]
     fn a_tool_group_crossing_the_live_boundary_keeps_its_display_index() {
         let mut thread = Thread::default();
         thread.replace(page(100));
@@ -2980,6 +3179,31 @@ mod sparse_clipboard_tests {
         thread.rows.push_back(row("footer".into(), "system", ""));
         let end = thread.rows.len() - 1;
         assert_eq!(thread.answer_with_coverage(end), ("Здравствуй\n\n🌎".into(), false));
+    }
+
+    #[test]
+    fn clipboard_joins_older_fragment_runs_and_ignores_intervening_tools() {
+        // Both the bounded plan and its overflow fallback must retain the
+        // same user boundary and separators between distinct responses.
+        for groups in [19, 27] {
+            let mut thread = Thread::default();
+            thread.rows.push_back(row("prior".into(), "assistant", "NOT IN THIS ANSWER"));
+            thread.rows.push_back(row("ask".into(), "user", "Start here."));
+            let mut expected = Vec::new();
+            for group in 0..groups {
+                let id = format!("response-{group}");
+                thread.rows.push_back(row(history::fragment_id(&id, 4), "assistant", "часть "));
+                thread.rows.push_back(row(id, "assistant", "🌎"));
+                for tool in 0..23 {
+                    thread.rows.push_back(row(format!("tool-{group}-{tool}"), "tool", "NOT COPYABLE"));
+                }
+                expected.push("часть 🌎");
+            }
+            assert_eq!(
+                thread.answer_with_coverage(thread.rows.len() - 1),
+                (expected.join("\n\n"), false),
+            );
+        }
     }
 
     #[test]

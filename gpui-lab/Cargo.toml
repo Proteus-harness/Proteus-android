@@ -21,6 +21,7 @@ async-channel = "2"
 getrandom = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 markdown = "1"
+memchr = "2"
 # Same grammar and capture query as GPUI Desktop's Bash highlighter.
 tree-sitter = "=0.26.13"
 tree-sitter-bash = "=0.23.3"

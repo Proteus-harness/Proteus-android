@@ -3985,6 +3985,7 @@ dependencies = [
  "jni 0.22.5",
  "log",
  "markdown",
+ "memchr",
  "ndk",
  "ndk-context",
  "proteus-phone",

@@ -760,12 +760,12 @@ enum HistoryReplyKind {
 }
 
 #[derive(Deserialize)]
-struct DirectHistoryReply {
+struct DirectHistoryReply<const DROP_TEXT: bool> {
     #[serde(rename = "type")]
     _kind: HistoryReplyKind,
     chat: String,
     cursor: HistoryCursor,
-    page: DirectHistoryPage,
+    page: DirectHistoryPage<DROP_TEXT>,
     // Flatten keeps Serde's old Content validation for unrecognized fields
     // without making a new Desktop field retry the entire page decode.
     #[serde(flatten)]
@@ -773,8 +773,8 @@ struct DirectHistoryReply {
 }
 
 #[derive(Deserialize)]
-struct DirectHistoryPage {
-    #[serde(deserialize_with = "decode_history_rows")]
+struct DirectHistoryPage<const DROP_TEXT: bool> {
+    #[serde(deserialize_with = "decode_history_rows::<_, DROP_TEXT>")]
     messages: Vec<Message>,
     older: Option<HistoryCursor>,
     clipped: bool,
@@ -782,8 +782,17 @@ struct DirectHistoryPage {
     _extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
-fn decode_history_rows<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<Message>, D::Error> {
-    decode_buffered_rows::<D, Message, MAX_REPLY_ROWS>(de)
+fn decode_history_rows<'de, D: serde::Deserializer<'de>, const DROP_TEXT: bool>(
+    de: D,
+) -> std::result::Result<Vec<Message>, D::Error> {
+    decode_buffered_rows::<D, Message, MAX_REPLY_ROWS>(de, |mut row| {
+        if DROP_TEXT {
+            // Cursor-only speculation still decodes the entire row. Only
+            // its verified text allocation need not survive the next row.
+            row.text = String::new();
+        }
+        row
+    })
 }
 
 fn decode_catalog_rows<'de, D, T>(de: D) -> std::result::Result<Vec<T>, D::Error>
@@ -791,14 +800,16 @@ where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    let mut rows = decode_buffered_rows::<D, T, 0>(de)?;
+    let mut rows = decode_buffered_rows::<D, T, 0>(de, |row| row)?;
     // The legacy Content tree knows the incoming sequence length before it
     // reserves. Match its final footprint even for non-power-of-two lists.
     rows.shrink_to_fit();
     Ok(rows)
 }
 
-fn decode_buffered_rows<'de, D, T, const COMPACT_LIMIT: usize>(de: D) -> std::result::Result<Vec<T>, D::Error>
+fn decode_buffered_rows<'de, D, T, const COMPACT_LIMIT: usize>(
+    de: D, mut project: impl FnMut(T) -> T,
+) -> std::result::Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -812,7 +823,9 @@ where
         Value(T),
     }
 
-    decode_projected_rows::<D, BufferedRow<T>, T, _, COMPACT_LIMIT, { usize::MAX }>(de, |BufferedRow::Value(row)| row)
+    decode_projected_rows::<D, BufferedRow<T>, T, _, COMPACT_LIMIT, { usize::MAX }>(
+        de, |BufferedRow::Value(row)| project(row),
+    )
 }
 
 fn decode_projected_rows<'de, D, W, T, F, const LIMIT: usize, const STEP: usize>(
@@ -1117,13 +1130,20 @@ fn recent_child_pages_match_bulk_decoding_and_keep_their_exact_row_slots() {
 }
 
 fn parse_history_rpc(bytes: &[u8]) -> Result<Reply> {
+    parse_history_rows::<false>(bytes)
+}
+
+fn parse_history_rows<const DROP_TEXT: bool>(bytes: &[u8]) -> Result<Reply> {
     let bytes = bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?;
     // Decode the page envelope directly. Only a single row needs to be
     // buffered at once instead of staging all rows in the tagged Reply.
     // Other reply types, incompatible envelopes and large frames still go
     // through the established decoder.
     if (32..=MAX_DIRECT_HISTORY_FRAME).contains(&bytes.len())
-        && let Ok(DirectHistoryReply { chat, cursor, page, .. }) = serde_json::from_slice(bytes)
+        && let Ok(DirectHistoryReply::<DROP_TEXT> { chat, cursor, page, .. }) =
+            serde_json::from_slice(bytes)
+        // Text-fragment validation uses the actual fragment length.
+        && (!DROP_TEXT || cursor.text_end.is_none())
     {
         return validate_reply(Reply::History {
             chat,
@@ -1132,6 +1152,34 @@ fn parse_history_rpc(bytes: &[u8]) -> Result<Reply> {
         });
     }
     parse(bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HistoryContinuation {
+    older: Option<HistoryCursor>,
+    prefix: Option<HistoryCursor>,
+}
+
+impl HistoryContinuation {
+    fn from_page(page: &HistoryPage) -> Self {
+        Self { older: page.older, prefix: page.messages.first().and_then(|row| row.prefix) }
+    }
+}
+
+// Speculation only returns cursors, never the text-cleared Reply. Foreground
+// delivery still decodes the untouched bytes with the ordinary Query path.
+fn prefetch_history_continuation(
+    query: &Query, chat: &str, bytes: &[u8],
+) -> Result<HistoryContinuation> {
+    let reply = match query {
+        Query::History(cursor) if cursor.text_end.is_none() => parse_history_rows::<true>(bytes)?,
+        _ => query.decode(chat, bytes)?,
+    };
+    if !query.accepts(chat, &reply) {
+        return Err(Failure::Protocol);
+    }
+    let Reply::History { page, .. } = reply else { return Err(Failure::Protocol); };
+    Ok(HistoryContinuation::from_page(&page))
 }
 
 fn rpc(stream: &Stream, header: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
@@ -1265,7 +1313,8 @@ impl Frames {
                 append_frame_part(&mut self.bytes, part);
                 continue;
             };
-            let reply = if self.bytes.is_empty() {
+            let contained = self.bytes.is_empty();
+            let reply = if contained {
                 // A line already contained in the transport chunk needs no scratch copy.
                 parse_watch(line, &mut self.legacy_state)?
             } else {
@@ -1290,13 +1339,19 @@ impl Frames {
                 self.smaller_frames = 0;
             } else if ping {
                 // Heartbeats are not samples of the snapshot size.
-            } else if capacity > 256 * 1024 && frame_len <= capacity / 4 {
-                // A resumed long chat can settle on medium snapshots rather
-                // than one-chunk heartbeats. Wait for a sustained decrease
-                // before dropping a burst-sized buffer.
+            } else if frame_len <= capacity / 4
+                && (capacity > 256 * 1024 || contained && capacity > READ_BUFFER_BYTES)
+            {
+                // Three actual smaller snapshots establish the new size.
+                // A medium buffer was not used at all when their complete
+                // frames already fit in the incoming chunk.
                 self.smaller_frames += 1;
                 if self.smaller_frames == 3 {
-                    self.bytes.shrink_to(frame_len.next_power_of_two());
+                    if capacity <= 256 * 1024 {
+                        self.bytes = Vec::new();
+                    } else {
+                        self.bytes.shrink_to(frame_len.next_power_of_two());
+                    }
                     self.smaller_frames = 0;
                 }
             } else {
@@ -1310,6 +1365,29 @@ impl Frames {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn three_small_contained_snapshots_retire_medium_watch_scratch() {
+    const SMALL: &[u8] = br#"{"type":"state","chat":"a","title":"","requests":[],"truncated":false,"messages":[]}"#;
+    let snapshot = format!(
+        r#"{{"type":"state","chat":"a","title":"","requests":[],"truncated":false,"messages":[{{"id":"row","role":"assistant","streaming":false,"text":"{}"}}]}}"#,
+        "x".repeat(96 * 1024),
+    ) + "\n";
+    let mut watch = Frames::default();
+    for part in snapshot.as_bytes().chunks(READ_BUFFER_BYTES) {
+        watch.feed(part, "a", |_| Ok(())).unwrap();
+    }
+    let cap = watch.bytes.capacity();
+    assert!(cap > READ_BUFFER_BYTES && cap <= 256 * 1024);
+    let small = [SMALL, b"\n"].concat();
+    for _ in 0..2 {
+        watch.feed(&small, "a", |_| Ok(())).unwrap();
+        assert_eq!(watch.bytes.capacity(), cap);
+    }
+    watch.feed(&small, "a", |_| Ok(())).unwrap();
+    assert_eq!(watch.bytes.capacity(), 0);
 }
 
 #[cfg(test)]

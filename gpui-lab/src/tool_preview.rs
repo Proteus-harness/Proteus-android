@@ -71,11 +71,25 @@ pub(crate) fn peek(source: &str) -> String {
 
 pub(crate) fn label(source: &str, preview: &str) -> String {
     let hidden = if source.len() <= FULL_CHARS {
-        source.lines().count().saturating_sub(preview.lines().count())
+        line_count(source).saturating_sub(line_count(preview))
     } else {
         0
     };
     more_label(hidden)
+}
+
+// Short labels and blocks still use the standard line iterator. For long
+// output, count separators in bulk without constructing per-line slices.
+const BULK_LINES_THRESHOLD: usize = 512;
+
+fn line_count(text: &str) -> usize {
+    if text.len() < BULK_LINES_THRESHOLD {
+        return text.lines().count();
+    }
+    // Lines only needs slices when displaying them. Counting needs only
+    // the LF bytes and an unterminated last line, not a row after the final LF.
+    memchr::memchr_iter(b'\n', text.as_bytes()).count()
+        + usize::from(!text.ends_with('\n'))
 }
 
 pub(crate) fn expanded(source: &str) -> Cow<'_, str> {
@@ -146,6 +160,26 @@ mod tests {
         assert_eq!(label(&text, &shortened), "Показать больше");
         assert_eq!(shortened, "界".repeat(666));
         assert!(matches!(expanded(&text), Cow::Borrowed(s) if std::ptr::eq(s, text.as_str())));
+    }
+
+    #[test]
+    fn bulk_line_count_matches_endings_and_caption_rules() {
+        for ending in ["", "\n", "\r", "\r\n", "🦀"] {
+            for text in [
+                "x".repeat(BULK_LINES_THRESHOLD - ending.len() - 1) + ending,
+                "x".repeat(BULK_LINES_THRESHOLD - ending.len()) + ending,
+                "x".repeat(BULK_LINES_THRESHOLD - ending.len() + 1) + ending,
+                "вывод\r\n".repeat(130) + ending,
+                "ok\n".repeat(FULL_LINES) + ending,
+            ] {
+                assert_eq!(line_count(&text), text.lines().count());
+                let preview = peek(&text);
+                assert_eq!(
+                    label(&text, &preview),
+                    more_label(text.lines().count().saturating_sub(preview.lines().count())),
+                );
+            }
+        }
     }
 
     #[test]
