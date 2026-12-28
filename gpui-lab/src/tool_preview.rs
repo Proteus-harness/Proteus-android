@@ -42,7 +42,14 @@ impl ToolText {
     }
 
     pub(crate) fn preview(&self) -> &Arc<str> {
-        self.peek.get_or_init(|| peek(&self.raw).into())
+        self.peek.get_or_init(|| {
+            if self.raw.len() >= 512
+                && let Some(prefix) = borrowed_preview(&self.raw)
+            {
+                return Arc::from(prefix);
+            }
+            peek(&self.raw).into()
+        })
     }
 
     pub(crate) fn label(&self) -> &Arc<str> {
@@ -69,6 +76,24 @@ pub(crate) fn peek(source: &str) -> String {
     format::peek_block(source, PEEK_LINES, PEEK_CHARS)
 }
 
+// With no CR in the visible prefix, every formatted byte already exists
+// in the source. Stop at the same line or byte boundary as the shared
+// preview. Keep CRLF and other unproven cases on the shared formatter.
+#[inline(never)]
+fn borrowed_preview(source: &str) -> Option<&str> {
+    let cap = source.len().min(PEEK_CHARS);
+    let bytes = &source.as_bytes()[..cap];
+    for (line, at) in memchr::memchr2_iter(b'\n', b'\r', bytes).take(PEEK_LINES).enumerate() {
+        if bytes[at] == b'\r' {
+            return None;
+        }
+        if line + 1 == PEEK_LINES {
+            return Some(source[..at].trim_end());
+        }
+    }
+    Some(source[..source.floor_char_boundary(cap)].trim_end())
+}
+
 pub(crate) fn label(source: &str, preview: &str) -> String {
     let hidden = if source.len() <= FULL_CHARS {
         line_count(source).saturating_sub(line_count(preview))
@@ -93,6 +118,17 @@ fn line_count(text: &str) -> usize {
 }
 
 pub(crate) fn expanded(source: &str) -> Cow<'_, str> {
+    if (4 * 1024..=FULL_CHARS).contains(&source.len()) {
+        return match memchr::memchr(b'\r', source.as_bytes()) {
+            Some(first_cr) => expanded_with_cr(source, first_cr),
+            None => wide_lf_expansion(source),
+        };
+    }
+    standard_expansion(source)
+}
+
+#[inline(never)]
+fn standard_expansion(source: &str) -> Cow<'_, str> {
     // For in-limit LF output the shared formatter would only trim the end.
     // Keep the live/shared buffer intact instead of building another block.
     if source.len() <= FULL_CHARS
@@ -131,6 +167,51 @@ fn expand_clipped_lf(source: &str, first_hidden: &str) -> Option<String> {
     clipped.reserve_exact(prefix.len());
     clipped.insert_str(0, prefix);
     Some(clipped)
+}
+
+#[inline(never)]
+fn wide_lf_expansion(source: &str) -> Cow<'_, str> {
+    let omitted = line_count(source).saturating_sub(FULL_LINES);
+    if omitted == 0 {
+        return Cow::Borrowed(source.trim_end());
+    }
+
+    let mut bytes = source.as_bytes();
+    let from_end = omitted - usize::from(!source.ends_with('\n'));
+    let lf = if from_end < 16 {
+        // When only a few rows are omitted, the exact split is near the end.
+        memchr::memrchr_iter(b'\n', bytes).nth(from_end)
+    } else {
+        // The original count proves the 400th separator exists. Skip whole
+        // byte ranges by their LF count; inspect individual LFs only in the
+        // final tile. Intermediate byte splits need not be UTF-8 boundaries.
+        let mut before = 0;
+        let mut index = FULL_LINES - 1;
+        while bytes.len() > 128 {
+            let (left, right) = bytes.split_at(bytes.len() / 2);
+            let count = memchr::memchr_iter(b'\n', left).count();
+            if index < count {
+                bytes = left;
+            } else {
+                before += left.len();
+                index -= count;
+                bytes = right;
+            }
+        }
+        memchr::memchr_iter(b'\n', bytes).nth(index).map(|i| before + i)
+    }.expect("the counted lines include the clipping boundary");
+    // An LF is an ASCII byte, so its following offset is a UTF-8 boundary.
+    let (prefix, tail) = source.split_at(lf + 1);
+    Cow::Owned(clipped_lf(prefix, tail, omitted))
+}
+
+fn clipped_lf(prefix: &str, tail: &str, omitted: usize) -> String {
+    // Keep exactly the existing shared suffix and prefix allocation size.
+    // A zero visible budget leaves the whole tail and counts its first row.
+    let mut clipped = format::clip_block_counting(tail, 0, 0, |_| omitted - 1);
+    clipped.reserve_exact(prefix.len());
+    clipped.insert_str(0, prefix);
+    clipped
 }
 
 #[inline(never)]
@@ -216,6 +297,39 @@ mod tests {
         assert_eq!(text, "видно\n".repeat(12).trim_end());
         assert!(expanded(&source).ends_with("скрыто"));
         assert!(expanded(&"x\n".repeat(401)).ends_with("Ещё строк: 1"));
+    }
+
+    #[test]
+    fn borrowing_clip_for_collapsed_tool_keeps_exact_preview_and_label() {
+        let cases = [
+            "validated transcript row 🧪\n".repeat(110),
+            "процесс отработал 🧪 ".repeat(164),
+            "a".repeat(1999) + "🧪",
+            "x".repeat(1985) + &"\n".repeat(20) + "hidden",
+            "line has padding   \n".repeat(13) + "\r\nignored",
+            "Windows row 🧪\r\n".repeat(90),
+            "bare progress \rstep".repeat(140),
+        ];
+        for source in cases {
+            let detail = ToolText::new(source.as_str());
+            assert!(detail.needs_preview());
+            let expected = format::peek_block(&source, PEEK_LINES, PEEK_CHARS);
+            assert_eq!(detail.preview().as_ref(), expected);
+            assert_eq!(detail.label().as_ref(), label(&source, &expected));
+            assert_eq!(detail.original().as_ref(), source);
+        }
+    }
+
+    #[test]
+    fn wide_lf_expansion_preserves_boundary_and_hidden_count() {
+        for lines in [399, 400, 401, 415, 416, 417, 800, 2200] {
+            for row in ["ASCII log row emitted at steady pace\n", "компиляция 🧪\n", "\n"] {
+                for tail in ["", "\n", "  \u{2003}", "последняя строка"] {
+                    let text = "a".repeat(4096) + &row.repeat(lines) + tail;
+                    assert_eq!(expanded(&text), format::clip_block(&text, FULL_LINES, FULL_CHARS));
+                }
+            }
+        }
     }
 
     #[test]

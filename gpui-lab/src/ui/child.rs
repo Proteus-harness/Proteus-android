@@ -6,15 +6,23 @@ use std::collections::VecDeque;
 use wire::{ChildLink, ChildPage, HistoryCursor, HistoryPage, Message};
 
 // While an open child streams, the new text or final indicator is usually
-// on the last row. Reject a changed page without comparing its settled prefix
-// first. The full comparison still owns every positive no-change decision.
+// on the last row. A fixed-width progress update can keep its byte length.
+// Reject only a known difference; equality still checks every full row.
 fn same_document_rows(current: &VecDeque<Message>, incoming: &[Message]) -> bool {
     if incoming.len() >= 8
         && current.len() == incoming.len()
         && let Some((old, new)) = current.back().zip(incoming.last())
-        && (old.text.len() != new.text.len() || old.streaming != new.streaming)
     {
-        return false;
+        let len = old.text.len();
+        if len != new.text.len() || old.streaming != new.streaming {
+            return false;
+        }
+        const SUFFIX: usize = 16;
+        if incoming.len() >= 32 && len >= 64
+            && old.text.as_bytes()[len - SUFFIX..] != new.text.as_bytes()[len - SUFFIX..]
+        {
+            return false;
+        }
     }
     current.iter().eq(incoming.iter())
 }
@@ -433,6 +441,29 @@ mod document_row_tests {
                 }
             }
             assert!(!same_document_rows(&current, &page[1..]));
+        }
+    }
+
+    #[test]
+    fn long_document_tail_probe_never_replaces_exact_equality() {
+        for len in [31, 32, 33, 100] {
+            let mut page: Vec<_> = (0..len).map(sample).collect();
+            page[len - 1].text = "d".repeat(57) + &"🦀".repeat(4) + "!";
+            let now = VecDeque::from(page.clone());
+            assert!(same_document_rows(&now, &page));
+
+            let tail = page.last_mut().unwrap();
+            let last = tail.text.len() - 1;
+            tail.text.replace_range(last.., "?");
+            assert!(!same_document_rows(&now, &page));
+
+            let tail = page.last_mut().unwrap();
+            tail.text.replace_range(last.., "!");
+            tail.text.replace_range(0..1, "e");
+            assert!(!same_document_rows(&now, &page));
+            page.last_mut().unwrap().text.replace_range(0..1, "d");
+            page[len / 2].timestamp_ms = Some(19);
+            assert!(!same_document_rows(&now, &page));
         }
     }
 }

@@ -41,12 +41,28 @@ impl Cache {
     }
 }
 
+fn ignored_capture(name: &str) -> bool {
+    matches!(name, "embedded" | "operator")
+}
+
 static QUERY: LazyLock<Query> = LazyLock::new(|| {
-    Query::new(
+    let mut query = Query::new(
         &tree_sitter_bash::LANGUAGE.into(),
         tree_sitter_bash::HIGHLIGHT_QUERY,
     )
-    .expect("pinned tree-sitter Bash highlights")
+    .expect("pinned tree-sitter Bash highlights");
+
+    for pattern in 0..query.pattern_count() {
+        let ignored = query.capture_names().iter().zip(query.capture_quantifiers(pattern))
+            .all(|(name, quantifier)| *quantifier == tree_sitter::CaptureQuantifier::Zero
+                || ignored_capture(name));
+        if ignored {
+            // These matches never reached the visible/nonoverlapping span
+            // builder. Leave mixed patterns and every other capture intact.
+            query.disable_pattern(pattern);
+        }
+    }
+    query
 });
 
 fn parse(text: &str, preview: bool) -> Spans {
@@ -96,7 +112,7 @@ fn captures<const COMPACT: bool>(text: &str, mut emit: impl FnMut(Range<usize>, 
         let name = QUERY.capture_names()[capture.index as usize];
         // StyledText requires disjoint UTF-8 byte ranges. Keep enclosing
         // strings intact and let command substitutions show their children.
-        if matches!(name, "embedded" | "operator")
+        if ignored_capture(name)
             || range.is_empty()
             || previous_end > range.start
             || text.get(range.clone()).is_none()

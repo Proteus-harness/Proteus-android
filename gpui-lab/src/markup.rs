@@ -354,6 +354,20 @@ fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: 
                 Placement::new(depth, prefix, quote),
             ));
         }
+        Node::Html(html)
+            if html.value.len() >= 16 * 1024 && html.value.capacity() == html.value.len() =>
+        {
+            // GFM already supplies this block's literal display text.
+            // Move its exact-fit backing; the generic leaf path clones it
+            // and copies it a second time while creating the paragraph.
+            out.push(Block::Paragraph {
+                text: Text { value: html.value, ..Text::default() },
+                prefix: prefix.into(),
+                heading: 0,
+                quote,
+                depth,
+            });
+        }
         Node::ThematicBreak(_) => out.push(Block::Rule(Placement::new(depth, prefix, quote))),
         _ => {
             let (text, heading) = match node {
@@ -377,6 +391,29 @@ fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: 
         }
     }
 }
+#[cfg(test)]
+#[test]
+fn large_html_block_reuses_only_an_exact_fit_literal() {
+    let raw = "<!-- 🧪 обычный текст -->".repeat(850);
+    for slack in [0, 4096] {
+        let mut value = String::with_capacity(raw.len() + slack);
+        value.push_str(&raw);
+        let backing = value.as_ptr();
+        let mut blocks = Vec::new();
+        collect(&mut blocks, Node::Html(markdown::mdast::Html { value, position: None }),
+            2, "2.", true);
+        let [Block::Paragraph { text, prefix, heading: 0, depth: 2, quote: true }] =
+            blocks.as_slice() else { panic!("not a literal paragraph") };
+        assert_eq!(prefix, "2.");
+        assert_eq!(text.value, raw);
+        assert_eq!(text.value.capacity(), raw.len());
+        assert!(text.spans.is_empty());
+        if slack == 0 {
+            assert_eq!(text.value.as_ptr(), backing);
+        }
+    }
+}
+
 pub(crate) enum AnswerProjection<'a, T> {
     Plain(&'a str),
     SharedPlain(Arc<str>),
@@ -861,6 +898,77 @@ fn bold_lead_plain(source: &str) -> Option<Vec<Block>> {
     Some(out)
 }
 
+#[inline(never)]
+fn bold_paragraphs(source: &str) -> Option<Vec<Block>> {
+    bold_lead_plain(source).or_else(|| literal_bold_sections(source))
+}
+
+// Repeated section labels have no document-wide Markdown state when
+// each closed bold label and the text after it are independently literal.
+fn bold_section_parts(paragraph: &str) -> Option<(&str, &str)> {
+    let (label, tail) = paragraph.strip_prefix("**")?.split_once("**")?;
+    let body = if tail.is_empty() { "" } else { tail.strip_prefix(' ')? };
+    if !plain_source(label.strip_suffix(':').unwrap_or(label))
+        || (!tail.is_empty() && !plain_source(body))
+    {
+        return None;
+    }
+    Some((label, body))
+}
+
+#[cold]
+#[inline(never)]
+fn literal_bold_sections(source: &str) -> Option<Vec<Block>> {
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    let (head, last) = source.rsplit_once("\n\n")?;
+    // Don't revisit the long body for the ordinary single-label case
+    // or if the assistant appended richer Markdown to the last section.
+    bold_section_parts(last)?;
+    let mut count = 1;
+    for paragraph in head.split("\n\n") {
+        bold_section_parts(paragraph)?;
+        count += 1;
+    }
+    let mut out = Vec::with_capacity(count);
+    for paragraph in source.split("\n\n") {
+        // Those same delimiters were validated before allocating.
+        let (label, tail) = paragraph[2..].split_once("**").expect("checked bold section");
+        let mut text = Text {
+            value: String::with_capacity(label.len() + tail.len()),
+            ..Text::default()
+        };
+        text.add(label, Style { bold: true, ..Style::default() });
+        text.value.push_str(tail);
+        out.push(Block::Paragraph {
+            text, prefix: String::new(), heading: 0, quote: false, depth: 0,
+        });
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn closed_bold_section_labels_preserve_literal_paragraph_spans() {
+    let source = "**Проверка:** Готовы все проверки. 🧪\n\n**Next label**\n\n**資料:** 次の内容です。\n";
+    let result = literal_bold_sections(source).expect("separate proved labels");
+    let Node::Root(doc) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
+    let mut reference = Vec::new();
+    collect_children(&mut reference, doc.children, 0, "", false);
+    assert_eq!(format!("{result:?}"), format!("{reference:?}"));
+    for input in [
+        "**Label**\nClose text.", "**Label**\n\nPlain paragraph",
+        "**Label**\n\n**Next** with [Ref]",
+        "**A _nested_ label**\n\n**Second**",
+        "**Label**\n\n**Next**   Trailing spaces. ",
+        "**Label**\n\n**Next**Not separated",
+        "**Label**\n\n**Next** www.example.com",
+        "**Label**\n\n**Next**\r\n",
+        "**Label**\n\n**Next**\n\n",
+    ] {
+        assert!(literal_bold_sections(input).is_none(), "{input:?}");
+    }
+}
+
 // A contiguous, explicitly marked quote with only literal lines has
 // the same paragraphs and soft breaks as top-level literal prose.
 // Leave lazy continuation, nesting, rich blocks and ambiguous breaks
@@ -880,21 +988,31 @@ fn literal_quoted_paragraphs(source: &str) -> Option<Vec<Block>> {
             return None;
         }
     }
-    let lines = source.strip_prefix('>')?.split("\n>");
-    let blank = |line: &str| matches!(line, "" | " ");
+    // The verifier already visits every line. Record exact joined sizes
+    // for the first few paragraphs instead of resplitting each twice.
+    // One LF suffices: a line without an explicit marker still rejects.
+    let lines = source.split('\n');
+    let blank = |line: &str| matches!(line, ">" | "> ");
+    let mut sizes = [0; 8];
     let mut count = 0;
+    let mut bytes = 0;
     let mut between = true;
     for line in lines.clone() {
         if blank(line) {
             if between {
                 return None;
             }
+            if let Some(size) = sizes.get_mut(count - 1) {
+                *size = bytes - 1; // no LF after the last line
+            }
+            bytes = 0;
             between = true;
-        } else if line.strip_prefix(' ').is_some_and(plain_source) {
+        } else if line.strip_prefix("> ").is_some_and(plain_source) {
             if between {
                 count += 1;
                 between = false;
             }
+            bytes += line.len() - 1; // strip "> ", restore one LF
         } else {
             return None;
         }
@@ -902,23 +1020,23 @@ fn literal_quoted_paragraphs(source: &str) -> Option<Vec<Block>> {
     if between {
         return None;
     }
+    if let Some(size) = sizes.get_mut(count - 1) {
+        *size = bytes - 1;
+    }
 
     let mut blocks = Vec::with_capacity(count);
     let mut lines = lines;
-    for _ in 0..count {
-        let group = lines.clone();
-        // Strip one ASCII space per line, then restore one LF between
-        // lines: the exact joined size is one less than the raw sum.
-        let bytes = lines.by_ref()
-            .take_while(|line| !blank(line))
-            .map(str::len)
-            .sum::<usize>() - 1;
+    for index in 0..count {
+        let bytes = sizes.get(index).copied().unwrap_or_else(|| {
+            lines.clone().take_while(|line| !blank(line))
+                .map(|line| line.len() - 1).sum::<usize>() - 1
+        });
         let mut value = String::with_capacity(bytes);
-        for (i, line) in group.take_while(|line| !blank(line)).enumerate() {
+        for (i, line) in lines.by_ref().take_while(|line| !blank(line)).enumerate() {
             if i != 0 {
                 value.push('\n');
             }
-            value.push_str(&line[1..]);
+            value.push_str(&line[2..]);
         }
         blocks.push(Block::Paragraph {
             text: Text { value, ..Text::default() },
@@ -929,6 +1047,281 @@ fn literal_quoted_paragraphs(source: &str) -> Option<Vec<Block>> {
         });
     }
     Some(blocks)
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_quote_keeps_paragraph_boundaries_beyond_the_inline_size_plan() {
+    let paragraphs = (1..=11).map(|i| format!("Quote number {i}\nПродолжение.")).collect::<Vec<_>>();
+    let input = paragraphs.iter().map(|p| format!("> {}", p.replace('\n', "\n> ")))
+        .collect::<Vec<_>>().join("\n> \n");
+    let blocks = literal_quoted_paragraphs(&input).unwrap();
+    assert_eq!(blocks.len(), paragraphs.len());
+    for (block, expected) in blocks.into_iter().zip(paragraphs) {
+        let Block::Paragraph { text, prefix, heading: 0, quote: true, depth: 0 } = block
+            else { panic!("not a literal quoted paragraph") };
+        assert_eq!(text.value, expected);
+        assert_eq!(text.value.capacity(), expected.len());
+        assert!(prefix.is_empty() && text.spans.is_empty());
+    }
+    for invalid in [
+        "> first\nnot an explicit continuation\n> last",
+        "> first\n> \n> \n> last",
+        "> first\n> last\r\n",
+        "> first\n>> nested\n> last",
+    ] {
+        assert!(literal_quoted_paragraphs(invalid).is_none(), "{invalid:?}");
+    }
+}
+
+// Explicit HTTP autolinks already contain their visible link text. One
+// per LF-separated paragraph with proven literal surrounding text needs
+// neither a Markdown tree nor a stored destination in the Android view.
+fn explicit_link_parts(paragraph: &str) -> Option<(&str, &str, &str)> {
+    let (before, link) = paragraph.split_once('<')?;
+    let (url, after) = link.split_once('>')?;
+    Some((before, url, after))
+}
+
+fn proved_explicit_link(paragraph: &str) -> bool {
+    let Some((before, url, after)) = explicit_link_parts(paragraph) else { return false };
+    let Some(target) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return false;
+    };
+    target.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && target.bytes().all(|byte| byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'%' | b'?' | b'=' | b'#' | b'+'))
+        && (before.is_empty() || before.strip_suffix(' ').is_some_and(plain_source))
+        && (after.is_empty() || after.strip_prefix(' ').is_some_and(plain_source))
+}
+
+#[cold]
+#[inline(never)]
+fn explicit_link_paragraphs(source: &str) -> Option<Vec<Block>> {
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    // Reject a rich trailing paragraph without scanning earlier links.
+    let (head, last) = source.rsplit_once("\n\n").map_or((None, source), |(head, last)| (Some(head), last));
+    if !proved_explicit_link(last) {
+        return None;
+    }
+    let mut count = 1;
+    if let Some(head) = head {
+        for paragraph in head.split("\n\n") {
+            if !proved_explicit_link(paragraph) {
+                return None;
+            }
+            count += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(count);
+    for paragraph in source.split("\n\n") {
+        let (before, url, after) = explicit_link_parts(paragraph).expect("checked explicit link");
+        let mut text = Text {
+            value: String::with_capacity(before.len() + url.len() + after.len()),
+            ..Text::default()
+        };
+        text.value.push_str(before);
+        text.add(url, Style { link: true, ..Style::default() });
+        text.value.push_str(after);
+        out.push(Block::Paragraph {
+            text,
+            prefix: String::new(),
+            heading: 0,
+            quote: false,
+            depth: 0,
+        });
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_link_paragraphs_keep_visible_url_bytes_and_match_span_offsets() {
+    let src = "<https://docs.example/a_b?q=1#part> Проверка.\n\nSee <http://test.example/a%20b> Notes.";
+    let result = explicit_link_paragraphs(src).unwrap();
+    let Node::Root(doc) = to_mdast(src, &ParseOptions::gfm()).unwrap() else { unreachable!() };
+    let mut reference = Vec::new();
+    for child in doc.children { collect(&mut reference, child, 0, "", false); }
+    assert_eq!(format!("{result:?}"), format!("{reference:?}"));
+    for changed in [
+        "<https://docs.example/a&b> Notes.",
+        "<https://docs.example> **Notes**.",
+        "> <https://docs.example>",
+        "<https://docs.example>\n<https://next.example>",
+        "<https://docs.example>\n\n[Named](/destination)",
+        "<https://docs.example>\r\n",
+    ] {
+        assert!(explicit_link_paragraphs(changed).is_none(), "{changed:?}");
+    }
+}
+
+// Inline Markdown links have a distinct display label. This route
+// only handles plain labels and plain text around each link.
+fn named_link_parts(paragraph: &str) -> Option<(&str, &str, &str, &str)> {
+    let (before, link) = paragraph.split_once('[')?;
+    let (label, target) = link.split_once("](")?;
+    let (url, after) = target.split_once(')')?;
+    Some((before, label, url, after))
+}
+
+#[cold]
+#[inline(never)]
+fn named_http_link_paragraphs(source: &str) -> Option<Vec<Block>> {
+    let proven = |paragraph| {
+        let Some((before, label, url, after)) = named_link_parts(paragraph) else { return false };
+        let Some(target) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+            return false;
+        };
+        plain_source(label)
+            && target.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && target.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'%' | b'?' | b'=' | b'#' | b'+'))
+            && (before.is_empty() || before.strip_suffix(' ').is_some_and(plain_source))
+            && (after.is_empty() || after.strip_prefix(' ').is_some_and(plain_source))
+    };
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    let (head, last) = source.rsplit_once("\n\n").map_or((None, source), |(head, last)| (Some(head), last));
+    if !proven(last) {
+        return None;
+    }
+    let mut count = 1;
+    if let Some(head) = head {
+        for paragraph in head.split("\n\n") {
+            if !proven(paragraph) {
+                return None;
+            }
+            count += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(count);
+    for paragraph in source.split("\n\n") {
+        let (before, label, _, after) = named_link_parts(paragraph).expect("checked named link");
+        let mut text = Text {
+            value: String::with_capacity(before.len() + label.len() + after.len()),
+            ..Text::default()
+        };
+        text.value.push_str(before);
+        text.add(label, Style { link: true, ..Style::default() });
+        text.value.push_str(after);
+        out.push(Block::Paragraph {
+            text, prefix: String::new(), heading: 0, quote: false, depth: 0,
+        });
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn literal_named_links_keep_display_text_instead_of_the_destination() {
+    let source = "[Проверка сборки](https://docs.example/a?mode=1#ok) Примечание.\n\nSee [Setup notes](http://docs.example/first_page) for details.";
+    let result = named_http_link_paragraphs(source).unwrap();
+    let Node::Root(doc) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
+    let mut reference = Vec::new();
+    for child in doc.children { collect(&mut reference, child, 0, "", false); }
+    assert_eq!(format!("{result:?}"), format!("{reference:?}"));
+    for changed in [
+        "[Format **inside**](https://docs.example/a)",
+        "[File][reference]",
+        "[Broken](https://docs.example/a \"Title\")",
+        "[Link](https://docs.example/a&b)",
+        "[A link](https://docs.example/a) with [another link](https://docs.example/b)",
+        "[Raw](/local/relative/path)",
+        "[Nested [label]](https://docs.example/a)",
+        "![Image](https://docs.example/a)",
+        "[Link](https://docs.example/a)\r\n",
+    ] {
+        assert!(named_http_link_paragraphs(changed).is_none(), "{changed:?}");
+    }
+}
+
+#[inline(never)]
+fn literal_http_link_paragraphs(source: &str) -> Option<Vec<Block>> {
+    named_http_link_paragraphs(source).or_else(|| referenced_http_link_paragraphs(source))
+}
+
+// Android shows the label, not a stored reference destination. Only
+// resolve this simple subset when the document's definition block proves
+// every label in source order; all other Markdown still uses GFM.
+fn reference_link_parts(paragraph: &str) -> Option<(&str, &str, &str, &str)> {
+    let (before, link) = paragraph.split_once('[')?;
+    let (label, reference) = link.split_once("][")?;
+    let (key, after) = reference.split_once(']')?;
+    Some((before, label, key, after))
+}
+
+fn reference_definition(line: &str) -> Option<(&str, &str)> {
+    line.strip_prefix('[')?.split_once("]: ")
+}
+
+#[cold]
+#[inline(never)]
+fn referenced_http_link_paragraphs(source: &str) -> Option<Vec<Block>> {
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    // Do not scan a long non-reference tail just to reject it.
+    let bound = source.len().saturating_sub(512);
+    let last = bound + memchr::memrchr(b'\n', &source.as_bytes()[bound..])? + 1;
+    reference_definition(&source[last..])?;
+    let (paragraphs, definitions) = source.rsplit_once("\n\n")?;
+    let mut definitions = definitions.split('\n');
+    let mut count = 0;
+    for paragraph in paragraphs.split("\n\n") {
+        let (before, label, key, after) = reference_link_parts(paragraph)?;
+        let (defined, url) = reference_definition(definitions.next()?)?;
+        let target = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+        if key != defined
+            || !(1..=64).contains(&key.len())
+            || !key.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_'))
+            || !target.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            || !target.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'%' | b'?' | b'=' | b'#' | b'+'))
+            || !plain_source(label)
+            || !(before.is_empty() || before.strip_suffix(' ').is_some_and(plain_source))
+            || !(after.is_empty() || after.strip_prefix(' ').is_some_and(plain_source))
+        {
+            return None;
+        }
+        count += 1;
+    }
+    if definitions.next().is_some() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for paragraph in paragraphs.split("\n\n") {
+        let (before, label, _, after) = reference_link_parts(paragraph).expect("checked reference link");
+        let mut text = Text {
+            value: String::with_capacity(before.len() + label.len() + after.len()),
+            ..Text::default()
+        };
+        text.value.push_str(before);
+        text.add(label, Style { link: true, ..Style::default() });
+        text.value.push_str(after);
+        out.push(Block::Paragraph {
+            text, prefix: String::new(), heading: 0, quote: false, depth: 0,
+        });
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn reference_links_keep_only_styled_labels_and_skip_proven_definitions() {
+    let source = "[Первый][a-1] Подробности.\n\nSee [Second][b_2] next.\n\n[a-1]: https://docs.example/check.md\n[b_2]: http://docs.example/next#part\n";
+    let result = referenced_http_link_paragraphs(source).expect("proven labels");
+    let Node::Root(doc) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
+    let mut reference = Vec::new();
+    collect_children(&mut reference, doc.children, 0, "", false);
+    assert_eq!(format!("{result:?}"), format!("{reference:?}"));
+    for changed in [
+        source.replace("[b_2]:", "[different]:"),
+        source.replace("[b_2]:", "[B_2]:"),
+        source.replace("http://docs.example/next#part", "http://docs.example/a_(b)"),
+        source.replace("Second][", "**Second**]["),
+        source.replace("next.\n\n[a-1]", "next.\n\n[orphan]: https://docs.example/extra\n[a-1]"),
+        source.replace('\n', "\r\n"),
+    ] {
+        assert!(referenced_http_link_paragraphs(&changed).is_none(), "{changed:?}");
+    }
 }
 
 // These are independent top-level paragraphs. An alphabetical first
@@ -1066,9 +1459,12 @@ fn sparse_rich_table(prefix: &str, body: &str, rows: usize, columns: usize) -> O
 fn batched_table(source: &str) -> Option<Block> {
     const BATCH_BYTES: usize = 16 * 1024;
     const ROW_BYTES: usize = 8 * 1024;
-    if !source.starts_with('|') || !(32 * 1024..=96 * 1024).contains(&source.len()) {
+    const MAX_RICH_BYTES: usize = 96 * 1024;
+    const MAX_LITERAL_BYTES: usize = 256 * 1024;
+    if !source.starts_with('|') || !(32 * 1024..=MAX_LITERAL_BYTES).contains(&source.len()) {
         return None;
     }
+    let literal_only = source.len() > MAX_RICH_BYTES;
     let (header, rest) = source.split_once('\n')?;
     let (delimiter, body) = rest.split_once('\n')?;
     let prefix = &source[..source.len() - body.len()];
@@ -1105,11 +1501,21 @@ fn batched_table(source: &str) -> Option<Block> {
     }
     let mut rows = 1;
     let mut literal = literal_table_cells(last).all(literal_inline);
+    if literal_only && !literal {
+        return None;
+    }
     for row in body.split_terminator('\n') {
         if cells_of(row) != Some(columns) {
             return None;
         }
-        literal = literal && literal_table_cells(row).all(literal_inline);
+        if literal && !literal_table_cells(row).all(literal_inline) {
+            // Above the rich limit, only the already-proven literal cell
+            // projection can avoid building a full Markdown syntax tree.
+            if literal_only {
+                return None;
+            }
+            literal = false;
+        }
         rows += 1;
     }
     if !literal
@@ -1204,36 +1610,54 @@ fn scan_fence(source: &str, from: usize) -> Option<LiteralFence> {
     let start = opening + fence.len() + 1;
     let marker = fence.as_bytes()[0];
     let marks = fence.bytes().take_while(|&byte| byte == marker).count();
-    let mut end = start;
-    for line in source[start..].split_inclusive('\n') {
-        // Fence admission rejects CR and NUL through the closing line,
-        // not in later prose. Check the same bytes in bulk on long lines.
-        let invalid = if line.len() >= 48 {
-            memchr::memchr2(0, b'\r', line.as_bytes()).is_some()
-        } else {
-            line.bytes().any(|b| matches!(b, 0 | b'\r'))
+    let body = &source.as_bytes()[start..];
+    let mut end = 0;
+    // Each line needs the first LF or invalid control, not two full scans.
+    // Keep the EOF segment but do not inspect any bytes after a closure.
+    let boundaries = memchr::memchr3_iter(b'\n', 0, b'\r', body).chain(std::iter::once(body.len()));
+    for boundary in boundaries {
+        let after = match body.get(boundary) {
+            Some(b'\n') => boundary + 1,
+            Some(_) => return None,
+            None if end < boundary => boundary,
+            None => break,
         };
-        if invalid {
-            return None;
-        }
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        let indent = line.len() - trimmed.len();
-        if trimmed.as_bytes().first() == Some(&marker) {
-            let run = trimmed.bytes().take_while(|&b| b == marker).count();
-            if run >= marks && trimmed[run..].trim_matches([' ', '\t', '\n']).is_empty() {
+        // Fence indentation and closing delimiter whitespace are ASCII.
+        let bytes = &body[end..after];
+        let indent = bytes.iter().take_while(|&&b| matches!(b, b' ' | b'\t')).count();
+        if bytes.get(indent) == Some(&marker) {
+            let delimiter = &bytes[indent..];
+            let run = delimiter.iter().take_while(|&&b| b == marker).count();
+            if run >= marks
+                && delimiter[run..].iter().all(|&b| matches!(b, b' ' | b'\t' | b'\n'))
+            {
                 // Do not approximate tab expansion when deciding whether a
                 // line is a closing fence. Let the regular parser handle it.
-                if line.as_bytes()[..indent].contains(&b'\t') {
+                if bytes[..indent].contains(&b'\t') {
                     return None;
                 }
                 if indent <= 3 {
-                    return Some(LiteralFence { opening, start, end, after: end + line.len() });
+                    return Some(LiteralFence {
+                        opening, start, end: start + end, after: start + after,
+                    });
                 }
             }
         }
-        end += line.len();
+        end = after;
     }
+    let end = start + end;
     Some(LiteralFence { opening, start, end, after: end })
+}
+
+#[cfg(test)]
+#[test]
+fn fence_byte_delimiter_leaves_unicode_and_extra_indentation_in_the_body() {
+    let body = "    ~~~~ \n  字 ~~~~~\n~~~\u{a0} \n";
+    let input = format!("~~~lang\n{body}   ~~~~ \t\n\rnot part of the code");
+    let fence = scan_fence(&input, 0).unwrap();
+    assert_eq!(&input[fence.start..fence.end], body);
+    assert_eq!(&input[fence.end..fence.after], "   ~~~~ \t\n");
+    assert!(scan_fence("~~~lang\nordinary code\n    \t~~~\n", 0).is_none());
 }
 
 // Keep GFM in charge of the whole surrounding document. Only after it
@@ -1303,8 +1727,13 @@ fn compact_fence_sections(source: &str, first: LiteralFence) -> Option<Node> {
 // alone and preserve the existing single-fence path and surrounding syntax.
 fn compact_large_fence(source: &str) -> Option<Node> {
     const MIN_BODY: usize = 16 * 1024;
-    if !(MIN_BODY..=96 * 1024).contains(&source.len()) {
-        return None;
+    const MAX_MULTIPLE: usize = 96 * 1024;
+    if !(MIN_BODY..=MAX_MULTIPLE).contains(&source.len()) {
+        return if (MAX_MULTIPLE + 1..=256 * 1024).contains(&source.len()) {
+            compact_wide_single_fence(source)
+        } else {
+            None
+        };
     }
     let first = scan_fence(source, 0)?;
     if first.end - first.start < MIN_BODY {
@@ -1317,10 +1746,126 @@ fn compact_large_fence(source: &str) -> Option<Node> {
     }
 }
 
+// The existing GFM outline is still bounded when one fenced body
+// occupies almost all of a larger answer. Do not extend the multi-fence
+// path or speculate when surrounding HTML can consume the fence.
+#[cold]
+#[inline(never)]
+fn compact_wide_single_fence(source: &str) -> Option<Node> {
+    let fence = scan_fence(source, 0)?;
+    if source.len() - fence.end > FENCE_CONTEXT {
+        return None;
+    }
+    let context_ok = |part: &str| memchr::memchr3(0, b'\r', b'<', part.as_bytes()).is_none();
+    if !context_ok(&source[..fence.start]) || !context_ok(&source[fence.end..]) {
+        return None;
+    }
+    parse_fence_outline(source, std::slice::from_ref(&fence))
+}
+
+// A Windows fence still owns literal code bytes. Keep this path separate
+// from the existing LF scanner: only an isolated, closed root block with
+// CRLF throughout can replace the body with a bounded GFM outline.
+#[cold]
+#[inline(never)]
+fn compact_crlf_standalone_fence(source: &str) -> Option<Node> {
+    let bytes = source.as_bytes();
+    let marker = *bytes.first()?;
+    if !source.starts_with("```") && !source.starts_with("~~~") {
+        return None;
+    }
+    let header = memchr::memchr3(b'\r', b'\n', 0, &bytes[..source.len().min(FENCE_CONTEXT)])?;
+    let start = header + 2;
+    if bytes.get(header..start) != Some(b"\r\n") {
+        return None;
+    }
+    let marks = bytes[..header].iter().take_while(|&&byte| byte == marker).count();
+    let closes = |line: &[u8]| {
+        // A tab in the leading margin reaches at least column four, so
+        // only up to three ASCII spaces can precede a closing fence.
+        let indent = line.iter().take(4).take_while(|&&byte| byte == b' ').count();
+        if indent == 4 || line.get(indent) != Some(&marker) {
+            return false;
+        }
+        let run = line[indent..].iter().take_while(|&&byte| byte == marker).count();
+        run >= marks && line[indent + run..].iter().all(|&byte| matches!(byte, b' ' | b'\t'))
+    };
+    // Reject an unclosed or followed-by-prose block without scanning its
+    // body. Both the opening and final delimiter searches stay bounded.
+    let last = source.strip_suffix("\r\n").unwrap_or(source).as_bytes();
+    let tail = last.len().saturating_sub(FENCE_CONTEXT);
+    let end = tail + memchr::memrchr(b'\n', &last[tail..])? + 1;
+    if end.saturating_sub(start) < 16 * 1024 || !closes(&last[end..]) {
+        return None;
+    }
+    let mut lines = &bytes[start..end];
+    while !lines.is_empty() {
+        let at = memchr::memchr3(b'\r', b'\n', 0, lines)?;
+        if lines.get(at..at + 2) != Some(b"\r\n") || closes(&lines[..at]) {
+            return None;
+        }
+        lines = &lines[at + 2..];
+    }
+
+    let mut outline = String::with_capacity(start + source.len() - end + 3);
+    outline.push_str(&source[..start]);
+    outline.push_str("x\r\n");
+    outline.push_str(&source[end..]);
+    let Node::Root(mut root) = to_mdast(&outline, &ParseOptions::gfm()).ok()? else { return None };
+    let [Node::Code(code)] = root.children.as_mut_slice() else { return None };
+    if code.value != "x" || !code.position.as_ref().is_some_and(|pos| pos.start.offset == 0) {
+        return None;
+    }
+    // Keep all stored line endings. As in the pinned GFM compiler, trim
+    // just the final framing EOL, without normalizing internal CRLF.
+    code.value = source[start..end].strip_suffix("\r\n")?.to_owned();
+    Some(Node::Root(root))
+}
+
+#[cfg(test)]
+#[test]
+fn isolated_windows_fence_preserves_code_and_rejects_nonlocal_context() {
+    let body = "    ```  \r\n\tlet x = \"текст 🦀\";\r\n\r\n".repeat(600);
+    let source = format!("```rust meta\r\n{body}   ``` \t\r\n");
+    let Node::Root(projected) = compact_crlf_standalone_fence(&source).unwrap() else { unreachable!() };
+    let [Node::Code(code)] = projected.children.as_slice() else { unreachable!() };
+    let Node::Root(parsed) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
+    let [Node::Code(reference)] = parsed.children.as_slice() else { unreachable!() };
+    assert_eq!(code.lang, reference.lang);
+    assert_eq!(code.meta, reference.meta);
+    assert_eq!(code.value, reference.value);
+    assert_eq!(code.value, body.strip_suffix("\r\n").unwrap());
+    for invalid in [
+        source.clone() + "\r\nAfter.",
+        source.replacen("    ```  ", " ```", 1),
+        source.replacen("x = ", "x\r = ", 1),
+        source.replacen("x = ", "x\0 = ", 1),
+        source.replacen("  \r\n", "  \n", 1),
+    ] {
+        assert!(compact_crlf_standalone_fence(&invalid).is_none());
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn windows_code_blocks(source: &str) -> Option<Vec<Block>> {
+    let Node::Root(doc) = compact_crlf_standalone_fence(source)? else { return None };
+    let mut blocks = Vec::with_capacity(1);
+    for child in doc.children {
+        collect(&mut blocks, child, 0, "", false);
+    }
+    Some(blocks)
+}
+
 // An entire list of simple, unindented lines needs no whole-document AST.
 // Keep the same markers and paragraph depth as the GFM projection. Blank
 // lines, wrapping, mixed markers and richer item text use the full parser.
 fn plain_list(source: &str) -> Option<Vec<Block>> {
+    literal_list_rows(source, None)
+}
+
+#[inline(always)]
+fn literal_list_rows(source: &str, intro: Option<&str>) -> Option<Vec<Block>> {
     if !(8 * 1024..=96 * 1024).contains(&source.len())
         || !matches!(source.as_bytes(), [b'-' | b'+' | b'*', b' ', ..])
     {
@@ -1350,7 +1895,10 @@ fn plain_list(source: &str) -> Option<Vec<Block>> {
         }
         count += 1;
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count + usize::from(intro.is_some()));
+    if let Some(intro) = intro {
+        out.push(literal_paragraph(intro));
+    }
     for line in source.split('\n') {
         let (text, prefix) = item(line, marker).expect("checked list item");
         out.push(Block::Paragraph {
@@ -1362,6 +1910,140 @@ fn plain_list(source: &str) -> Option<Vec<Block>> {
         });
     }
     Some(out)
+}
+
+#[inline(never)]
+fn introduced_plain_list(source: &str) -> Option<Vec<Block>> {
+    let (intro, tail) = literal_list_intro(source)?;
+    literal_list_rows(tail, Some(intro))
+}
+
+// A short literal introduction is a separate paragraph. A blank line
+// then starts the same unindented literal list we already project.
+#[inline(never)]
+fn literal_list_intro(source: &str) -> Option<(&str, &str)> {
+    if PLAIN_BYTES[usize::from(*source.as_bytes().first()?)] == MARKUP {
+        return None;
+    }
+    let first_lf = memchr::memchr(b'\n', &source.as_bytes()[..source.len().min(160)])?;
+    if source.as_bytes().get(first_lf + 1) != Some(&b'\n') {
+        return None;
+    }
+    let tail = &source[first_lf + 2..];
+    if !matches!(tail.as_bytes(), [b'-' | b'+' | b'*', b' ', ..]) {
+        return None;
+    }
+    let intro = &source[..first_lf];
+    // A terminal colon before an empty line is ordinary text; don't
+    // admit other colon syntax or any rich inline content in the lead.
+    if !plain_source(intro) && !intro.strip_suffix(':').is_some_and(plain_source) {
+        return None;
+    }
+    Some((intro, tail))
+}
+
+#[cfg(test)]
+#[test]
+fn a_literal_intro_does_not_change_verified_checklist_depth_or_text() {
+    let list = "- [x] First item.\n- [ ] Second item.\n".repeat(500);
+    let source = format!("Review the checklist:\n\n{list}");
+    let blocks = introduced_plain_list(&source).unwrap();
+    assert_eq!(blocks.len(), 1001);
+    let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
+    let mut reference = Vec::new();
+    for c in doc.children { collect(&mut reference, c, 0, "", false); }
+    assert_eq!(format!("{blocks:?}"), format!("{reference:?}"));
+    for invalid in [
+        format!("A [rich](/link) intro.\n\n{list}"),
+        format!("A plain intro.\n{list}"),
+        format!("A plain intro.\n\n{list}- literal then **rich**."),
+    ] {
+        assert!(introduced_plain_list(&invalid).is_none());
+    }
+}
+
+// Literal ordered items don't need the Markdown batches used for rich
+// list items. Check the entire shape before allocating the projected rows.
+#[inline(never)]
+fn literal_ordered_list(source: &str) -> Option<Vec<Block>> {
+    fn item(line: &str) -> Option<(&str, u8, &str, Option<&'static str>)> {
+        let bytes = line.as_bytes();
+        let digits = bytes.iter().take(10).take_while(|b| b.is_ascii_digit()).count();
+        if !(1..=9).contains(&digits) {
+            return None;
+        }
+        let [mark @ (b'.' | b')'), b' ', ..] = bytes.get(digits..)? else { return None };
+        let text = &line[digits + 2..];
+        let (text, task) = match text.as_bytes() {
+            [b'[', b'x' | b'X', b']', b' ', ..] => (&text[4..], Some(CHECKED)),
+            [b'[', b' ', b']', b' ', ..] => (&text[4..], Some(UNCHECKED)),
+            _ => (text, None),
+        };
+        Some((&line[..digits], *mark, text, task))
+    }
+
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    let (ordinal, marker, _, _) = item(source)?;
+    let first = ordinal.parse::<usize>().ok()?;
+    let eligible = |line| {
+        item(line).is_some_and(|(_, mark, text, _)| {
+            mark == marker && text.chars().next().is_some_and(char::is_alphabetic) && plain_source(text)
+        })
+    };
+    let mut lines = source.split('\n');
+    if !eligible(lines.next_back()?) {
+        return None;
+    }
+    let mut count = 1;
+    for line in lines {
+        if !eligible(line) {
+            return None;
+        }
+        count += 1;
+    }
+    let mut out = Vec::with_capacity(count);
+    for (offset, line) in source.split('\n').enumerate() {
+        let (_, _, text, task) = item(line).expect("checked ordered item");
+        let prefix = if let Some(task) = task {
+            task.into()
+        } else {
+            // The first marker has at most nine digits. Later typed
+            // ordinals don't affect rendering, including around tasks.
+            let prefix = format!("{}.", first + offset);
+            prefix.as_str().into()
+        };
+        out.push(Block::Paragraph {
+            text: Text { value: text.to_owned(), ..Text::default() },
+            prefix,
+            heading: 0,
+            quote: false,
+            depth: 1,
+        });
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn literal_ordered_lists_preserve_first_ordinal_and_task_positions() {
+    for source in [
+        "0017) First item.\n2) [x] Checked.\n70) Almost done.\n8) [ ] Pending.\n1) Finish.",
+        "999999999. Первое задание.\n1. [X] Готово.\n3. Проверка.\n",
+        "0. First item.\n900. Second item.\n7. Third item.",
+    ] {
+        let result = literal_ordered_list(source).unwrap();
+        let Node::Root(doc) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
+        let mut reference = Vec::new();
+        for c in doc.children { collect(&mut reference, c, 0, "", false); }
+        assert_eq!(format!("{result:?}"), format!("{reference:?}"));
+    }
+    for source in [
+        "1000000000. Invalid.", "1. Plain.\n2) Mixed.", "1. Plain.\n2. Bold **text**.",
+        "1. Plain.\n2. [x] A link [elsewhere].", "1. Plain.\n2.  Unverified indent.",
+        "1. Plain.\n2. [ ] A nested item:\n   - nested.", "1. Plain.\r\n2. Other.",
+    ] {
+        assert!(literal_ordered_list(source).is_none(), "{source:?}");
+    }
 }
 
 // A flat list with one line per item has no inline state between items.
@@ -1660,6 +2342,18 @@ fn parse_blocks(source: &str) -> Vec<Block> {
     {
         return items;
     }
+    if matches!(source.as_bytes(), [b'<', b'h', ..])
+        && (8 * 1024..=96 * 1024).contains(&source.len())
+        && let Some(paragraphs) = explicit_link_paragraphs(source)
+    {
+        return paragraphs;
+    }
+    if matches!(source.as_bytes().first(), Some(b'`' | b'~'))
+        && (16 * 1024..=256 * 1024).contains(&source.len())
+        && let Some(blocks) = windows_code_blocks(source)
+    {
+        return blocks;
+    }
     parse_regular_blocks(source)
 }
 
@@ -1667,10 +2361,22 @@ fn parse_blocks(source: &str) -> Vec<Block> {
 // for all other documents.
 #[inline(never)]
 fn parse_regular_blocks(source: &str) -> Vec<Block> {
+    if source.starts_with('[')
+        && (8 * 1024..=96 * 1024).contains(&source.len())
+        && let Some(paragraphs) = literal_http_link_paragraphs(source)
+    {
+        return paragraphs;
+    }
     if let Some(paragraphs) = plain_paragraphs(source) {
         return paragraphs;
     }
     if let Some(items) = plain_list(source) {
+        return items;
+    }
+    if (16 * 1024..=96 * 1024).contains(&source.len())
+        && source.as_bytes()[0].is_ascii_digit()
+        && let Some(items) = literal_ordered_list(source)
+    {
         return items;
     }
     if let Some(items) = batched_flat_list(source) {
@@ -1686,9 +2392,14 @@ fn parse_regular_blocks(source: &str) -> Vec<Block> {
     }
     if (8 * 1024..=96 * 1024).contains(&source.len())
         && source.starts_with("**")
-        && let Some(paragraphs) = bold_lead_plain(source)
+        && let Some(paragraphs) = bold_paragraphs(source)
     {
         return paragraphs;
+    }
+    if (8 * 1024 + 4..=96 * 1024).contains(&source.len())
+        && let Some(items) = introduced_plain_list(source)
+    {
+        return items;
     }
     if let Some(paragraphs) = batched_rich_paragraphs(source) {
         return paragraphs;
@@ -1798,6 +2509,20 @@ mod tests {
             };
             assert!(bold_lead_plain(&source).is_none(), "{suffix:?}");
         }
+    }
+
+    #[test]
+    fn wide_single_fence_keeps_code_and_small_surrounding_markup() {
+        let body = "    sample('текст 🧪')  \n".repeat(4500);
+        let source = format!("**Пример**\n\n~~~~text info\n{body}~~~~\n\nПосле.");
+        assert!(source.len() > 96 * 1024);
+        assert!(compact_large_fence(&source).is_some());
+        let blocks = parse_blocks(&source);
+        assert!(matches!(&blocks[1], Block::Code(language, value, _)
+            if language == "text" && value == body.strip_suffix('\n').unwrap()));
+        assert_eq!(blocks.len(), 3);
+        let long_tail = format!("{source}\n{}", "an ordinary trailing line.\n".repeat(200));
+        assert!(compact_large_fence(&long_tail).is_none());
     }
 
     #[test]

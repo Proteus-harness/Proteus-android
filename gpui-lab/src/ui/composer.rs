@@ -33,13 +33,6 @@ fn has_send_text(text: &str) -> bool {
         || !text.trim().is_empty()
 }
 
-fn retained_draft_caption(text: &str) -> SharedString {
-    // Preserve the former 200 Unicode-scalar limit, including a boundary
-    // inside a multi-scalar glyph, without collecting a second string.
-    let end = text.char_indices().nth(200).map_or(text.len(), |(i, _)| i);
-    SharedString::from(&text[..end])
-}
-
 // Android may drain input before painting the replacement handler. Never let
 // a callback for the previous field edit or read the next field's draft.
 struct PaintedInput {
@@ -599,7 +592,7 @@ impl Chat {
             .when(self.submissions.has_retained(), |el| {
                 el.child(col().id("unsent").max_h(px(96.)).overflow_y_scroll()
                     .children(self.submissions.drafts().map(|(id, caption)| {
-                        let label = retained_draft_caption(caption);
+                        let label = SharedString::from(caption);
                         row().id(SharedString::from(id.to_string())).flex_none().min_h(px(36.)).gap_2()
                             .child(small().text_color(rgb(BLUE)).child("Черновик"))
                             .child(small().min_w_0().truncate().child(label))
@@ -736,19 +729,4 @@ mod draft_display_tests {
         assert_eq!(draft.selection, draft.text.len()..draft.text.len());
     }
 
-    #[test]
-    fn retained_caption_matches_the_old_scalar_limit_and_keeps_suffix_bytes() {
-        for (unit, count) in [
-            ("", 0),
-            ("e\u{301}", 105),
-            ("界🪶", 103),
-            ("я\r\n", 71),
-            ("x", 201),
-        ] {
-            let raw = unit.repeat(count);
-            let display = retained_draft_caption(&raw);
-            assert_eq!(display.as_str(), raw.chars().take(200).collect::<String>());
-            assert_eq!(raw.len(), unit.len() * count);
-        }
-    }
 }

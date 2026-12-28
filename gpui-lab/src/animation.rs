@@ -114,6 +114,26 @@ struct Disclosure {
     clock: Presence,
     earliest_row: usize,
     exact: bool,
+    duration_secs: f32,
+}
+
+impl Disclosure {
+    fn sample(&self, now: Instant) -> f32 {
+        let target = destination(self.clock.open);
+        let distance = target - self.clock.from;
+        if distance == 0. {
+            return target;
+        }
+        // Match Presence's interpolation, including its rounded Duration.
+        // Only the duration conversion is moved out of the sampled frame.
+        let elapsed = now.saturating_duration_since(self.clock.at).as_secs_f32();
+        self.clock.from + distance * ease_enter((elapsed / self.duration_secs).min(1.))
+    }
+
+    fn refresh_duration(&mut self) {
+        let distance = (destination(self.clock.open) - self.clock.from).abs();
+        self.duration_secs = SLOW.mul_f32(distance).as_secs_f32();
+    }
 }
 
 #[derive(Default)]
@@ -152,11 +172,15 @@ impl Disclosures {
         if let Some(entry) = self.active.get_mut(id) {
             entry.exact &= exact && entry.earliest_row == row;
             entry.earliest_row = entry.earliest_row.min(row);
-            if entry.clock.target(open, now) && entry.clock.from == destination(open) {
-                // A reversal with no distance left needs no clock, but the
-                // last measured height still needs the usual invalidation.
-                self.settled.record(entry.earliest_row, entry.exact);
-                self.active.remove(id);
+            if entry.clock.target(open, now) {
+                if entry.clock.from == destination(open) {
+                    // A reversal with no distance left needs no clock, but the
+                    // last measured height still needs the usual invalidation.
+                    self.settled.record(entry.earliest_row, entry.exact);
+                    self.active.remove(id);
+                } else {
+                    entry.refresh_duration();
+                }
             }
             return;
         }
@@ -170,6 +194,7 @@ impl Disclosures {
                 },
                 earliest_row: row,
                 exact,
+                duration_secs: SLOW.mul_f32(1.).as_secs_f32(),
             },
         );
     }
@@ -177,9 +202,8 @@ impl Disclosures {
     pub(crate) fn progress(&self, id: &str, open: bool, now: Instant) -> Option<f32> {
         self.active
             .get(id)
-            .map(|entry| &entry.clock)
-            .filter(|v| v.open == open)
-            .map(|p| p.sample(now))
+            .filter(|entry| entry.clock.open == open)
+            .map(|entry| entry.sample(now))
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -225,8 +249,7 @@ impl Disclosures {
 
     pub(crate) fn advance(&mut self, now: Instant, play: bool) -> bool {
         self.active.retain(|_, entry| {
-            let p = &entry.clock;
-            let moving = play && p.sample(now) != destination(p.open);
+            let moving = play && entry.sample(now) != destination(entry.clock.open);
             if !moving {
                 // An offscreen row can still have an intermediate measured
                 // height. Include it at the next transcript invalidation.
@@ -246,6 +269,21 @@ impl Disclosures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_disclosure_duration_preserves_the_shared_curve_and_retaps() {
+        let at = Instant::now();
+        let mut d = Disclosures::default();
+        for (i, open) in [true, false, true, false, true].into_iter().enumerate() {
+            let now = at + Duration::from_micros(33_321 * i as u64);
+            d.toggle_at("detail", open, now, 12, true);
+            let entry = &d.active["detail"];
+            for delay in [0, 1, 13, 7_131_003, 128_000_000, 259_999_999, 260_000_000] {
+                let frame = now + Duration::from_nanos(delay);
+                assert_eq!(entry.sample(frame).to_bits(), entry.clock.sample(frame).to_bits());
+            }
+        }
+    }
 
     #[test]
     fn retap_reverses_at_visible_height_and_other_tools_are_independent() {

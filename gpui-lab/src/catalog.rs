@@ -14,6 +14,12 @@ pub(crate) struct CatalogFilter<'a> {
 // Model catalogs commonly contain short ASCII labels. Preserve the full
 // Unicode fold for other labels without allocating for every common match.
 fn folded_contains(text: &str, needle: &str, ascii: &mut [u8]) -> bool {
+    if let [byte] = needle.as_bytes()
+        && text.len() >= 16
+        && text.is_ascii()
+    {
+        return single_ascii_match(text.as_bytes(), *byte);
+    }
     if text.len() <= ascii.len() && text.is_ascii() {
         if !needle.is_ascii() {
             return false;
@@ -21,6 +27,11 @@ fn folded_contains(text: &str, needle: &str, ascii: &mut [u8]) -> bool {
         let buf = &mut ascii[..text.len()];
         buf.copy_from_slice(text.as_bytes());
         buf.make_ascii_lowercase();
+        if buf.len() >= 16 {
+            // Long ASCII names can use the standard substring search
+            // instead of comparing a complete window at every byte.
+            return long_ascii_contains(buf, needle);
+        }
         let needle = needle.as_bytes();
         if needle.is_empty() {
             return true;
@@ -30,6 +41,25 @@ fn folded_contains(text: &str, needle: &str, ascii: &mut [u8]) -> bool {
     } else {
         text.to_lowercase().contains(needle)
     }
+}
+
+// A one-byte query only needs the possible original bytes. Keep this
+// separate from the Unicode case map: e.g. non-ASCII K can become ASCII k.
+#[inline(never)]
+fn single_ascii_match(text: &[u8], folded: u8) -> bool {
+    if folded.is_ascii_lowercase() {
+        memchr::memchr2(folded, folded.to_ascii_uppercase(), text).is_some()
+    } else if folded.is_ascii_uppercase() {
+        false
+    } else {
+        memchr::memchr(folded, text).is_some()
+    }
+}
+
+#[inline(never)]
+fn long_ascii_contains(buf: &[u8], needle: &str) -> bool {
+    // The caller copied an ASCII label into the scratch buffer.
+    std::str::from_utf8(buf).expect("ASCII search label").contains(needle)
 }
 
 impl<'a> CatalogFilter<'a> {
@@ -321,6 +351,43 @@ mod model_filter_tests {
     use super::CatalogFilter;
 
     #[test]
+    fn ascii_fold_preserves_short_last_byte_and_repeated_candidates() {
+        let mut buffer = [0; 128];
+        let labels = [
+            "A", "aaAAAAAAaB", "OpenCode GPT", "EN CODE GPT xyz", "AéΣ mixed model",
+            "the repeated ascii label near the end Ai",
+        ];
+        for label in labels {
+            for query in ["", "a", "ab", "xyz", "ai", "GPT", "éσ", "name too long for this label"] {
+                assert_eq!(
+                    super::folded_contains(label, query, &mut buffer),
+                    label.to_lowercase().contains(query),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_character_picker_query_keeps_unicode_folding_and_ascii_literals() {
+        for name in [
+            "some-lowercase-ALPHA",
+            "A textual Kelvin casing example",
+            "İstanbul and a Unicode dotted I",
+            ".path with literal separators",
+            &"a long ASCII name with a distant Z".repeat(20),
+        ] {
+            for query in ["k", "i", "z", "a", ".", " ", "K", "K"] {
+                let mut filter = CatalogFilter::new(query);
+                assert_eq!(
+                    filter.includes(name, None),
+                    name.to_lowercase().contains(&query.trim().to_lowercase()),
+                    "{query:?} in {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn interleaved_provider_labels_do_not_change_model_search_results() {
         let mut search = CatalogFilter::new("  тЕсТ ");
         let provider = "Тестовый провайдер".to_string();
@@ -587,6 +654,18 @@ impl SessionSearch {
         }
 
         if candidates != 0 {
+            if chats.len() >= 256 && candidates <= chats.len() / 16 {
+                if self.narrow_contiguous_matches(chats, groups, search) {
+                    return true;
+                }
+                // A rare scattered query also has independent match bits.
+                // With all its workspaces in the existing memo, visiting
+                // them in source order cannot add any workspace folds.
+                if candidates <= search.cached_groups.len() {
+                    self.narrow_hit_words(chats, search);
+                    return true;
+                }
+            }
             // Reuse the previous bitmap rather than retaining another
             // query or an index. Keep the drawer's project order when
             // checking the surviving titles and workspace labels.
@@ -603,6 +682,44 @@ impl SessionSearch {
             }
         }
         true
+    }
+
+    // Only contiguous groups retain source order. Leave the ordinary
+    // grouped traversal intact when any positions were gathered out of order.
+    #[cold]
+    #[inline(never)]
+    fn narrow_contiguous_matches<'data>(
+        &mut self,
+        chats: &'data [impl SessionRow],
+        groups: &[SessionGroup],
+        search: &mut CatalogFilter<'data>,
+    ) -> bool {
+        if groups.len() > 32
+            || groups.iter().any(|group| matches!(group, SessionGroup::Scattered(_)))
+        {
+            return false;
+        }
+        self.narrow_hit_words(chats, search);
+        true
+    }
+
+    #[inline]
+    fn narrow_hit_words<'data>(
+        &mut self,
+        chats: &'data [impl SessionRow],
+        search: &mut CatalogFilter<'data>,
+    ) {
+        for (index, word) in self.hits.iter_mut().enumerate() {
+            let mut remaining = *word;
+            while remaining != 0 {
+                let bit = remaining.trailing_zeros();
+                remaining &= remaining - 1;
+                let (title, workspace) = chats[index * 64 + bit as usize].labels();
+                if !search.includes(title, Some(workspace)) {
+                    *word &= !(1_u64 << bit);
+                }
+            }
+        }
     }
 }
 
@@ -781,6 +898,56 @@ mod session_search_tests {
         assert_eq!(queried("AΣB"), [98]);
         assert!(queried("missing").is_empty());
         assert!(queried("missing letter").is_empty());
+    }
+
+    #[test]
+    fn a_sparse_refinement_preserves_project_order_and_word_edges() {
+        let mut chats = (0..513).map(card).collect::<Vec<_>>();
+        for (i, chat) in chats.iter_mut().enumerate() {
+            chat.project = uuid::Uuid::from_u128((i / 47 + 1) as u128);
+        }
+        for &at in &[0, 63, 64, 127, 128, 511, 512] {
+            chats[at].title = "Zebra paper".into();
+        }
+        chats[64].title = "Zebra profile".into();
+        chats[512].title.clear();
+        chats[512].workspace = "Zebra paper project".into();
+        let mut search = SessionSearch::default();
+        for scattered in [false, true] {
+            if scattered {
+                let previous_project = chats[7].project;
+                chats[500].project = previous_project;
+                search.invalidate();
+            }
+            let groups = session_groups(&chats);
+            for q in ["Ze", "Zebra p", "Zebra pa", "Zebra pap", "Zebra paper", "Zebra papers"] {
+                let expected = found(&chats, &groups, SessionFilter::Fresh(CatalogFilter::new(q)));
+                assert_eq!(found(&chats, &groups, search.filter(&chats, &groups, q)), expected);
+            }
+            assert_eq!(
+                found(&chats, &groups, search.filter(&chats, &groups, "Zebra paper")),
+                found(&chats, &groups, SessionFilter::Fresh(CatalogFilter::new("Zebra paper"))),
+            );
+        }
+    }
+
+    #[test]
+    fn scattered_sparse_session_refinement_keeps_group_order_and_exact_choices() {
+        let mut chats = (0..4096).map(card).collect::<Vec<_>>();
+        for (i, chat) in chats.iter_mut().enumerate() {
+            chat.project = uuid::Uuid::from_u128((i % 71 + 1) as u128);
+        }
+        for (slot, i) in [0, 63, 64, 127, 1025, 2011, 4094, 4095].into_iter().enumerate() {
+            chats[i].title = if slot % 2 == 0 { "Zebra paper".into() } else { "Zebra photo".into() };
+            chats[i].workspace = format!("Проект проверки {slot}");
+        }
+        let groups = session_groups(&chats);
+        assert!(groups.iter().any(|g| matches!(g, SessionGroup::Scattered(_))));
+        let mut search = SessionSearch::default();
+        for query in ["Z", "Ze", "Zebra", "Zebra p", "Zebra pa", "Zebra pap", "Zebra photo", "Zebra photos", "Z"] {
+            let expected = found(&chats, &groups, SessionFilter::Fresh(CatalogFilter::new(query)));
+            assert_eq!(found(&chats, &groups, search.filter(&chats, &groups, query)), expected);
+        }
     }
 
     #[test]

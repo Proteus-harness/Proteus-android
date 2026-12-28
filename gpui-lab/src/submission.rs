@@ -83,14 +83,12 @@ impl Submissions {
     pub fn has_retained(&self) -> bool {
         !self.retained.is_empty()
     }
+    /// The bounded captions painted in the unsent-draft drawer.
     pub fn drafts(&self) -> impl Iterator<Item = (Uuid, &str)> {
         self.retained.iter().map(|(id, draft)| {
-            let caption = draft
-                .text()
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or_else(|| draft.file.as_ref().map_or("", |f| f.name.as_str()));
+            let caption = draft_caption(draft.text(), || {
+                draft.file.as_ref().map_or("", |f| f.name.as_str())
+            });
             (*id, caption)
         })
     }
@@ -107,9 +105,60 @@ impl Submissions {
     }
 }
 
+const CAPTION_SCALARS: usize = 200;
+
+fn draft_caption<'a>(text: &'a str, attachment: impl FnOnce() -> &'a str) -> &'a str {
+    let text = text.trim_start();
+    // A scalar occupies at most four UTF-8 bytes. Leave likely multiline
+    // captions on the usual short-first-line path without decoding twice.
+    if text.len() >= 4096
+        && !text.as_bytes()[..4 * CAPTION_SCALARS].contains(&b'\n')
+        && let Some(prefix) = caption_prefix(text)
+    {
+        return prefix;
+    }
+
+    let caption = text.trim_end().lines().next().unwrap_or_else(attachment);
+    let end = caption.char_indices().nth(CAPTION_SCALARS).map_or(caption.len(), |(i, _)| i);
+    &caption[..end]
+}
+
+#[cold]
+#[inline(never)]
+fn caption_prefix(text: &str) -> Option<&str> {
+    let (end, next) = text.char_indices().nth(CAPTION_SCALARS)?;
+    let prefix = &text[..end];
+    // At least one non-whitespace scalar at or beyond the last displayed
+    // scalar proves trim_end would leave those bytes alone. A CR at the
+    // edge of a CRLF fails this proof, so lines() still strips it.
+    (!next.is_whitespace() || prefix.chars().next_back().is_some_and(|c| !c.is_whitespace()))
+        .then_some(prefix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_caption_keeps_the_trim_line_and_scalar_order() {
+        for text in [
+            String::new(),
+            "e\u{301}".repeat(3100),
+            "界🪶".repeat(1030),
+            "я\r\n".repeat(711),
+            format!("{}\r\n{}", "x".repeat(199), "y".repeat(5000)),
+            format!("{}{}", "x".repeat(199), "\u{3000}".repeat(1100)),
+            format!("{}{}", "x".repeat(200), "\u{3000}".repeat(1100)),
+            format!("{} {}z", "я".repeat(199), " ".repeat(5000)),
+            format!("{}x", "\r\n\u{3000}".repeat(1100)),
+        ] {
+            let attachment = "Пример 🪶.txt";
+            let expected = text.trim().lines().next().unwrap_or(attachment)
+                .chars().take(200).collect::<String>();
+            assert_eq!(draft_caption(&text, || attachment), expected);
+        }
+    }
+
     #[test]
     fn immediate_clear_and_ack_never_touch_a_new_identical_draft() {
         let mut sends = Submissions::default();
@@ -202,7 +251,7 @@ mod tests {
         editor.paste("Текст с нового ввода".into());
         assert!(sends.interrupted(&mut editor, &mut file));
         let (id, caption) = sends.drafts().next().unwrap();
-        assert_eq!(caption, prefix.trim());
+        assert_eq!(caption, prefix.trim().chars().take(CAPTION_SCALARS).collect::<String>());
         assert_eq!(editor.text, "Текст с нового ввода");
         drop(second);
         sends.restore(id, &mut editor, &mut file);

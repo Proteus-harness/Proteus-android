@@ -83,7 +83,14 @@ fn skip_utf8_blocks(
     // it (including a position inside a surrogate pair).
     while target.saturating_sub(units) >= SKIP_UTF8_BYTES && byte < text.len() {
         let end = text.floor_char_boundary((byte + SKIP_UTF8_BYTES).min(text.len()));
-        units += utf16_len(&text[byte..end]);
+        let block = &text[byte..end];
+        // A mixed draft often has long ASCII runs after the first Unicode
+        // scalar. A proven full ASCII block has one UTF-16 unit per byte.
+        units += if block.len() == SKIP_UTF8_BYTES && block.is_ascii() {
+            SKIP_UTF8_BYTES
+        } else {
+            utf16_len(block)
+        };
         byte = end;
     }
     // A far caret can still leave hundreds of units for the scalar walk.
@@ -196,6 +203,12 @@ fn wide_utf16_range(
 }
 
 fn from_utf16(text: &str, units: Range<usize>, editing: bool) -> Range<usize> {
+    // A full byte-only selection need not rescan a pasted draft: its
+    // UTF-16 length cannot exceed its UTF-8 byte length. Keep nonzero
+    // starts and reported UTF-16 coordinates on the original path.
+    if units.start == 0 && units.end >= text.len() {
+        return 0..text.len();
+    }
     from_utf16_ranges(text, units, editing).0
 }
 
@@ -511,7 +524,26 @@ fn compact_word_restart(bytes: &[u8], at: usize) -> usize {
             return start + i + 1;
         }
     }
+    if bytes.get(at).is_some_and(|byte| !byte.is_ascii()) {
+        return nearby_ideographic_punctuation(bytes, at);
+    }
     0
+}
+
+#[cold]
+#[inline(never)]
+fn nearby_ideographic_punctuation(bytes: &[u8], at: usize) -> usize {
+    // UTF-8 lead byte E3 cannot be inside another scalar. 、 and 。
+    // are Word_Break=Other and not Extended_Pictographic, so it is safe
+    // to restart at them even after a ZWJ or a combining mark. Continue
+    // with the complete Unicode iterator to their right; numeric joiners
+    // and any punctuation not proved here stay on the old path.
+    let start = at.saturating_sub(64);
+    let end = at.saturating_add(3).min(bytes.len());
+    bytes[start..end]
+        .windows(3)
+        .rposition(|word| matches!(word, [0xe3, 0x80, 0x81 | 0x82]))
+        .map_or(0, |offset| start + offset)
 }
 
 fn word_bounds_at(text: &str, restart: usize, at: usize) -> Range<usize> {
@@ -647,6 +679,21 @@ mod tests {
     }
 
     #[test]
+    fn ideographic_punctuation_restarts_without_splitting_following_unicode() {
+        let base = "複数の言語を使えるテキスト表示".repeat(120);
+        for punctuation in ['、', '。'] {
+            let text = format!("{base}👩\u{200d}{punctuation}\u{0301}日本語");
+            let at = text.find(punctuation).unwrap();
+            assert_eq!(compact_word_restart(text.as_bytes(), at + 1), at);
+            assert_eq!(words(&text, at + 1, at + 2), at..at + punctuation.len_utf8() + 2);
+        }
+        let numeric = format!("{base}１，２");
+        let at = numeric.find('，').unwrap();
+        assert_eq!(compact_word_restart(numeric.as_bytes(), at), 0);
+        assert_eq!(words(&numeric, at, at), base.len()..numeric.len());
+    }
+
+    #[test]
     fn long_compact_words_restart_after_proven_ascii_separators() {
         let prefix = "internal".repeat(550);
         for separator in ['\t', '(', ')', '/', '=', '[', '\\', ']', '{', '}'] {
@@ -675,6 +722,21 @@ mod tests {
         draft.edit(Some(409..410), "好", false, None);
         assert_eq!(draft.text, before[..emoji.start].to_owned() + "好" + &before[emoji.end..]);
         assert_eq!(draft.selection, 408 * 3 + 3..408 * 3 + 3);
+    }
+
+    #[test]
+    fn long_ascii_blocks_after_unicode_preserve_utf16_positions() {
+        for n in [255, 256, 257, 511, 512, 513, 2048] {
+            let ascii = "a".repeat(n);
+            assert_eq!(utf16_len(&ascii), n);
+            let late_unicode = format!("{ascii}𠮷");
+            assert_eq!(utf16_len(&late_unicode), n + 2);
+            let text = format!("🧪{ascii}{ascii}終");
+            let mut draft = Draft::default();
+            draft.text = text;
+            assert_eq!(draft.bytes(n + 1..2 * n + 2), n + 3..2 * n + 4);
+            assert_eq!(draft.utf16(4..n + 4), 2..n + 2);
+        }
     }
 
     #[test]
@@ -884,6 +946,24 @@ mod tests {
         assert_eq!(draft.utf16(8190..8196), 8190..8194);
         assert_eq!(draft.utf16(8196..8198), 8194..8195);
         assert_eq!(draft.utf16(8198..8198), 8195..8195);
+    }
+
+    #[test]
+    fn wide_byte_only_ranges_keep_eof_and_surrogate_side() {
+        let mut draft = Draft::default();
+        draft.text = "a🦀b".to_owned() + &"Данные 🧪 ".repeat(4_000);
+        let eof = draft.text.len();
+        for end in [eof, eof + 1, usize::MAX] {
+            assert_eq!(draft.bytes(0..end), 0..eof);
+            assert_eq!(draft.bytes(2..end), 5..eof);
+            assert_eq!(from_utf16(&draft.text, 2..end, true), 1..eof);
+            let (same_text, actual) = draft.text_for_utf16(2..end);
+            assert_eq!(same_text, &draft.text[5..]);
+            assert_eq!(actual, 3..draft.text.encode_utf16().count());
+        }
+        draft.edit(Some(2..usize::MAX), "новый", false, None);
+        assert_eq!(draft.text, "aновый");
+        assert_eq!(draft.selection, 11..11);
     }
 
     #[test]

@@ -262,12 +262,20 @@ impl ArchivedAnswerEdge {
     }
 }
 
+// Keep the role check on the scan's loop, so tool/system rows do not
+// call out to the Unicode whitespace check.
+#[inline(always)]
 fn answer_edge(row: &Message) -> Option<bool> {
     match row.role {
         Role::User => Some(false),
-        Role::Assistant if !row.text.trim_start().is_empty() => Some(true),
+        Role::Assistant if assistant_has_answer(&row.text) => Some(true),
         _ => None,
     }
+}
+
+#[inline(never)]
+fn assistant_has_answer(text: &str) -> bool {
+    !text.trim_start().is_empty()
 }
 
 const MAX_STACK_CHOICES: usize = 256;
@@ -1402,10 +1410,43 @@ impl Thread {
     }
 
     pub fn for_each_display_row_from(
-        &self, at: usize, activity: bool, compact_tools: bool, preserved_tool_end: Option<usize>,
-        emit: impl FnMut(Row),
+        &self, mut at: usize, activity: bool, compact_tools: bool, mut preserved_tool_end: Option<usize>,
+        mut emit: impl FnMut(Row),
     ) {
-        self.for_each_display_row_until(at, self.rows.len(), activity, compact_tools, preserved_tool_end, emit);
+        let end = self.rows.len();
+        if end.saturating_sub(at) >= 4_096
+            && self.rows.get(at).is_some_and(|row| !matches!(row.role, Role::Tool))
+        {
+            // The normal projector cannot emit Activity before this proof.
+            // Stop at that position, or earlier when a tool needs grouping.
+            let plain_end = if activity {
+                self.first_archived_queue.unwrap_or(self.start).max(at).min(end)
+            } else {
+                end
+            };
+            if plain_end - at >= 4_096 {
+                if at == 0 && self.has_earlier_row() {
+                    emit(Row::Earlier);
+                }
+                at = self.emit_plain_prefix(at, plain_end, &mut emit);
+                // The first row is already known non-tool and consumed the
+                // old first-row hint just as in the unbatched projector.
+                preserved_tool_end = None;
+            }
+        }
+        self.for_each_display_row_until(at, end, activity, compact_tools, preserved_tool_end, emit);
+    }
+
+    #[inline(never)]
+    fn emit_plain_prefix(&self, mut at: usize, end: usize, emit: &mut impl FnMut(Row)) -> usize {
+        for next in self.rows.range(at..end) {
+            if matches!(next.role, Role::Tool) {
+                break;
+            }
+            emit(Row::Message(at));
+            at += 1;
+        }
+        at
     }
 
     /// A successful prepend inserted exactly `added` raw rows. Reuse the
@@ -1828,6 +1869,47 @@ fn return_to_a_large_form_moves_only_the_first_committed_nonchoice() {
 mod tests {
     use super::*;
     use uuid::Uuid;
+    #[test]
+    fn long_plain_projection_keeps_tools_and_activity_at_the_raw_seams() {
+        let mut thread = Thread::default();
+        for i in (0..5500).step_by(100) {
+            thread.rows.extend(page(i).messages);
+        }
+        let shift = thread.rows.capacity() - 96;
+        for _ in 0..shift {
+            let first = thread.rows.pop_front().unwrap();
+            thread.rows.push_back(first);
+        }
+        assert_eq!(thread.rows.as_slices().0.len(), 96);
+        for (i, row) in thread.rows.iter_mut().enumerate() {
+            if !(4350..4353).contains(&i) && !(5020..5022).contains(&i) {
+                row.role = Role::Assistant;
+                row.tool_layout = None;
+            }
+            if (4350..4353).contains(&i) || (5020..5022).contains(&i) {
+                row.turn = None;
+            }
+        }
+        thread.rows[4800].id = "queued-visible".into();
+        thread.start = 5300;
+        thread.first_archived_queue = Some(4800);
+        thread.clipped = true;
+        let mut projected = Vec::new();
+        thread.for_each_display_row_from(0, true, true, None, |row| projected.push(row));
+        let mut expected = vec![Row::Earlier];
+        expected.extend((0..4350).map(Row::Message));
+        expected.push(Row::tools(4350..4353));
+        expected.extend((4353..4800).map(Row::Message));
+        expected.push(Row::Activity);
+        expected.extend((4800..5020).map(Row::Message));
+        expected.push(Row::tools(5020..5022));
+        expected.extend((5022..5500).map(Row::Message));
+        assert_eq!(projected, expected);
+        projected.clear();
+        thread.for_each_display_row_from(0, true, true, Some(80), |row| projected.push(row));
+        assert_eq!(projected, expected);
+    }
+
     #[test]
     fn compact_tool_projection_crosses_ring_seam_but_stops_at_turn_footer() {
         let mut thread = Thread::default();
@@ -2434,6 +2516,38 @@ mod tests {
         assert!(matches!(t.archived_answer_edge.get(), ArchivedAnswerEdge::Found { index: 1180, answer: false }));
         assert!(!t.has_answer(20));
         assert!(!t.has_answer(1180));
+    }
+
+    #[test]
+    fn historical_footer_uses_only_its_own_prefix_across_the_ring_seam() {
+        for (count, wrap) in [(24, 0), (560, 0), (560, 101), (8192, 1007)] {
+            let mut rows = VecDeque::with_capacity(count);
+            for i in 0..count {
+                rows.push_back(text(&format!("tool-{i}"), Role::Tool, "completed"));
+            }
+            for _ in 0..wrap {
+                let first = rows.pop_front().unwrap();
+                rows.push_back(first);
+            }
+            let start = count - 4;
+            rows[1] = text("first", Role::Assistant, "\u{2003}");
+            rows[3] = text("user", Role::User, "question");
+            rows[5] = text("answer", Role::Assistant, " \u{2003} reply");
+            rows[start / 2] = text("second-empty", Role::Assistant, "\n\t");
+            rows[start - 3] = text("new-user", Role::User, "new question");
+            rows[start + 1] = text("live-answer", Role::Assistant, "new answer");
+            let thread = Thread { rows, start, ..Thread::default() };
+            assert!(!thread.has_answer(start - 1));
+            assert!(matches!(thread.archived_answer_edge.get(),
+                ArchivedAnswerEdge::Found { index, answer: false } if index == start - 3));
+
+            for end in 0..count {
+                let expected = thread.rows.iter().take(end + 1).rev().find_map(answer_edge);
+                assert_eq!(thread.has_answer(end), expected.unwrap_or(false), "{count} {wrap} {end}");
+            }
+            assert!(matches!(thread.archived_answer_edge.get(),
+                ArchivedAnswerEdge::Found { index, answer: false } if index == start - 3));
+        }
     }
 
     #[test]
