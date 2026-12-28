@@ -1627,6 +1627,13 @@ fn disclosure_owner(key: &str) -> &str {
     key.strip_prefix("subject:").or_else(|| key.strip_prefix("output:")).unwrap_or(key)
 }
 
+/// Prefer the exact tool ID; old snapshots may only have a status line.
+pub(crate) fn tool_label(m: &Message) -> &str {
+    m.tool_name.as_deref().unwrap_or_else(|| {
+        m.text.split_once(" · ").map_or(m.text.as_str(), |(name, _)| name)
+    })
+}
+
 /// A Desktop status label isn't an extra output block. Older clients may
 /// still supply useful inline text instead of a detail handle.
 pub(crate) fn inline_tool_body(m: &Message) -> bool {
@@ -3638,6 +3645,16 @@ mod sparse_clipboard_tests {
         serde_json::from_value(serde_json::json!({
             "id": id, "role": role, "text": text, "streaming": false
         })).unwrap()
+    }
+
+    #[test]
+    fn terminal_tool_labels_keep_the_reported_name() {
+        let mut tool = row("call".into(), "tool", "shell · completed");
+        assert_eq!(tool_label(&tool), "shell");
+        for name in ["exec_command", "shell", "write_stdin"] {
+            tool.tool_name = Some(name.into());
+            assert_eq!(tool_label(&tool), name);
+        }
     }
 
     #[test]

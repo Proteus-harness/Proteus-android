@@ -1216,11 +1216,7 @@ impl Chat {
             let expandable = inline || watch.is_some();
             let expanded = expandable && self.thread.open.contains(&m.id);
             // One immutable label feeds both text and accessibility.
-            let name = SharedString::from(match m.tool_name.as_deref() {
-                Some("exec_command") => "shell",
-                Some(n) => n,
-                None => m.text.split(" · ").next().unwrap_or("Tool"),
-            });
+            let name = SharedString::from(crate::session::tool_label(m));
             let grouped = compact.is_some();
             let mut tool = col().min_w_0()
                 .when(grouped, |d| d.pl_4())
