@@ -1,7 +1,7 @@
 //! Presentation-owned catalog strings. Prepare them once when the catalog
 //! changes, then share IDs, text and accessible names with the painted rows.
 use crate::wire::{Chat, State};
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroUsize};
 use uuid::Uuid;
 
 pub(crate) struct SessionEntry<T> {
@@ -144,6 +144,58 @@ where
     (projects_changed, labels_changed)
 }
 
+/// One successful, exact lookup in the currently maintained catalog.
+/// Invalidate before replacing its rows or changing their IDs/order: a
+/// verified hit must still be the first occurrence of this opaque ID.
+#[derive(Default)]
+pub(crate) struct SessionSummaryHint(Option<NonZeroUsize>);
+
+impl SessionSummaryHint {
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub(crate) fn apply<T>(
+        &mut self,
+        chats: &mut [SessionEntry<T>],
+        state: &State,
+        previous: Option<&State>,
+    ) -> bool
+    where
+        T: AsRef<str> + for<'a> From<&'a str>,
+    {
+        let running = state.run_id.is_some();
+        let pending = state.requests.len();
+        // Token-only snapshots already describe the same visible catalog row.
+        if previous.is_some_and(|before| {
+            before.chat == state.chat
+                && before.title == state.title
+                && before.run_id.is_some() == running
+                && before.requests.len() == pending
+        }) {
+            return false;
+        }
+        let summary = if chats.len() < 128 {
+            chats.iter_mut().find(|s| s.id.as_ref() == state.chat)
+        } else {
+            let index = self.0.map(|slot| slot.get() - 1)
+                .filter(|&i| chats.get(i).is_some_and(|s| s.id.as_ref() == state.chat))
+                .or_else(|| chats.iter().position(|s| s.id.as_ref() == state.chat));
+            self.0 = index.and_then(|i| NonZeroUsize::new(i + 1));
+            index.map(|i| &mut chats[i])
+        };
+        let Some(summary) = summary else { return false };
+        let title_changed = summary.title.as_ref() != state.title;
+        if title_changed {
+            summary.title = T::from(state.title.as_str());
+        }
+        summary.running = running;
+        summary.pending = pending;
+        title_changed
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn apply_watch_summary<T>(
     chats: &mut [SessionEntry<T>],
     state: &State,
@@ -152,27 +204,7 @@ pub(crate) fn apply_watch_summary<T>(
 where
     T: AsRef<str> + for<'a> From<&'a str>,
 {
-    let running = state.run_id.is_some();
-    let pending = state.requests.len();
-    // Token-only snapshots already describe the same visible catalog row.
-    if previous.is_some_and(|before| {
-        before.chat == state.chat
-            && before.title == state.title
-            && before.run_id.is_some() == running
-            && before.requests.len() == pending
-    }) {
-        return false;
-    }
-    let Some(summary) = chats.iter_mut().find(|s| s.id.as_ref() == state.chat) else {
-        return false;
-    };
-    let title_changed = summary.title.as_ref() != state.title;
-    if title_changed {
-        summary.title = T::from(state.title.as_str());
-    }
-    summary.running = running;
-    summary.pending = pending;
-    title_changed
+    SessionSummaryHint::default().apply(chats, state, previous)
 }
 
 #[cfg(test)]
@@ -320,4 +352,49 @@ mod tests {
         assert!(Arc::ptr_eq(&rows[0].workspace, &rows[3].workspace));
         assert!(!Arc::ptr_eq(&rows[0].workspace, &rows[1].workspace));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_watch_summary_resolves_the_exact_first_session_after_catalog_refresh() {
+    let row = |i: usize| Chat {
+        id: format!("row-{i}"),
+        title: format!("Title {i}"),
+        workspace: "Workspace".into(),
+        project: uuid::Uuid::from_u128(1),
+        running: false,
+        pending: 0,
+        updated_at_ms: 0,
+    };
+    let state = State {
+        chat: "row-138".into(),
+        title: "Watched initial".into(),
+        run_id: Some("run".into()),
+        ..Default::default()
+    };
+    let mut entries = prepare_catalog::<std::sync::Arc<str>>((0..140).map(row).collect());
+    let mut hint = SessionSummaryHint::default();
+    assert!(hint.apply(&mut entries, &state, None));
+    assert_eq!(hint.0.map(std::num::NonZeroUsize::get), Some(139));
+    assert!(entries[138].running);
+
+    // Same length and the old slot still has this ID, but the first
+    // occurrence moved earlier. A catalog refresh must drop the hint.
+    hint.clear();
+    let mut refreshed = (0..140).map(row).collect::<Vec<_>>();
+    refreshed[3].id = state.chat.clone();
+    refresh_session_cards(&mut entries, refreshed, Some(&state));
+    let renamed = State { title: "Watched replacement".into(), run_id: None, ..state.clone() };
+    assert!(hint.apply(&mut entries, &renamed, Some(&state)));
+    assert_eq!(hint.0.map(std::num::NonZeroUsize::get), Some(4));
+    assert_eq!(entries[3].title.as_ref(), "Watched replacement");
+    assert_eq!(entries[138].title.as_ref(), "Title 138");
+
+    let other = State { chat: "row-139".into(), title: "another".into(), ..State::default() };
+    assert!(hint.apply(&mut entries, &other, Some(&renamed)));
+    assert_eq!(entries[139].title.as_ref(), "another");
+    assert!(!hint.apply(&mut entries, &other, Some(&other)));
+    let missing = State { chat: "unknown".into(), ..other };
+    assert!(!hint.apply(&mut entries, &missing, None));
+    assert!(hint.0.is_none());
 }

@@ -26,10 +26,10 @@ pub(super) fn small() -> Div {
         .line_height(px(18.))
         .text_color(rgb(DIM))
 }
-pub(super) fn button(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
+pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     row()
         .id(id)
-        .aria_label(label.to_owned())
+        .aria_label(label)
         .flex_none()
         .justify_center()
         .rounded(px(8.))
@@ -38,10 +38,11 @@ pub(super) fn button(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
         .active(|d| d.bg(rgba(0xffffff16)))
 }
 pub(super) fn action(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
-    button(id, label)
+    let label = SharedString::from(label);
+    button(id, &label)
         .px(px(12.))
         .gap(px(8.))
-        .child(label.to_owned())
+        .child(label)
 }
 pub(super) fn primary(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
     action(id, label)

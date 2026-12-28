@@ -58,6 +58,26 @@ impl Pending {
         true
     }
 }
+// Small attachments and short provider reads do not need to touch a
+// 32 KiB native stack buffer. Keep the two allocations in separate
+// frames so a short read does not reserve or zero the large one.
+fn with_picker_scratch<T>(length: usize, consume: impl FnOnce(&mut [i8]) -> T) -> T {
+    const SMALL_CHUNK: usize = 4 * 1024;
+    if length <= SMALL_CHUNK {
+        with_fixed_picker_scratch::<SMALL_CHUNK, T>(length, consume)
+    } else {
+        with_fixed_picker_scratch::<FILE_CHUNK, T>(length, consume)
+    }
+}
+
+#[inline(never)]
+fn with_fixed_picker_scratch<const N: usize, T>(
+    length: usize, consume: impl FnOnce(&mut [i8]) -> T,
+) -> T {
+    let mut scratch = [0i8; N];
+    consume(&mut scratch[..length])
+}
+
 static PICK: Mutex<Option<Pending>> = Mutex::new(None);
 
 fn take_pick(kind: i32, token: i64) -> Option<Pending> {
@@ -230,24 +250,24 @@ pub extern "system" fn Java_dev_proteus_gpuilab_Platform_fileChunk<'a>(
     raw.with_env(|env| -> jni::errors::Result<i32> {
         // One fixed JNI scratch block. Don't take the picker lock across
         // a call to the JVM; recheck the owner before appending anything.
-        let mut scratch = [0i8; FILE_CHUNK];
-        let bytes = &mut scratch[..length as usize];
-        data.get_region(env, 0, bytes)?;
-        let mut slot = PICK.lock().unwrap();
-        if let Some(retired) =
-            slot.take_if(|pick| pick.matches(PICK_FILE, token) && pick.tx.is_closed())
-        {
-            drop(slot);
-            drop(retired);
-            return Ok(0);
-        }
-        let Some(pending) = slot.as_mut().filter(|pick| pick.matches(PICK_FILE, token)) else {
-            return Ok(0);
-        };
-        Ok(if pending.append_file(bytes, size_hint.max(0) as usize) {
-            1
-        } else {
-            -1
+        with_picker_scratch(length as usize, |bytes| {
+            data.get_region(env, 0, bytes)?;
+            let mut slot = PICK.lock().unwrap();
+            if let Some(retired) =
+                slot.take_if(|pick| pick.matches(PICK_FILE, token) && pick.tx.is_closed())
+            {
+                drop(slot);
+                drop(retired);
+                return Ok(0);
+            }
+            let Some(pending) = slot.as_mut().filter(|pick| pick.matches(PICK_FILE, token)) else {
+                return Ok(0);
+            };
+            Ok(if pending.append_file(bytes, size_hint.max(0) as usize) {
+                1
+            } else {
+                -1
+            })
         })
     })
     .resolve::<ThrowRuntimeExAndDefault>()
@@ -293,4 +313,19 @@ pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_systemBars(
         packed |= (edge.clamp(0, u16::MAX as i32) as u64) << (i * 16);
     }
     BARS.store(packed, Ordering::Release);
+}
+
+#[cfg(test)]
+#[test]
+fn picker_scratch_exposes_exactly_the_read_slice() {
+    for length in [1, 511, 4095, 4096, 4097, FILE_CHUNK] {
+        assert_eq!(
+            with_picker_scratch(length, |bytes| {
+                assert!(bytes.iter().all(|&byte| byte == 0));
+                bytes[0] = -1;
+                bytes.len()
+            }),
+            length,
+        );
+    }
 }

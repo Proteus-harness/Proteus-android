@@ -10,8 +10,8 @@ pub struct Draft {
     text_revision: u64,
 }
 
-// Inspect long ASCII runs in machine-word-sized batches inside is_ascii;
-// only the first mixed block needs a byte-by-byte search.
+// Inspect long ASCII runs in batches inside is_ascii. Locate the byte
+// within the first mixed full block without revisiting every byte.
 fn ascii_prefix(bytes: &[u8]) -> usize {
     if bytes.len() >= 4 * 1024 {
         return ascii_prefix_bulk(bytes);
@@ -33,26 +33,50 @@ fn ascii_prefix_blocks(bytes: &[u8]) -> usize {
     const BLOCK: usize = 256;
     for (block, chunk) in bytes.chunks(BLOCK).enumerate() {
         if !chunk.is_ascii() {
-            return block * BLOCK + chunk.iter().position(|byte| !byte.is_ascii()).unwrap();
+            let prefix = if let Some(full) = chunk.first_chunk::<BLOCK>() {
+                first_non_ascii_word(full)
+            } else {
+                chunk.iter().position(|byte| !byte.is_ascii()).unwrap()
+            };
+            return block * BLOCK + prefix;
         }
     }
     bytes.len()
+}
+
+#[inline(never)]
+fn first_non_ascii_word(block: &[u8; 256]) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let (words, _) = block.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        // Little-endian assigns the least significant set bit to the
+        // first non-ASCII byte, regardless of the machine's byte order.
+        let high = u64::from_le_bytes(*word) & HIGH;
+        if high != 0 {
+            return i * 8 + high.trailing_zeros() as usize / 8;
+        }
+    }
+    block.len()
 }
 
 fn utf16_len(text: &str) -> usize {
     if text.len() < 64 {
         return text.encode_utf16().count();
     }
-    utf16_len_words(text)
+    let bytes = text.as_bytes();
+    if bytes.len() >= 256 {
+        return utf16_len_batches(bytes);
+    }
+    utf16_len_words(bytes)
 }
 
 #[inline(never)]
-fn utf16_len_words(text: &str) -> usize {
+fn utf16_len_words(bytes: &[u8]) -> usize {
     // A valid UTF-8 slice contributes one UTF-16 unit per leading byte
     // (including ASCII), plus one per four-byte scalar. A scalar may
     // straddle two words: only its leading byte changes these counts.
     const HIGH: u64 = 0x8080_8080_8080_8080;
-    let (words, tail) = text.as_bytes().as_chunks::<8>();
+    let (words, tail) = bytes.as_chunks::<8>();
     let whole = words.iter().fold(0, |units, word| {
         let w = u64::from_ne_bytes(*word);
         let pairs = w & (w << 1);
@@ -67,6 +91,56 @@ fn utf16_len_words(text: &str) -> usize {
     whole + tail.iter().map(|&b| {
         usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0)
     }).sum::<usize>()
+}
+
+// Reporting the current byte selection to InputConnection need not count
+// every UTF-8 leader again after a short non-ASCII header in a large paste.
+// Small reports and UTF-16-to-byte edit conversion keep their old paths.
+fn utf16_report_len(text: &str) -> usize {
+    if text.len() >= 8 * 1024 {
+        return utf16_report_long_len(text);
+    }
+    utf16_len(text)
+}
+
+#[inline(never)]
+fn utf16_report_long_len(mut text: &str) -> usize {
+    const BLOCK: usize = 2 * 1024;
+    let mut units = 0;
+    while text.len() >= BLOCK {
+        let (block, remaining) = text.split_at(text.floor_char_boundary(BLOCK));
+        units += if block.is_ascii() {
+            block.len()
+        } else {
+            utf16_len_batches(block.as_bytes())
+        };
+        text = remaining;
+    }
+    units + utf16_len(text)
+}
+
+#[inline(never)]
+fn utf16_len_batches(bytes: &[u8]) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const BYTE_SUM: u64 = 0x0101_0101_0101_0101;
+    let (chunks, tail) = bytes.as_chunks::<64>();
+    let mut units = 0;
+    for chunk in chunks {
+        let (words, _) = chunk.as_chunks::<8>();
+        let mut lanes = 0;
+        for word in words {
+            let w = u64::from_ne_bytes(*word);
+            let pairs = w & (w << 1);
+            let leads = ((!w | pairs) & HIGH) >> 7;
+            let extra = (((pairs >> 1) & (pairs << 1)) & (HIGH >> 1)) >> 6;
+            lanes += leads + extra;
+        }
+        // At most eight words contribute 0, 1 or 2 per byte lane.
+        // Neither a lane nor the horizontal 64-byte sum can carry.
+        units += (lanes.wrapping_mul(BYTE_SUM) >> 56) as usize;
+    }
+    // Byte chunks may split a scalar. Both counters count only its lead.
+    units + utf16_len_words(tail)
 }
 
 const SKIP_UTF8_BYTES: usize = 512;
@@ -209,7 +283,27 @@ fn from_utf16(text: &str, units: Range<usize>, editing: bool) -> Range<usize> {
     if units.start == 0 && units.end >= text.len() {
         return 0..text.len();
     }
+    if text.len() >= 8 * 1024 && units.end >= text.len() {
+        return utf16_tail_bytes(text, units.start, editing);
+    }
     from_utf16_ranges(text, units, editing).0
+}
+
+#[cold]
+#[inline(never)]
+fn utf16_tail_bytes(text: &str, start: usize, editing: bool) -> Range<usize> {
+    let end = text.len();
+    // The requested end is at or past this UTF-8 length, which bounds
+    // the complete UTF-16 length. A byte-only range need not count the
+    // remaining UTF-16 units, including on a stale selection past EOF.
+    if start >= end {
+        return end..end;
+    }
+    // An edit covers the full first scalar; keep a nonempty request
+    // for that rounding rule even though we only need its start.
+    let through = start + usize::from(editing);
+    let (prefix, _) = from_utf16_ranges(text, start..through, editing);
+    prefix.start..end
 }
 
 // Two printable ASCII scalars always have a grapheme break between
@@ -219,12 +313,19 @@ fn plain_grapheme_byte(byte: u8) -> bool {
 }
 
 const LARGE_REPLACEMENT: usize = 16 * 1024;
+const PASTE_PREFIX_BYTES: usize = 4 * 1024;
 
 #[cold]
 #[inline(never)]
 fn overwrite_large_draft(text: &mut String, replacing: &Range<usize>, new: &str) -> bool {
-    if replacing.start != 0 || replacing.end != text.len() {
-        return false;
+    if replacing.end != text.len() {
+        return overwrite_near_complete_draft(text, replacing, new);
+    }
+    if replacing.start != 0 {
+        // Splice need not stage an iterator when there is no suffix to move.
+        text.truncate(replacing.start);
+        text.push_str(new);
+        return true;
     }
     let old = text.capacity();
     if new.len() <= old {
@@ -242,6 +343,56 @@ fn overwrite_large_draft(text: &mut String, replacing: &Range<usize>, new: &str)
         text.reserve_exact(capacity);
     }
     text.push_str(new);
+    true
+}
+
+// Large replacements with only a short surviving prefix/suffix can copy
+// those edges once instead of driving a byte-by-byte splice. Stack use is
+// bounded and ordinary edits still go through the regular replacement.
+#[cold]
+#[inline(never)]
+fn overwrite_near_complete_draft(text: &mut String, replacing: &Range<usize>, new: &str) -> bool {
+    const EDGE_BYTES: usize = 4 * 1024;
+    let prefix = replacing.start;
+    let suffix = &text[replacing.end..];
+    let keep = prefix + suffix.len();
+    if keep > EDGE_BYTES || replacing.len() < LARGE_REPLACEMENT {
+        return false;
+    }
+    let old = text.capacity();
+    let Some(required) = keep.checked_add(new.len()) else { return false };
+    let growth = if required > old {
+        // Preserve the regular geometric capacity and don't discard the
+        // old allocation for an exceptional growth request.
+        let Some(cap) = old.checked_mul(2).filter(|&n| n <= isize::MAX as usize) else {
+            return false;
+        };
+        if old < LARGE_REPLACEMENT || required - old > old / 2 {
+            return false;
+        }
+        cap
+    } else {
+        0
+    };
+
+    let mut saved = [0; EDGE_BYTES];
+    // These are complete UTF-8 slices; their concatenation stays UTF-8.
+    // Only retain the prefix if growing retires its original backing.
+    let saved_prefix = if growth == 0 { 0 } else { prefix };
+    saved[..saved_prefix].copy_from_slice(&text.as_bytes()[..saved_prefix]);
+    let saved_end = saved_prefix + suffix.len();
+    saved[saved_prefix..saved_end].copy_from_slice(suffix.as_bytes());
+    let saved = std::str::from_utf8(&saved[..saved_end]).expect("copied valid draft edges");
+
+    if growth == 0 {
+        text.truncate(prefix);
+    } else {
+        *text = String::new();
+        text.reserve_exact(growth);
+        text.push_str(&saved[..saved_prefix]);
+    }
+    text.push_str(new);
+    text.push_str(&saved[saved_prefix..]);
     true
 }
 
@@ -276,9 +427,9 @@ impl Draft {
             0
         };
         let unicode_at = prefix.min(range.start);
-        let before = unicode_at + utf16_len(&self.text[unicode_at..range.start]);
+        let before = unicode_at + utf16_report_len(&self.text[unicode_at..range.start]);
         let selected_ascii = prefix.saturating_sub(range.start);
-        let selected_unicode = utf16_len(&self.text[prefix.max(range.start)..range.end]);
+        let selected_unicode = utf16_report_len(&self.text[prefix.max(range.start)..range.end]);
         before..before + selected_ascii + selected_unicode
     }
     pub fn edit(
@@ -343,6 +494,22 @@ impl Draft {
                 self.selection = caret..caret;
                 return;
             }
+            // A long, exact-size clipboard replacing a suffix already
+            // owns most of the final draft. Do not grow the old draft
+            // alongside it when only a short prefix needs to survive.
+            let old_capacity = self.text.capacity();
+            if old_capacity >= 512 * 1024
+                && replaced.end == self.text.len()
+                && replaced.start <= PASTE_PREFIX_BYTES
+                && self.text.is_char_boundary(replaced.start)
+                && text.capacity() == text.len()
+                && let Some(total) = replaced.start.checked_add(text.len())
+                && total > old_capacity && total - old_capacity <= old_capacity / 2
+                && let Some(capacity) = old_capacity.checked_mul(2).filter(|&n| n <= isize::MAX as usize)
+            {
+                self.paste_large_tail(text, replaced.start, capacity);
+                return;
+            }
             self.edit(None, &text, false, None);
             return;
         }
@@ -352,6 +519,22 @@ impl Draft {
             self.text = text;
             self.text_revision = self.text_revision.wrapping_add(1);
         }
+        self.marked = None;
+        self.selection = self.text.len()..self.text.len();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn paste_large_tail(&mut self, mut text: String, prefix: usize, capacity: usize) {
+        let mut saved = [0; PASTE_PREFIX_BYTES];
+        saved[..prefix].copy_from_slice(&self.text.as_bytes()[..prefix]);
+        let saved = std::str::from_utf8(&saved[..prefix]).expect("UTF-8 draft prefix");
+        self.text = String::new();
+        // Preserve the same amortized reserve for subsequent edits.
+        text.reserve_exact(capacity - text.len());
+        text.insert_str(0, saved);
+        self.text = text;
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.marked = None;
         self.selection = self.text.len()..self.text.len();
     }
@@ -711,6 +894,16 @@ mod tests {
     }
 
     #[test]
+    fn byte_only_tail_selection_keeps_query_and_edit_rounding_distinct() {
+        let text = "a🐾".to_owned() + &"内容 🧪".repeat(5000);
+        let end = text.len();
+        assert_eq!(from_utf16(&text, 2..end, false), 5..end);
+        assert_eq!(from_utf16(&text, 2..end, true), 1..end);
+        assert_eq!(from_utf16(&text, (end + 1)..end, true), end..end);
+        assert_eq!(from_utf16(&text, usize::MAX..usize::MAX, false), end..end);
+    }
+
+    #[test]
     fn partial_utf8_blocks_keep_surrogate_rounding_and_actual_query_range() {
         let mut draft = Draft::default();
         draft.paste("汉".repeat(408) + "🙂" + &"🍵界".repeat(219));
@@ -882,6 +1075,35 @@ mod tests {
             assert_eq!(pasted.marked, None);
             assert!(pasted.text.ends_with(&old[end..]));
         }
+    }
+
+    #[test]
+    fn large_owned_tail_paste_matches_borrowed_edit_and_its_growth_reserve() {
+        let prefix = "Инструкция 🦀 ";
+        let mut previous = String::with_capacity(768 * 1024);
+        previous.push_str(prefix);
+        previous.push_str(&"o".repeat(650 * 1024));
+        let tail = prefix.len()..previous.len();
+        let clipboard = "x".repeat(1024 * 1024);
+        let mut owned = Draft {
+            text: previous, selection: 0..0, marked: Some(tail.clone()),
+            text_revision: u64::MAX,
+        };
+        let mut reference = Draft {
+            text: String::with_capacity(768 * 1024), selection: tail, marked: None,
+            text_revision: u64::MAX,
+        };
+        reference.text.push_str(&owned.text);
+        reference.edit(None, &clipboard, false, None);
+        owned.paste(clipboard);
+        assert_eq!(owned.text, reference.text);
+        assert_eq!(owned.text.capacity(), reference.text.capacity());
+        assert_eq!(owned.selection, reference.selection);
+        assert_eq!(owned.text_revision(), reference.text_revision());
+        assert_eq!(owned.marked, None);
+        owned.edit(None, "end", false, None);
+        assert!(owned.text.ends_with("end"));
+        assert_eq!(owned.text.capacity(), reference.text.capacity());
     }
 
     #[test]
@@ -1413,5 +1635,121 @@ mod hardware_selection_deletion_tests {
         assert_eq!(draft.text, "👨‍💻e\u{301}z");
         assert_eq!(draft.selection, 0..0);
         assert!(draft.marked.is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn large_partial_ime_edit_matches_string_splice_across_growth_and_edge_limits() {
+    use unicode_segmentation::UnicodeSegmentation;
+    let old_seed = "aЖ🦀文e\u{301} ";
+    let new_seed = "новый 🦀 世界; ";
+    for (n, new_n, l, r) in [
+        (2_048, 1_102, 1, 55),
+        (32_768, 25_000, 12, 17),
+        (32_768, 45_000, 15, 33),
+        (65_536, 80_000, 2_048, 2_048),
+        (65_536, 81_000, 2_051, 2_052),
+        (65_536, 100_000, 26, 52),
+        (65_536, 82_000, 17, 0),
+        (65_536, 22_000, 65_536, 0),
+        (262_144, 21_000, 37, 139),
+        (262_144, 317_000, 56, 93),
+    ] {
+        let mut old = old_seed.repeat(n / old_seed.len());
+        old.extend(std::iter::repeat_n('a', n - old.len()));
+        let mut new = new_seed.repeat(new_n / new_seed.len());
+        new.extend(std::iter::repeat_n('Z', new_n - new.len()));
+        let start = old.floor_char_boundary(l);
+        let end = old.ceil_char_boundary(n - r);
+        let replaced = start..end;
+        let units = old[..start].encode_utf16().count()..old[..end].encode_utf16().count();
+
+        let mut expected = old.clone();
+        expected.replace_range(replaced.clone(), &new);
+        if new.len() < replaced.len() && expected.capacity() >= 64 * 1024
+            && expected.len() <= expected.capacity() / 4
+        {
+            expected.shrink_to(expected.len().saturating_mul(2).max(4096));
+        }
+        let local = new.grapheme_indices(true).nth(3).unwrap().0;
+        let unit = new[..local].encode_utf16().count();
+        for mode in 0..4 {
+            let mut draft = Draft {
+                text: old.clone(), selection: replaced.clone(), ..Draft::default()
+            };
+            if mode == 3 {
+                draft.paste(new.clone());
+                assert_eq!(draft.selection, start + new.len()..start + new.len());
+                assert!(draft.marked.is_none());
+            } else {
+                if mode == 1 {
+                    draft.marked = Some(replaced.clone());
+                    draft.selection = 0..0;
+                }
+                draft.edit((mode == 2).then(|| units.clone()), &new, true, Some(unit..unit));
+                assert_eq!(draft.selection, start + local..start + local);
+                assert_eq!(draft.marked, Some(start..start + new.len()));
+            }
+            assert_eq!(draft.text, expected, "{n} {new_n} {l} {r} {mode}");
+            assert_eq!(draft.text.capacity(), expected.capacity(), "{n} {new_n} {l} {r} {mode}");
+            assert_eq!(draft.text_revision(), 1);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reporting_long_selection_counts_exact_utf16_across_ascii_blocks() {
+    let mut draft = Draft::default();
+    for unicode in ["🦀", "漢", "я", "e\u{301}", "👩\u{200d}🔧"] {
+        for run in [2046, 2047, 2048, 4093, 4096] {
+            draft.text = format!("Пролог\n{}{}\n", "x".repeat(run), unicode).repeat(12);
+            // Include marks on both sides of tile and route boundaries,
+            // with two-, three-, and four-byte UTF-8 scalars nearby.
+            for start in [0, 1, 2, 2047, 2048, 2049, 8191, 8192, 8193, draft.text.len() - 1] {
+                let a = draft.text.floor_char_boundary(start);
+                for end in [a, a + 511, a + 8191, a + 8192, a + 8193, draft.text.len()] {
+                    let b = draft.text.floor_char_boundary(end.min(draft.text.len()));
+                    let expected = draft.text[..a].encode_utf16().count()
+                        ..draft.text[..b].encode_utf16().count();
+                    assert_eq!(draft.utf16(a..b), expected, "{unicode:?} run {run} {a}..{b}");
+                }
+            }
+        }
+    }
+    draft.text = "opened plain text ".repeat(3000) + &"🦀 + λ\u{0301} ".repeat(1800);
+    let split = draft.text.floor_char_boundary(54_001);
+    assert_eq!(
+        draft.utf16(split..draft.text.len()),
+        draft.text[..split].encode_utf16().count()..draft.text.encode_utf16().count(),
+    );
+    draft.text = "Смешанный текст 🧪 原文 ".repeat(1200);
+    let split = draft.text.floor_char_boundary(draft.text.len() / 2);
+    assert_eq!(
+        draft.utf16(split..draft.text.len()),
+        draft.text[..split].encode_utf16().count()..draft.text.encode_utf16().count(),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn utf16_batching_counts_only_scalar_leads_at_word_and_tile_edges() {
+    for prefix in 0..72 {
+        let text = " ".repeat(prefix) + &"Aø漢🐳́👨‍🚀з".repeat(50);
+        for end in [63, 64, 65, 255, 256, 257, 511, 512, 513, text.len()] {
+            let end = end.min(text.len());
+            for start in [0, 1, 3, 7, 8, 63, 64, 65] {
+                let start = start.min(end);
+                // Deliberately allow a slice to begin/end inside a
+                // multibyte scalar. Its units belong to its leading byte.
+                let expected: usize = text.char_indices()
+                    .filter(|(at, _)| (start..end).contains(at))
+                    .map(|(_, c)| c.len_utf16())
+                    .sum();
+                assert_eq!(utf16_len_batches(&text.as_bytes()[start..end]), expected);
+            }
+        }
+        assert_eq!(utf16_len(&text), text.encode_utf16().count());
     }
 }

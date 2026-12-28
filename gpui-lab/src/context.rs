@@ -15,6 +15,16 @@ fn breakdown(sample: &ContextUsage) -> Option<&ContextBreakdown> {
     })
 }
 
+fn same_chart_breakdown(old: &ContextUsage, next: &ContextUsage) -> bool {
+    // Once the old breakdown is admitted, exact equality also proves the
+    // new one meets the same display limits. If the old one was rejected,
+    // only another absent or rejected breakdown can match its projection.
+    match breakdown(old) {
+        Some(value) => next.breakdown.as_ref() == Some(value),
+        None => breakdown(next).is_none(),
+    }
+}
+
 type Chart = (Vec<Part>, f64);
 
 /// Only the currently visible popup keeps a chart. Use the same bounded
@@ -38,7 +48,7 @@ impl ChartMemo {
         if old.used != next.used
             || old.max != next.max
             || old.trigger != next.trigger
-            || breakdown(old) != breakdown(next)
+            || !same_chart_breakdown(old, next)
         {
             self.clear();
         }
@@ -51,6 +61,13 @@ impl ChartMemo {
 
 pub(crate) fn parts(sample: &ContextUsage) -> Option<Chart> {
     let breakdown = breakdown(sample);
+    if sample.used != 0
+        && let Some(data) = breakdown
+        && data.categories.len() >= 16
+        && data.categories[..16].iter().filter(|c| c.tokens == 0).nth(7).is_some()
+    {
+        return sparse_parts(sample, data);
+    }
     // These are local category estimates even for a measured total. Desktop
     // omits the provider origin from the lightweight inline sample as well.
     let categories = breakdown
@@ -60,6 +77,24 @@ pub(crate) fn parts(sample: &ContextUsage) -> Option<Chart> {
     chart(
         sample.used.into(),
         breakdown.is_none_or(|data| data.estimated),
+        sample.max.filter(|&n| n > 0).map(i64::from),
+        sample.trigger.map(i64::from),
+        categories,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn sparse_parts(sample: &ContextUsage, data: &ContextBreakdown) -> Option<Chart> {
+    // Sample admission still covers every category. At this point the
+    // chart itself would discard zero-token entries, so skip cloning
+    // their labels in a sample already proved to have many of them.
+    let categories = data.categories.iter()
+        .filter(|c| c.tokens != 0)
+        .map(|c| (c.name.clone(), f64::from(c.tokens), true));
+    chart(
+        sample.used.into(),
+        data.estimated,
         sample.max.filter(|&n| n > 0).map(i64::from),
         sample.trigger.map(i64::from),
         categories,
@@ -125,6 +160,40 @@ mod tests {
     }
 
     #[test]
+    fn sparse_chart_keeps_display_order_estimates_and_bound_checks() {
+        let mut sample = serde_json::from_str::<State>(include_str!("preview.json"))
+            .unwrap()
+            .context
+            .unwrap();
+        let categories = &mut sample.breakdown.as_mut().unwrap().categories;
+        categories.extend((0..22).map(|i| crate::wire::ContextCategory {
+            name: format!("disabled_category_{i}"),
+            tokens: 0,
+        }));
+        categories.push(crate::wire::ContextCategory {
+            name: "user_memory".into(),
+            tokens: 757,
+        });
+        let project = |result: Option<Chart>| {
+            let (segments, basis) = result.unwrap();
+            (basis.to_bits(), segments.into_iter().map(|part| {
+                (part.label, part.color, part.value.to_bits(), part.estimated, part.cells)
+            }).collect::<Vec<_>>())
+        };
+        let expected = |sample: &ContextUsage, data: Option<&ContextBreakdown>| chart(
+            sample.used.into(),
+            data.is_none_or(|value| value.estimated),
+            sample.max.filter(|&n| n > 0).map(i64::from),
+            sample.trigger.map(i64::from),
+            data.into_iter().flat_map(|value| value.categories.iter())
+                .map(|c| (c.name.clone(), f64::from(c.tokens), true)),
+        );
+        assert_eq!(project(parts(&sample)), project(expected(&sample, sample.breakdown.as_ref())));
+        sample.breakdown.as_mut().unwrap().categories[5].name = "X".repeat(257);
+        assert_eq!(project(parts(&sample)), project(expected(&sample, None)));
+    }
+
+    #[test]
     fn legacy_and_unknown_windows_never_invent_categories_or_capacity() {
         let mut sample: ContextUsage =
             serde_json::from_str(r#"{"used":60,"max":100,"trigger":90}"#).unwrap();
@@ -140,6 +209,31 @@ mod tests {
         assert_eq!(chart[0].cells, CELLS);
         sample.used = 0;
         assert!(parts(&sample).is_none());
+    }
+
+    #[test]
+    fn wide_breakdown_comparison_keeps_the_same_admitted_view() {
+        let categories = (0..64)
+            .map(|i| crate::wire::ContextCategory { name: format!("category_{i}"), tokens: i })
+            .collect();
+        let mut a = ContextUsage {
+            used: 1000,
+            max: Some(2000),
+            trigger: None,
+            breakdown: Some(ContextBreakdown { estimated: false, categories }),
+        };
+        let mut b = a.clone();
+        assert!(same_chart_breakdown(&a, &b));
+        b.breakdown.as_mut().unwrap().categories[63].tokens += 1;
+        assert!(!same_chart_breakdown(&a, &b));
+        a.breakdown.as_mut().unwrap().categories[40].name = "a".repeat(257);
+        assert!(!same_chart_breakdown(&a, &b));
+        b.breakdown.as_mut().unwrap().categories[10].name = "b".repeat(257);
+        assert!(same_chart_breakdown(&a, &b));
+        assert!(same_chart_breakdown(&b, &a));
+        a.breakdown = None;
+        assert!(same_chart_breakdown(&a, &b));
+        assert!(same_chart_breakdown(&b, &a));
     }
 
     #[test]

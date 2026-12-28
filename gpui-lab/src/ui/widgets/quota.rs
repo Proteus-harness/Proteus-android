@@ -26,6 +26,27 @@ pub(super) fn face(chat: &Chat, scale: f32) -> Div {
     div().child(icon("gauge", 16. * scale, color))
 }
 
+#[inline(never)]
+fn quota_heading_meta(plan: Option<&str>, time: Option<&str>) -> Option<String> {
+    const PREFIX: &str = "· ";
+    const SEP: &str = " · ";
+    // Two present values retain the separator even if one is empty.
+    let (first, second) = match (plan, time) {
+        (Some(plan), Some(time)) => (plan, Some(time)),
+        (Some(value), None) | (None, Some(value)) if !value.is_empty() => (value, None),
+        _ => return None,
+    };
+    let extra = second.map_or(0, |text| SEP.len() + text.len());
+    let mut text = String::with_capacity(PREFIX.len() + first.len() + extra);
+    text.push_str(PREFIX);
+    text.push_str(first);
+    if let Some(second) = second {
+        text.push_str(SEP);
+        text.push_str(second);
+    }
+    Some(text)
+}
+
 pub(super) fn popup(chat: &Chat) -> Div {
     let mut body = col().p_1().gap_2().min_w_0();
     let Some(q) = &chat.thread.tail.quota else {
@@ -48,14 +69,8 @@ pub(super) fn popup(chat: &Chat) -> Div {
             };
             t.format(fmt).to_string()
         });
-    let meta = q
-        .plan
-        .iter()
-        .chain(time.iter().filter(|_| !chat.demo))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let heading = |title: String, first| {
+    let mut meta = quota_heading_meta(q.plan.as_deref(), time.as_deref().filter(|_| !chat.demo));
+    let mut heading = |title: String, first| {
         row()
             .flex_none()
             .gap_2()
@@ -65,8 +80,8 @@ pub(super) fn popup(chat: &Chat) -> Div {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
-            .when(first && !meta.is_empty(), |r| {
-                r.child(small().child(format!("· {meta}")))
+            .when_some(if first { meta.take() } else { None }, |r, meta| {
+                r.child(small().child(meta))
             })
     };
     if q.buckets.is_empty() {

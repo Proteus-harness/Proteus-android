@@ -470,11 +470,15 @@ impl Chat {
             return body.child(row().min_h(px(36.)).justify_center().child(motion::spinner(14., QUIET)));
         }
         if let Some(f) = model {
-            let name = f
-                .options
-                .iter()
-                .find(|item| item.value == self.thread.selected(f))
-                .map_or("Модель", |v| v.name.as_str());
+            let name = if f.options.is_empty() {
+                "Модель"
+            } else {
+                let selected = self.thread.selected(f);
+                f.options
+                    .iter()
+                    .find(|item| item.value == selected)
+                    .map_or("Модель", |v| v.name.as_str())
+            };
             let (entry, title) = labeled_line("choose-model", name);
             body = body.child(
                 entry.min_h(px(36.))
@@ -498,10 +502,8 @@ impl Chat {
                 .is_some_and(|(id, _)| id == "model")
         }) {
             let selected = self.scrub(Control::Effort).or_else(|| {
-                field
-                    .options
-                    .iter()
-                    .position(|o| o.value == self.thread.selected(field))
+                let value = self.thread.selected(field);
+                field.options.iter().position(|o| o.value == value)
             });
             let label = selected
                 .and_then(|n| field.options.get(n))

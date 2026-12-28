@@ -98,6 +98,7 @@ fn replace_virtual_rows(
 
     let activity = thread.thinking();
     let earlier = thread.has_earlier_row();
+    let mut project_boundary = stable;
     let before_activity = if had_activity {
         // The status row is normally just before the live queue (or at
         // the end). Search backwards and never skip across it: its new
@@ -109,9 +110,16 @@ fn replace_virtual_rows(
             .rposition(|row| matches!(row, Row::Activity))
             .map_or(0, |index| start + index)
     } else if activity && thread.activity_may_precede(stable) {
-        // Preserve the archived projection if a new activity row cannot
-        // precede its stable boundary. Otherwise find the first queue anew.
-        0
+        // Find the first queue anew, but a new activity row cannot move
+        // ahead of the first possible queued item in the unchanged archive.
+        // For a short prefix the full rebuild remains the cheaper path.
+        let possible = thread.activity_not_before();
+        if possible >= 512 {
+            project_boundary = possible;
+            items.len()
+        } else {
+            0
+        }
     } else {
         items.len()
     };
@@ -122,16 +130,24 @@ fn replace_virtual_rows(
             let prefix = &items[..before_activity];
             let first = prefix.partition_point(|row| match row {
                 Row::Earlier => true,
-                Row::Message(index) => *index + 1 < stable,
-                Row::Tools(range, _) => range.end < stable,
+                Row::Message(index) => *index + 1 < project_boundary,
+                Row::Tools(range, _) => range.end < project_boundary,
                 Row::Activity => false,
             });
+            // If the old Activity cuts off a fully stable prefix, none of
+            // those earlier rows can acquire a queue marker. Revisit its
+            // last content row just like any other boundary, not raw zero.
+            let first = if had_activity && first == prefix.len() && first >= 512 {
+                first - 1
+            } else {
+                first
+            };
             match prefix.get(first) {
                 Some(Row::Message(raw)) if *raw > 0 => (first, *raw, None),
                 Some(Row::Tools(range, _)) => (
                     if range.start == 0 { 0 } else { first },
                     range.start,
-                    Some(range.end.min(stable)).filter(|&end| end > range.start),
+                    Some(range.end.min(project_boundary)).filter(|&end| end > range.start),
                 ),
                 _ => (0, 0, None),
             }
@@ -168,6 +184,135 @@ fn compact_projection(items: &mut Vec<Row>) {
     // A reset or an anchor rewind can retire most of a long projection.
     if items.capacity() > items.len().saturating_mul(2).max(256) {
         *items = std::mem::take(items).into_boxed_slice().into_vec();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn new_activity_keeps_measured_rows_before_an_archived_queue() {
+    use crate::wire::{HistoryCursor, HistoryPage, Message, Role, State, ToolLayout};
+    use uuid::Uuid;
+
+    for compact in [false, true] {
+        for queue in [0, 512, 530] {
+            let cursor = |before| HistoryCursor {
+                before, text_end: None,
+                watch: Uuid::from_u128(1), epoch: Uuid::from_u128(2),
+            };
+            let row = |i| Message {
+                id: if i == queue { format!("queued-{i}") } else { format!("row-{i}") },
+                text: format!("content {i}"),
+                role: if (510..540).contains(&i) { Role::Tool } else { Role::User },
+                streaming: false, outside_context: false, tool_name: None, tool_status: None,
+                prefix: None, timestamp_ms: None, child: None, turn: None,
+                tool_layout: (510..540).contains(&i).then(|| ToolLayout {
+                    chain: Some("spanning".into()), parent: None, watch: None,
+                    calls: None, lines: None, patch: None,
+                }),
+            };
+            let mut thread = Thread::default();
+            let mut next = State {
+                chat: "chart".into(), messages: (701..741).map(row).collect(),
+                older: Some(cursor(701)), ..State::default()
+            };
+            thread.replace_and_measure(next.clone(), true);
+            for start in (1..701).step_by(100).rev() {
+                assert!(thread.prepend(cursor(start + 100), HistoryPage {
+                    messages: (start..start + 100).map(row).collect(),
+                    older: Some(cursor(start)), clipped: false,
+                }));
+            }
+            let mut old = Vec::new();
+            thread.for_each_display_row_from(0, false, compact, None, |row| old.push(row));
+            // Pretend a tool group's already rendered status is resident.
+            for item in &old {
+                if let Row::Tools(_, status) = item {
+                    status.set(Default::default()).unwrap();
+                }
+            }
+            next.run_id = Some("run".into());
+            let stable = thread.replace_and_measure(next, true).stable_rows;
+            let mut fresh = Vec::new();
+            thread.for_each_display_row_from(0, true, compact, None, |row| fresh.push(row));
+            let expected = fresh.iter().position(|r| matches!(r, Row::Activity)).unwrap();
+            let mut updated = old;
+            assert_eq!(replace_virtual_rows(&thread, &mut updated, stable, false, compact), expected);
+            assert_eq!(updated, fresh);
+            for (i, row) in updated.iter().enumerate() {
+                if let Row::Tools(_, status) = row {
+                    assert_eq!(status.get().is_some(), i < expected);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stable_rows_before_existing_activity_keep_their_group_measurements() {
+    use crate::wire::{HistoryCursor, HistoryPage, Message, Role, State, ToolLayout};
+    use uuid::Uuid;
+
+    for compact in [false, true] {
+        for change in ["unchanged", "earlier queue", "stopped"] {
+            let cursor = |before| HistoryCursor {
+                before, text_end: None,
+                watch: Uuid::from_u128(1), epoch: Uuid::from_u128(2),
+            };
+            let row = |i| Message {
+                id: if i == 786 { format!("queued-{i}") } else { format!("row-{i}") },
+                text: format!("content {i}"),
+                role: if (764..786).contains(&i) { Role::Tool } else { Role::User },
+                streaming: false, outside_context: false, tool_name: None, tool_status: None,
+                prefix: None, timestamp_ms: None, child: None, turn: None,
+                tool_layout: (764..786).contains(&i).then(|| ToolLayout {
+                    chain: Some("before-queue".into()), parent: None, watch: None,
+                    calls: None, lines: None, patch: None,
+                }),
+            };
+            let mut thread = Thread::default();
+            let mut next = State {
+                chat: "archive".into(), messages: (701..801).map(row).collect(),
+                older: Some(cursor(701)), run_id: Some("run".into()), ..State::default()
+            };
+            thread.replace_and_measure(next.clone(), true);
+            for start in (1..701).step_by(100).rev() {
+                assert!(thread.prepend(cursor(start + 100), HistoryPage {
+                    messages: (start..start + 100).map(row).collect(),
+                    older: Some(cursor(start)), clipped: false,
+                }));
+            }
+            let mut old = Vec::new();
+            thread.for_each_display_row_from(0, true, compact, None, |row| old.push(row));
+            for item in &old {
+                if let Row::Tools(_, status) = item {
+                    status.set(Default::default()).unwrap();
+                }
+            }
+            match change {
+                "earlier queue" => next.messages[52].id = "queued-earlier".into(),
+                "stopped" => next.run_id = None,
+                _ => {}
+            }
+            let stable = thread.replace_and_measure(next, true).stable_rows;
+            let mut fresh = Vec::new();
+            thread.for_each_display_row_from(0, thread.thinking(), compact, None, |row| fresh.push(row));
+            let expected = old.iter().zip(&fresh).take_while(|(a, b)| *a == *b && match a {
+                Row::Earlier => true,
+                Row::Message(raw) => *raw < stable,
+                Row::Tools(range, _) => range.end <= stable,
+                Row::Activity => false,
+            }).count();
+            assert!(expected > 512);
+            let mut updated = old;
+            assert_eq!(replace_virtual_rows(&thread, &mut updated, stable, true, compact), expected);
+            assert_eq!(updated, fresh);
+            for (i, row) in updated.iter().enumerate() {
+                if let Row::Tools(_, status) = row {
+                    assert_eq!(status.get().is_some(), i < expected);
+                }
+            }
+        }
     }
 }
 
@@ -1041,7 +1186,10 @@ impl Chat {
                                 let queue = crate::session::queued_text(m);
                                 let mut user = col().items_end().gap_0p5();
                                 let text: SharedString = match queue {
-                                    Some((_, text)) => crate::tool_preview::format::peek_block(text, 8, 1024).into(),
+                                    Some((_, text)) => match queued_preview(text) {
+                                        std::borrow::Cow::Borrowed(preview) => preview.into(),
+                                        std::borrow::Cow::Owned(preview) => preview.into(),
+                                    },
                                     None => m.text.as_str().into(),
                                 };
                                 if !text.is_empty() {
@@ -1692,6 +1840,49 @@ impl Chat {
             })
     }
 }
+/// Size the visible queue preview before copying. Only CRs in a visible
+/// CRLF need removal; all other previews can borrow the original text.
+fn queued_preview(text: &str) -> std::borrow::Cow<'_, str> {
+    const LINES: usize = 8;
+    const BYTES: usize = 1024;
+    let bytes = text.as_bytes();
+    // There can be at most one discarded CR per displayed line. A final
+    // separator at the byte limit does not survive trim_end in either form.
+    let inspect = &bytes[..bytes.len().min(BYTES + LINES)];
+    let mut removed = [0u16; LINES];
+    let mut count = 0;
+    let mut end = text.len();
+    for (line, lf) in memchr::memchr_iter(b'\n', inspect).enumerate() {
+        let cr = lf != 0 && bytes[lf - 1] == b'\r';
+        if lf - count - usize::from(cr) > BYTES {
+            break;
+        }
+        if cr {
+            removed[count] = (lf - 1) as u16;
+            count += 1;
+        }
+        if line + 1 == LINES {
+            end = lf;
+            break;
+        }
+    }
+    let prefix = text[..text.floor_char_boundary(end.min(BYTES + count))].trim_end();
+    let removed = &removed[..count];
+    let count = removed.partition_point(|&at| usize::from(at) < prefix.len());
+    if count == 0 {
+        return std::borrow::Cow::Borrowed(prefix);
+    }
+    let mut output = String::with_capacity(prefix.len() - count);
+    let mut start = 0;
+    for &at in &removed[..count] {
+        let at = usize::from(at);
+        output.push_str(&prefix[start..at]);
+        start = at + 1;
+    }
+    output.push_str(&prefix[start..]);
+    std::borrow::Cow::Owned(output)
+}
+
 fn status_glyph(glyph: &'static str, color: u32) -> AnyElement {
     if glyph == "loader-circle" {
         motion::spinner(14., color).into_any_element()
@@ -1800,6 +1991,22 @@ mod selection_highlight_tests {
                 (12..14, code),
             ]
         );
+    }
+
+    #[test]
+    fn queued_preview_preserves_the_byte_and_line_cut_after_crlf_normalization() {
+        use std::borrow::Cow;
+        for sep in ["\n", "\r\n", "\r", ""] {
+            for lines in [1, 7, 8, 9] {
+                for first in ["x".repeat(1022), "界".repeat(341), "🪶".repeat(253)] {
+                    let text = format!("{first}{sep}{}", format!("я{sep}").repeat(lines));
+                    assert_eq!(queued_preview(&text), crate::tool_preview::format::peek_block(&text, 8, 1024));
+                }
+            }
+        }
+        assert!(matches!(queued_preview("one\r\n"), Cow::Borrowed("one")));
+        assert!(matches!(queued_preview("one\r\ntwo"), Cow::Owned(s) if s == "one\ntwo"));
+        assert!(matches!(queued_preview("one\rtwo"), Cow::Borrowed("one\rtwo")));
     }
 
     #[test]

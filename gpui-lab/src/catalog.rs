@@ -665,6 +665,20 @@ impl SessionSearch {
                     self.narrow_hit_words(chats, search);
                     return true;
                 }
+            } else if chats.len() >= 1024 && groups.len() <= 8 {
+                // Medium-density refinements still have mostly zero bits.
+                // Walk them in drawer order only after proving the runs are
+                // consecutive and cover the whole catalog.
+                let covered = groups.iter().try_fold(0, |end, group| match group {
+                    SessionGroup::Contiguous(range) if range.start == end && range.end >= end => {
+                        Some(range.end)
+                    }
+                    _ => None,
+                });
+                if covered == Some(chats.len()) {
+                    self.narrow_hit_words(chats, search);
+                    return true;
+                }
             }
             // Reuse the previous bitmap rather than retaining another
             // query or an index. Keep the drawer's project order when
@@ -928,6 +942,35 @@ mod session_search_tests {
                 found(&chats, &groups, search.filter(&chats, &groups, "Zebra paper")),
                 found(&chats, &groups, SessionFilter::Fresh(CatalogFilter::new("Zebra paper"))),
             );
+        }
+    }
+
+    #[test]
+    fn moderately_sparse_refinement_keeps_word_and_project_boundaries() {
+        let mut chats = (0..2049).map(card).collect::<Vec<_>>();
+        for (i, chat) in chats.iter_mut().enumerate() {
+            chat.project = uuid::Uuid::from_u128((i / 301 + 1) as u128);
+            chat.title = match (i % 8, i % 3) {
+                (0, 0) => "Zebra paper".into(),
+                (0, _) => "Zebra photo".into(),
+                _ => "Other session".into(),
+            };
+        }
+        chats[63].workspace = "Zebra paper".into();
+        chats[64].workspace = "Zebra photo".into();
+        chats[2048].title = "Zebra paper final".into();
+
+        let mut search = SessionSearch::default();
+        for scattered in [false, true] {
+            if scattered {
+                chats[1500].project = chats[0].project;
+                search.invalidate();
+            }
+            let groups = session_groups(&chats);
+            for query in ["Zebra", "Zebra p", "Zebra pap", "Zebra paper", "Zebra photo", "Zebra"] {
+                let expected = found(&chats, &groups, SessionFilter::Fresh(CatalogFilter::new(query)));
+                assert_eq!(found(&chats, &groups, search.filter(&chats, &groups, query)), expected);
+            }
         }
     }
 

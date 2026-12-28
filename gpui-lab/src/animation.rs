@@ -40,11 +40,20 @@ impl<T: Copy> Layer<T> {
     pub fn frame(&mut self, current: Option<T>, play: bool, now: Instant) -> Option<Frame<T>> {
         let value = current.or(self.mounted)?;
         let open = current.is_some();
-        self.presence.target(open, now);
-        if !play {
-            self.presence.from = destination(open);
-        }
-        let opacity = self.presence.sample(now);
+        let target = destination(open);
+        let opacity = if play {
+            self.presence.target(open, now);
+            self.presence.sample(now)
+        } else {
+            // Snapping cannot use the discarded intermediate opacity.
+            // Still advance the clock anchor only on an open-state change.
+            if self.presence.open != open {
+                self.presence.open = open;
+                self.presence.at = now;
+            }
+            self.presence.from = target;
+            target
+        };
         if !open && opacity == 0. {
             self.mounted = None;
             return None;
@@ -54,7 +63,7 @@ impl<T: Copy> Layer<T> {
             value,
             opacity,
             closing: !open,
-            running: opacity != destination(open),
+            running: opacity != target,
         })
     }
 }
@@ -62,10 +71,11 @@ impl<T: Copy> Layer<T> {
 /// Scroll only through a short measured stretch of the virtual list. Never
 /// walk unloaded rows to estimate the distance to the live tail.
 pub(crate) struct Glide {
-    clock: Tween,
+    started: Instant,
     distance: f32,
     applied: f32,
     gesture: u64,
+    quick: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -81,7 +91,8 @@ impl Glide {
             return None;
         }
         Some(Self {
-            clock: Tween::start_at(if distance < viewport { BASE } else { SLOW }, now),
+            started: now,
+            quick: distance < viewport,
             distance,
             applied: 0.,
             gesture,
@@ -92,10 +103,24 @@ impl Glide {
         if gesture != self.gesture {
             return Step::Cancel;
         }
-        if !play || !self.clock.running(now) {
+        if !play {
             return Step::Finish;
         }
-        let offset = self.distance * ease_enter(self.clock.linear(now));
+        // These are the only two glide durations. Keeping the choice lets
+        // each float conversion be folded while the deadline stays exact.
+        let (duration, seconds) = if self.quick {
+            (BASE, BASE.as_secs_f32())
+        } else {
+            (SLOW, SLOW.as_secs_f32())
+        };
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= duration {
+            return Step::Finish;
+        }
+        // Use the precise Duration for the deadline, then the same rounded
+        // progress as Tween::linear. A float can reach 1 before this deadline.
+        let progress = (elapsed.as_secs_f32() / seconds).min(1.);
+        let offset = self.distance * ease_enter(progress);
         let delta = offset - self.applied;
         self.applied = offset;
         Step::Scroll(delta)
@@ -138,7 +163,8 @@ impl Disclosure {
 
 #[derive(Default)]
 struct DirtyRows {
-    points: [Option<usize>; 8],
+    points: [usize; 8],
+    len: usize,
     suffix: Option<usize>,
 }
 
@@ -148,11 +174,12 @@ impl DirtyRows {
             return;
         }
         if exact {
-            if self.points.contains(&Some(row)) {
+            if self.points[..self.len].contains(&row) {
                 return;
             }
-            if let Some(place) = self.points.iter_mut().find(|place| place.is_none()) {
-                *place = Some(row);
+            if let Some(place) = self.points.get_mut(self.len) {
+                *place = row;
+                self.len += 1;
                 return;
             }
         }
@@ -211,12 +238,12 @@ impl Disclosures {
     }
 
     pub(crate) fn needs_remeasure(&self) -> bool {
-        self.active() || self.settled.suffix.is_some() || self.settled.points.iter().any(Option::is_some)
+        self.active() || self.settled.suffix.is_some() || self.settled.len != 0
     }
 
     pub(crate) fn remove_leading_row(&mut self) {
         self.settled.suffix = self.settled.suffix.map(|row| row.saturating_sub(1));
-        for row in self.settled.points.iter_mut().flatten() {
+        for row in &mut self.settled.points[..self.settled.len] {
             *row = row.saturating_sub(1);
         }
         for entry in self.active.values_mut() {
@@ -230,6 +257,11 @@ impl Disclosures {
     }
 
     pub(crate) fn remeasure(&mut self, stable_prefix: usize, mut point: impl FnMut(usize)) -> usize {
+        // Normal transcript refreshes have no animating or settled point.
+        // Consume a possible suffix directly instead of resetting a plan.
+        if self.active.is_empty() && self.settled.len == 0 {
+            return self.settled.suffix.take().map_or(stable_prefix, |row| row.min(stable_prefix));
+        }
         let mut dirty = std::mem::take(&mut self.settled);
         for entry in self.active.values_mut() {
             // The unchanged prefix certifies exact positions. Once a
@@ -241,8 +273,10 @@ impl Disclosures {
             dirty.record(entry.earliest_row, entry.exact);
         }
         let suffix = dirty.suffix.map_or(stable_prefix, |row| row.min(stable_prefix));
-        for row in dirty.points.into_iter().flatten().filter(|&row| row < suffix) {
-            point(row);
+        for &row in &dirty.points[..dirty.len] {
+            if row < suffix {
+                point(row);
+            }
         }
         suffix
     }
@@ -437,6 +471,24 @@ mod tests {
     }
 
     #[test]
+    fn settled_position_shift_keeps_duplicates_and_consumes_the_floor_once() {
+        let mut d = Disclosures::default();
+        d.settled.record(1, true);
+        d.settled.record(0, true);
+        d.settled.record(19, true);
+        d.settled.record(15, false);
+        d.remove_leading_row();
+        let mut exact = Vec::new();
+        assert_eq!(d.remeasure(100, |row| exact.push(row)), 14);
+        assert_eq!(exact, [0, 0]);
+        assert!(!d.needs_remeasure());
+
+        d.settled.record(7, false);
+        assert_eq!(d.remeasure(10, |_| panic!("only a suffix")), 7);
+        assert_eq!(d.remeasure(10, |_| panic!("floor was already consumed")), 10);
+    }
+
+    #[test]
     fn closing_keeps_only_the_drawing_key_and_a_reopen_reverses() {
         let mut layer = Layer::default();
         let start = Instant::now();
@@ -456,6 +508,37 @@ mod tests {
         assert!(!layer.frame(Some(3), true, now).unwrap().running);
         assert!(layer.frame(None, false, now).is_none());
         assert!(layer.frame(None, true, now + SLOW).is_none());
+    }
+
+    #[test]
+    fn glide_reuses_one_age_without_rounding_the_finish_deadline() {
+        let start = Instant::now();
+        for (distance, viewport, duration) in [(96., 480., BASE), (720., 480., SLOW)] {
+            let clock = Tween::start_at(duration, start);
+            let mut glide = Glide::new(distance, viewport, 7, start).unwrap();
+            let mut applied: f32 = 0.;
+            for at in [
+                start - Duration::from_nanos(1),
+                start,
+                start + Duration::from_nanos(7),
+                start + duration / 3,
+                start + duration - Duration::from_nanos(10),
+                start + duration - Duration::from_nanos(1),
+                start + duration,
+                start + duration + Duration::from_nanos(1),
+            ] {
+                assert_eq!(glide.step(8, true, at), Step::Cancel);
+                assert_eq!(glide.step(7, false, at), Step::Finish);
+                if clock.running(at) {
+                    let offset = distance * ease_enter(clock.linear(at));
+                    let Step::Scroll(delta) = glide.step(7, true, at) else { panic!("early finish") };
+                    assert_eq!(delta.to_bits(), (offset - applied).to_bits());
+                    applied = offset;
+                } else {
+                    assert_eq!(glide.step(7, true, at), Step::Finish);
+                }
+            }
+        }
     }
 
     #[test]

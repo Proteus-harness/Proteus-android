@@ -2,7 +2,7 @@
 //! replies from a previous visit even if the user reopens the same chat.
 use super::*;
 use crate::platform::Pick;
-use crate::session_catalog::{apply_watch_summary, prepare_catalog, refresh_session_cards};
+use crate::session_catalog::{prepare_catalog, refresh_session_cards};
 use crate::remote::{Action, Failure, Frames, Identity, Link, Query, Reply, Ticket};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -29,6 +29,7 @@ impl Drop for Chat {
 
 impl Chat {
     fn replace_session_catalog(&mut self, chats: Vec<crate::wire::Chat>, folders: bool) {
+        self.session_summary_hint.clear();
         // The catalog owns membership and placement. For the selected, ready
         // chat the watch already owns the live title and activity badges.
         let watch = (self.ready && self.active.as_deref() == Some(self.thread.tail.chat.as_str()))
@@ -40,7 +41,7 @@ impl Chat {
             // keeping capacity for a potentially much larger old catalog.
             let mut cards = prepare_catalog(chats);
             if let Some(state) = watch {
-                apply_watch_summary(&mut cards, state, None);
+                self.session_summary_hint.apply(&mut cards, state, None);
             }
             self.sessions = cards;
             (true, true)
@@ -265,6 +266,7 @@ impl Chat {
             return;
         }
         self.stop_link();
+        self.session_summary_hint.clear();
         self.sessions.clear();
         self.session_groups.take();
         self.active = None;
@@ -453,7 +455,7 @@ impl Chat {
                         let (state, failure) = watch.1.take();
                         if let Some(state) = state {
                             let previous = chat.ready.then_some(&chat.thread.tail);
-                            if apply_watch_summary(&mut chat.sessions, &state, previous) {
+                            if chat.session_summary_hint.apply(&mut chat.sessions, &state, previous) {
                                 chat.session_search.get_mut().invalidate();
                             }
                             chat.replace(state, !chat.ready && !resume, w, cx);

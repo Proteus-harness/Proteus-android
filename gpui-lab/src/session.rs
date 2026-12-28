@@ -191,6 +191,17 @@ fn same_settings(current: &[Setting], incoming: &[Setting]) -> bool {
         } = c;
         (group.as_deref(), value, name, description.as_deref())
     }
+    // The effort field can change without touching the large model list
+    // that precedes it. Reject a known header difference before comparing
+    // that list, and keep the complete positional comparison otherwise.
+    if let ([first, second], [next_first, next_second]) = (current, incoming)
+        && first.options.len() >= 128
+        && first.options.len() == next_first.options.len()
+        && (second.id != next_second.id || second.name != next_second.name
+            || second.value != next_second.value || second.options.len() != next_second.options.len())
+    {
+        return false;
+    }
     current.len() == incoming.len()
         && current.iter().zip(incoming).all(|(a, b)| {
             let Setting {
@@ -210,6 +221,17 @@ fn same_settings(current: &[Setting], incoming: &[Setting]) -> bool {
 // handles. A signed zero can also change the rendered turn metric.
 fn same_row(a: &Message, b: &Message) -> bool {
     let tps = |m: &Message| m.turn.as_ref().and_then(|t| t.tps).map(f64::to_bits);
+    // A completed or corrected footer can change without changing the
+    // body. On wide rows, reject those exact metadata differences before
+    // the byte-for-byte text comparison. A metadata match proves nothing
+    // about the text or the other fields.
+    if a.text.len() >= 16 * 1024
+        && (a.timestamp_ms != b.timestamp_ms
+            || a.turn.is_some() != b.turn.is_some()
+            || tps(a) != tps(b))
+    {
+        return false;
+    }
     a == b && tps(a) == tps(b)
 }
 
@@ -275,10 +297,39 @@ fn answer_edge(row: &Message) -> Option<bool> {
 
 #[inline(never)]
 fn assistant_has_answer(text: &str) -> bool {
-    !text.trim_start().is_empty()
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else { return false };
+    if !first.is_whitespace() {
+        return true;
+    }
+    // A visible trailing scalar proves the result without walking a wide
+    // leading whitespace run. Both inspected edges are out of the iterator.
+    if text.len() >= 4096 && chars.next_back().is_some_and(|last| !last.is_whitespace()) {
+        return true;
+    }
+    chars.any(|ch| !ch.is_whitespace())
+}
+
+#[cfg(test)]
+#[test]
+fn wide_assistant_answer_visibility_keeps_unicode_blankness() {
+    let blank = " \r\n\u{85}\u{3000}\x0b".repeat(1_048);
+    assert!(!assistant_has_answer(&blank));
+    for tail in ["x", "🪶", "x ", "x\x0b", "\0"] {
+        assert!(assistant_has_answer(&format!("{blank}{tail}")));
+    }
+    for tail in [" ", "\x0b", "\u{85}", "\u{3000}"] {
+        assert!(!assistant_has_answer(&format!("{blank}{tail}")));
+    }
 }
 
 const MAX_STACK_CHOICES: usize = 256;
+
+#[inline(never)]
+fn different_choice_counts(before: &[Question], after: &[Question]) -> bool {
+    // The caller has already checked the total number of questions.
+    before.iter().zip(after).any(|(a, b)| a.options.len() != b.options.len())
+}
 
 fn first_free_answer(answers: &[String], options: &[Choice]) -> Option<usize> {
     let is_choice = |answer: &str| options.iter().any(|o| o.label == answer);
@@ -365,7 +416,9 @@ impl Thread {
         let tracked = !self.open.is_empty() || !self.details.is_empty()
             || self.pending_detail.is_some() || !self.queued_details.is_empty();
         let view = self.same_history_view(&state);
-        let identical = if measure_rows || tracked {
+        // A moved row cursor revokes display and archive-prefix reuse.
+        // Tracked tool details still need their original equality proof.
+        let identical = if tracked || (measure_rows && self.tail.older == state.older) {
             self.measure_live_prefix(&state, view)
         } else {
             0
@@ -430,7 +483,8 @@ impl Thread {
             }
         }
         // A growing/replaced live suffix cannot inherit fragments of an old
-        // byte range. Unchanged snapshots, including a one-row chat, can.
+        // byte range. A measured first live row already proves text
+        // equality; cursor moves revoke that proof above.
         if keep
             && (prefix.is_some()
                 || self
@@ -440,7 +494,10 @@ impl Thread {
         {
             keep = live
                 .zip(self.rows.get(self.start))
-                .is_some_and(|(a, b)| a.id == b.id && a.prefix == b.prefix && a.text == b.text);
+                .is_some_and(|(a, b)| {
+                    a.id == b.id && a.prefix == b.prefix
+                        && (shared_archive != 0 || a.text == b.text)
+                });
         }
         // A replacement can reuse the cursor while moving a live row back
         // into the archived range. Never splice across an overlapping ID:
@@ -594,15 +651,27 @@ impl Thread {
         // Compare only detail-bearing fields, not unrelated turn metrics,
         // context badges or the position of this row in a sliding window.
         let mut unchanged = HashSet::new();
+        let mut recheck = [0; 8];
+        let mut count = 0;
+        let mut scan_all = reset;
         if !reset {
             for (offset, row) in next.iter().enumerate() {
-                if tool_watch(row).is_none()
-                    || !(self.open.contains(&row.id) || self.details.contains_key(&row.id))
-                {
+                if tool_watch(row).is_none() {
+                    continue;
+                }
+                let open = self.open.contains(&row.id);
+                if !open && !self.details.contains_key(&row.id) {
                     continue;
                 }
                 if offset < identical || self.same_tool_details(row, offset) {
                     unchanged.insert(row.id.as_str());
+                } else if open && !scan_all {
+                    if let Some(slot) = recheck.get_mut(count) {
+                        *slot = offset;
+                        count += 1;
+                    } else {
+                        scan_all = true;
+                    }
                 }
             }
         }
@@ -613,11 +682,20 @@ impl Thread {
         }
         // A missing result alone is NOT a retry signal. On an unchanged
         // snapshot a failed read waits for a new explicit disclosure.
-        for row in next {
+        let mut queue_if_changed = |row: &Message| {
             if let Some(watch) = tool_watch(row)
                 && self.open.contains(&row.id) && !unchanged.contains(row.id.as_str())
             {
                 self.queued_details.push_back((watch, row.id.clone()));
+            }
+        };
+        if scan_all {
+            next.iter().for_each(queue_if_changed);
+        } else {
+            // Recheck against the complete unchanged set. A later row with
+            // that ID may still suppress requeueing, just as in a full scan.
+            for &offset in &recheck[..count] {
+                queue_if_changed(&next[offset]);
             }
         }
     }
@@ -943,6 +1021,15 @@ impl Thread {
         if id != next_id || title != next_title || questions.len() != next_questions.len() {
             return false;
         }
+        // Imported forms can attach many choices to every question. When
+        // the first question is already wide, reject any changed option
+        // count before rereading the earlier labels and descriptions.
+        if questions.len() > 1
+            && questions[0].options.len() >= 32
+            && different_choice_counts(questions, next_questions)
+        {
+            return false;
+        }
         questions.iter().zip(next_questions).all(|(a, b)| {
             fn shape(q: &Question) -> (&str, &str, &str, bool, bool) {
                 let Question { id, header, question, multi_select, is_other, options: _ } = q;
@@ -990,7 +1077,11 @@ impl Thread {
     /// New activity goes before the first queued row, wherever it occurs.
     /// Only the archived prefix is tracked; a larger boundary is not proven.
     pub(crate) fn activity_may_precede(&self, stable: usize) -> bool {
-        stable > self.start || self.first_archived_queue.is_some_and(|row| row < stable)
+        self.activity_not_before() < stable
+    }
+
+    pub(crate) fn activity_not_before(&self) -> usize {
+        self.first_archived_queue.unwrap_or(self.start)
     }
 
     pub fn idle(&self) -> bool {
@@ -1053,17 +1144,66 @@ impl Thread {
         }
     }
 
+    // A resumed view only keeps the bounded live tail. Probe the possible
+    // live disclosure keys rather than hashing thousands of retired keys.
+    // Keep the old path for unusual long labels so scratch stays bounded.
+    #[cold]
+    #[inline(never)]
+    fn retain_disclosures_from_live_keys(&mut self) -> bool {
+        const LABEL_BYTES: usize = 256;
+        let rows = self.rows.iter().filter(|row| matches!(row.role, Role::Tool));
+        if rows.clone().any(|row| row.id.len() > LABEL_BYTES || tool_chain(row).len() > LABEL_BYTES) {
+            return false;
+        }
+        let retired = &mut self.open;
+        let mut kept = HashSet::with_hasher(retired.hasher().clone());
+        let mut take = |key: &str| {
+            if let Some(key) = retired.take(key) {
+                kept.insert(key);
+            }
+        };
+        let mut key = String::new();
+        for row in rows {
+            // A literal ID beginning with a nested-disclosure prefix is
+            // not a raw owner. Its prefixes are still exact valid keys.
+            if disclosure_owner(&row.id).len() == row.id.len() {
+                take(&row.id);
+            }
+            for (prefix, owner) in [
+                ("subject:", row.id.as_str()),
+                ("output:", row.id.as_str()),
+                ("chain:", tool_chain(row)),
+            ] {
+                key.clear();
+                key.push_str(prefix);
+                key.push_str(owner);
+                take(&key);
+            }
+        }
+        kept.shrink_to_fit();
+        *retired = kept;
+        true
+    }
+
     pub fn release_reading(&mut self) -> bool {
         if !self.reading {
             return false;
         }
         // An empty page can enter reading mode without adding archived rows.
         // Only detach the live tail when there is an archive to release.
-        if self.start != 0 {
+        let retired_archive = self.start != 0;
+        if retired_archive {
             self.last_turn_index = self.last_turn_index.and_then(|at| at.checked_sub(self.start));
             self.rows = self.rows.split_off(self.start);
         }
-        self.retain_visible_tool_disclosures();
+        if !retired_archive
+            || self.open.len() < 512
+            || self.rows.len() > 128
+            || self.open.len() < self.rows.len() * 8
+            || !self.retain_disclosures_from_live_keys()
+        {
+            self.retain_visible_tool_disclosures();
+        }
         self.last_archived_turn = None;
         self.archived_answer_edge.set(ArchivedAnswerEdge::Unchecked);
         self.start = 0;
@@ -1339,12 +1479,56 @@ impl Thread {
     pub fn thinking(&self) -> bool {
         self.busy() && self.tail.requests.is_empty() && self.live_answer().is_none()
     }
-    /// Prepending can extend a collapsed chain, replacing its head but not
-    /// the tool the reader had in view.
+    /// Find the reader's row in the current projection or a suffix of it.
+    /// Prepending can change a collapsed chain's visible head without
+    /// changing the matching raw tool.
     pub fn find_row(&self, items: &[Row], id: &str) -> Option<usize> {
+        if items.len() >= 4096 && !matches!(id, "@earlier" | "@activity") {
+            // Small shifts of the reading position can match immediately.
+            const HEAD: usize = 16;
+            let (head, rest) = items.split_at(HEAD);
+            if let Some(index) = self.find_row_in_projection(head, id) {
+                return Some(index);
+            }
+            return self.find_wide_row(rest, id).map(|index| HEAD + index);
+        }
+        self.find_row_in_projection(items, id)
+    }
+
+    /// The current projection (or any of its contiguous suffixes) covers
+    /// one ordered raw range. An ordinary ID can only come from that range,
+    /// regardless of how many synthetic rows or compact groups surround it.
+    #[inline(never)]
+    fn find_wide_row(&self, items: &[Row], id: &str) -> Option<usize> {
+        let start = items.iter().find_map(Row::first_raw)?;
+        let end = items.iter().rev().find_map(|row| match row {
+            Row::Message(raw) => Some(*raw + 1),
+            Row::Tools(range, _) => Some(range.end),
+            Row::Earlier | Row::Activity => None,
+        })?;
+        let key = id.as_bytes();
+        let offset = if let Some((head, tail)) = key.split_last_chunk::<8>() {
+            // Compare a known-width end before invoking a variable-length
+            // comparison. Equal ends still require every byte of the ID.
+            self.rows.range(start..end).position(|row| {
+                let bytes = row.id.as_bytes();
+                bytes.len() == key.len()
+                    && bytes.split_last_chunk::<8>()
+                        .is_some_and(|(other_head, other_tail)| other_tail == tail && other_head == head)
+            })
+        } else {
+            self.rows.range(start..end).position(|row| row.id == id)
+        }?;
+        self.find_projected_row(items, start + offset, id)
+            .or_else(|| self.find_row_in_projection(items, id))
+    }
+
+    fn find_row_in_projection(&self, items: &[Row], id: &str) -> Option<usize> {
         items.iter().position(|row| match row {
             Row::Tools(range, _) => self.rows.range(range.clone()).any(|m| m.id == id),
-            _ => row.key(self) == id,
+            Row::Message(raw) => self.rows[*raw].id == id,
+            Row::Earlier => id == "@earlier",
+            Row::Activity => id == "@activity",
         })
     }
 
@@ -1877,6 +2061,33 @@ mod tests {
     use super::*;
     use uuid::Uuid;
     #[test]
+    fn wide_footer_difference_does_not_certify_any_row_equality() {
+        let mut row = page(500).messages.remove(0);
+        row.role = Role::Assistant;
+        row.text = "текст abc. ".repeat(2400);
+        row.turn = Some(TurnInfo {
+            input_tokens: Some(54),
+            cached_input_tokens: None,
+            output_tokens: Some(18),
+            tps: Some(0.0),
+            model: "test".into(),
+        });
+        assert!(same_row(&row, &row.clone()));
+        let mut changed = row.clone();
+        changed.turn.as_mut().unwrap().tps = Some(-0.0);
+        assert!(!same_row(&row, &changed));
+        changed = row.clone();
+        changed.turn = None;
+        assert!(!same_row(&row, &changed));
+        changed = row.clone();
+        changed.timestamp_ms = Some(row.timestamp_ms.unwrap_or(0).wrapping_add(1));
+        assert!(!same_row(&row, &changed));
+        changed = row.clone();
+        changed.text.push(' ');
+        assert!(!same_row(&row, &changed));
+    }
+
+    #[test]
     fn long_plain_projection_keeps_tools_and_activity_at_the_raw_seams() {
         let mut thread = Thread::default();
         for i in (0..5500).step_by(100) {
@@ -2095,6 +2306,58 @@ mod tests {
         assert_eq!(detail.output.original().len(), 16 * 1024);
         assert!(detail.truncated);
     }
+
+    #[test]
+    fn live_tool_detail_requeue_keeps_order_and_later_unchanged_duplicate_proof() {
+        for case in 0..5 {
+            let mut thread = Thread::default();
+            let mut state = page(201);
+            state.messages.truncate(18);
+            for (i, row) in state.messages.iter_mut().enumerate() {
+                row.tool_layout.as_mut().unwrap().watch = Some(Uuid::from_u128(1000 + i as u128));
+            }
+            thread.replace(state.clone());
+            thread.open.extend(state.messages.iter().map(|row| row.id.clone()));
+
+            let changed: Vec<usize> = match case {
+                0 => {
+                    state.messages[0].outside_context = true;
+                    vec![]
+                }
+                1 => vec![0, 3, 10],
+                2 => (0..11).collect(),
+                3 => vec![17],
+                4 => {
+                    state.older.as_mut().unwrap().epoch = Uuid::from_u128(55);
+                    (0..18).collect()
+                }
+                _ => unreachable!(),
+            };
+            if case != 4 {
+                for &i in &changed {
+                    state.messages[i].text.push_str(" changed output");
+                }
+            }
+            let expected: Vec<_> = changed.iter().map(|&i| {
+                let row = &state.messages[i];
+                (tool_watch(row).unwrap(), row.id.clone())
+            }).collect();
+            if case == 3 {
+                let mut earlier = state.messages[0].clone();
+                earlier.text.push_str(" differs before the unchanged duplicate");
+                state.messages.insert(0, earlier);
+            }
+
+            thread.replace(state);
+            let mut actual = Vec::new();
+            while let Some((watch, row)) = thread.next_tool_detail() {
+                assert!(thread.finish_tool_detail(watch, &row, None));
+                actual.push((watch, row));
+            }
+            assert_eq!(actual, expected, "case {case}");
+        }
+    }
+
 
     #[test]
     fn live_details_are_serial_independent_and_retained_through_each_close() {
@@ -2834,6 +3097,66 @@ mod tests {
     }
 
     #[test]
+    fn retiring_many_disclosures_matches_the_original_key_rules() {
+        for wide in [false, true] {
+            let mut t = Thread { reading: true, start: 2, ..Thread::default() };
+            t.rows.push_back(text("archived-visible", Role::Tool, "old"));
+            t.rows.push_back(text("other-old", Role::Tool, "old"));
+            let long = "界".repeat(if wide { 99 } else { 5 });
+            for (id, chain) in [
+                ("x", Some("shared")),
+                ("subject:x", Some("")),
+                ("output:尾", None),
+                ("chain:other", Some("shared")),
+                ("subject:", Some("subjects")),
+                ("", None),
+                ("tool", Some(long.as_str())),
+            ] {
+                let mut row = text(id, Role::Tool, "body");
+                row.tool_layout = Some(ToolLayout {
+                    chain: chain.map(str::to_owned),
+                    ..Default::default()
+                });
+                t.rows.push_back(row);
+            }
+            let mut assistant = text("non-tool", Role::Assistant, "body");
+            assistant.tool_layout = Some(ToolLayout { chain: Some("non-tool".into()), ..Default::default() });
+            t.rows.push_back(assistant);
+            for n in 0..1024 {
+                t.open.insert(format!("stale-{n:04}"));
+            }
+            for row in &t.rows {
+                for prefix in ["", "subject:", "output:", "chain:"] {
+                    t.open.insert(format!("{prefix}{}", row.id));
+                }
+                t.open.insert(format!("chain:{}", tool_chain(row)));
+            }
+            for id in ["x", "archived-visible"] {
+                t.details.insert(id.into(), ToolDetail {
+                    subject: "same".into(), output: "same".into(), truncated: false,
+                }.into());
+            }
+            let visible = t.rows.range(t.start..).filter(|row| matches!(row.role, Role::Tool));
+            let owners: HashSet<_> = visible.clone().map(|row| row.id.as_str()).collect();
+            let groups: HashSet<_> = visible.map(tool_chain).collect();
+            let expected: HashSet<_> = t.open.iter().filter(|key| {
+                owners.contains(disclosure_owner(key))
+                    || key.strip_prefix("chain:").is_some_and(|id| groups.contains(id))
+            }).cloned().collect();
+            assert!(t.release_reading());
+            assert_eq!(t.open, expected);
+            assert!(t.open.contains("subject:subject:x"));
+            assert!(!t.open.contains("output:尾"));
+            assert!(t.open.contains("subject:output:尾"));
+            assert!(!t.open.contains("chain:non-tool"));
+            assert!(t.details.contains_key("x"));
+            assert!(!t.details.contains_key("archived-visible"));
+            assert_eq!(t.rows.len(), 8);
+        }
+    }
+
+
+    #[test]
     fn returning_to_live_retains_sparse_tool_owners_and_chain_keys() {
         let mut visible = text("visible", Role::Tool, "result");
         visible.tool_layout = Some(ToolLayout {chain: Some("visible-group".into()), ..Default::default()});
@@ -3013,6 +3336,50 @@ mod tests {
             clipped: more.is_some(),
         }
     }
+    #[test]
+    fn live_fragment_reuses_only_the_measured_first_row_at_the_same_cursor() {
+        for case in 0..6 {
+            let mut t = Thread::default();
+            let mut state = page(50);
+            let prefix = HistoryCursor { text_end: Some(32), ..cursor(51) };
+            let source = "Ответ 🦀\n".repeat(4096);
+            let mut answer = text("live-answer", Role::Assistant, &source);
+            answer.prefix = Some(prefix);
+            state.messages = vec![answer, text("newest", Role::Assistant, "old")];
+            t.replace(state.clone());
+            let older = text("live-answer", Role::Assistant, &"a".repeat(32));
+            assert!(t.prepend(prefix, HistoryPage { messages: vec![older], older: None, clipped: false }));
+            assert_eq!(t.start, 1);
+            let archived_key = t.rows.front().unwrap().id.clone();
+            assert_ne!(archived_key, "live-answer");
+
+            // Keep new streaming text and the retained fragment separate.
+            // A position change revokes the previously measured prefix.
+            // Unmeasured updates and metadata-only edits use the original
+            // narrower proof of the fragment itself.
+            state.messages[1].text.push_str(" reply");
+            match case {
+                2 => state.messages[0].outside_context = true,
+                3 => state.older = Some(cursor(49)),
+                4 => state.messages[0].text.push('!'),
+                5 => state.messages[0].prefix = Some(HistoryCursor { text_end: Some(33), ..prefix }),
+                _ => {},
+            }
+            let expected = state.messages.clone();
+            let changed = t.replace_and_measure(state, case != 1 && case != 4);
+            let retained = usize::from(case < 4);
+            assert_eq!(t.start, retained);
+            assert_eq!(t.rows.back().unwrap().text, "old reply");
+            assert!(t.rows.range(t.start..).eq(expected.iter()), "live rows changed in case {case}");
+            if retained == 1 {
+                assert_eq!(t.rows.front().unwrap().id, archived_key);
+                assert_eq!(t.rows.front().unwrap().text, "a".repeat(32));
+            }
+            assert_eq!(changed.stable_rows, if case == 0 { 2 } else { retained });
+        }
+    }
+
+
     #[test]
     fn copying_a_turn_does_not_treat_empty_assistant_rows_as_paragraphs() {
         let mut s = Thread::default();
@@ -3726,5 +4093,198 @@ mod sparse_clipboard_tests {
         thread.rows.push_back(row("footer".into(), "system", ""));
         let end = thread.rows.len() - 1;
         assert_eq!(thread.answer_with_coverage(end), (vec!["🙂"; 12].join("\n\n"), true));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn restoring_wide_projected_suffix_keeps_exact_anchor_order_across_the_ring() {
+    let mut thread = Thread::default();
+    thread.tail.run_id = Some("run".into());
+    thread.clipped = true;
+    thread.rows = VecDeque::with_capacity(8400);
+    let message = |raw: usize| Message {
+        id: match raw {
+            17 | 6322 => "duplicate-model-row".into(),
+            2200 => "@earlier".into(),
+            6330 => "@activity".into(),
+            8340 => "queued-final".into(),
+            _ => format!("turn-{raw:06}-common-ending"),
+        },
+        role: if raw % 13 < 3 { Role::Tool } else { Role::Assistant },
+        text: "sample".into(),
+        streaming: false,
+        outside_context: false,
+        prefix: None,
+        child: None,
+        timestamp_ms: None,
+        tool_name: None,
+        tool_status: None,
+        tool_layout: (raw % 13 < 3).then(|| ToolLayout {
+            chain: Some(format!("tools-{}", raw / 13)),
+            ..Default::default()
+        }),
+        turn: None,
+    };
+    for _ in 4200..8400 {
+        thread.rows.push_back(message(0));
+    }
+    for raw in 0..4200 {
+        thread.rows.push_back(message(raw));
+    }
+    for raw in 4200..8400 {
+        thread.rows.pop_front();
+        thread.rows.push_back(message(raw));
+    }
+    assert_eq!(thread.rows.as_slices().0.len(), 4200);
+    assert_eq!(thread.rows.as_slices().1.len(), 4200);
+
+    for compact in [false, true] {
+        let mut all = Vec::new();
+        thread.for_each_display_row_from(0, true, compact, None, |row| all.push(row));
+        assert!(all.iter().any(|row| matches!(row, Row::Activity)));
+        for count in [all.len(), all.len() - 19, 4103, 4096, 4095, 31, 1, 0] {
+            let items = &all[all.len() - count..];
+            for key in [0, 2, 17, 2199, 2200, 4199, 4200, 4201, 4202, 6322, 6330, 6340, 8340, 8399]
+                .into_iter().map(|raw| thread.rows[raw].id.as_str())
+                .chain(["absent-with-common-ending", "absent", "@earlier", "@activity", ""])
+            {
+                let expected = items.iter().position(|row| match row {
+                    Row::Tools(range, _) => thread.rows.range(range.clone()).any(|row| row.id == key),
+                    _ => row.key(&thread) == key,
+                });
+                assert_eq!(thread.find_row(items, key), expected, "{key}, {count}, {compact}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn moved_history_cursor_retires_only_the_unusable_display_prefix() {
+    let cursor = |epoch: u128, before| HistoryCursor {
+        watch: uuid::Uuid::from_u128(123),
+        epoch: uuid::Uuid::from_u128(epoch),
+        before,
+        text_end: None,
+    };
+    let message = |id: &str, role, text: &str| Message {
+        id: id.into(), role, text: text.into(), streaming: false, outside_context: false,
+        prefix: None, child: None, timestamp_ms: None, tool_name: None, tool_status: None,
+        tool_layout: None, turn: None,
+    };
+    let mut state = State {
+        chat: "same-chat".into(),
+        older: Some(cursor(4, 100)),
+        messages: vec![message("live", Role::Assistant, &"visible 🧪".repeat(10_000))],
+        ..Default::default()
+    };
+    let mut thread = Thread::default();
+    thread.replace(state.clone());
+    assert!(thread.prepend(cursor(4, 100), HistoryPage {
+        messages: vec![message("older", Role::Assistant, "retained previous answer")],
+        older: Some(cursor(4, 99)), clipped: false,
+    }));
+    state.older = Some(cursor(4, 101));
+    let shifted = thread.replace(state.clone());
+    assert_eq!(shifted.stable_rows, 1);
+    assert_eq!(thread.rows[0].id, "older");
+    assert_eq!(thread.previous(), Some(cursor(4, 99)));
+    assert_eq!(thread.replace(state.clone()).stable_rows, 2);
+    state.older = Some(cursor(5, 101));
+    assert_eq!(thread.replace(state.clone()).stable_rows, 0);
+    assert_eq!(thread.retained_history_rows(), 0);
+    assert_eq!(thread.previous(), state.older);
+    assert!(thread.rows.iter().eq(&state.messages));
+
+    let mut tool = message("tool", Role::Tool, "Build");
+    let watch = uuid::Uuid::from_u128(700);
+    tool.tool_layout = Some(ToolLayout { watch: Some(watch), ..Default::default() });
+    state.messages.insert(0, tool);
+    thread.replace(state.clone());
+    thread.open.insert("tool".into());
+    thread.queue_tool_detail(watch, "tool");
+    assert!(thread.next_tool_detail().is_some());
+    assert!(thread.finish_tool_detail(watch, "tool", Some(ToolDetail {
+        subject: "Build".into(), output: "passed".into(), truncated: false,
+    })));
+    state.older = Some(cursor(5, 102));
+    assert_eq!(thread.replace(state.clone()).stable_rows, 0);
+    assert!(thread.tool_detail("tool").is_some());
+    assert!(thread.next_tool_detail().is_none());
+    state.older = Some(cursor(6, 102));
+    assert_eq!(thread.replace(state).stable_rows, 0);
+    assert!(thread.tool_detail("tool").is_none());
+    assert_eq!(thread.next_tool_detail(), Some((watch, "tool".into())));
+}
+
+
+#[cfg(test)]
+mod wide_settings_header_tests {
+    use super::*;
+
+    fn field(id: &str, n: usize) -> Setting {
+        Setting {
+            id: id.into(), name: id.into(), value: "current".into(),
+            options: (0..n).map(|i| SettingChoice {
+                group: (i % 2 == 0).then(|| "provider".into()),
+                value: if i == 0 { "current".into() } else { format!("choice-{i}") },
+                name: format!("option {i}"),
+                description: (i % 3 == 0).then(|| format!("details {i}")),
+            }).collect(),
+        }
+    }
+
+    #[test]
+    fn wide_model_catalog_still_uses_exact_reasoning_and_choice_equality() {
+        let expected = |a: &[Setting], b: &[Setting]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+                a.id == b.id && a.name == b.name && a.value == b.value
+                    && a.options.len() == b.options.len()
+                    && a.options.iter().zip(&b.options).all(|(a, b)| {
+                        a.group == b.group && a.value == b.value
+                            && a.name == b.name && a.description == b.description
+                    })
+            })
+        };
+        for n in [1, 4, 127, 128, 129, 4100] {
+            let old = vec![field("model", n), field("reasoning_effort", 6)];
+            assert!(same_settings(&old, &old.clone()));
+            for i in [0, 1] {
+                for mutate in [
+                    |f: &mut Setting| f.id.push('!'),
+                    |f: &mut Setting| f.name.push('!'),
+                    |f: &mut Setting| f.value.push('!'),
+                    |f: &mut Setting| { f.options.pop(); },
+                    |f: &mut Setting| f.options.push(field("extra", 1).options.remove(0)),
+                    |f: &mut Setting| f.options.last_mut().unwrap().group = Some("new".into()),
+                    |f: &mut Setting| f.options.last_mut().unwrap().description = Some("edited".into()),
+                    |f: &mut Setting| f.options.last_mut().unwrap().value.push('!'),
+                    |f: &mut Setting| f.options.last_mut().unwrap().name.push('!'),
+                ] {
+                    let mut next = old.clone();
+                    mutate(&mut next[i]);
+                    assert_eq!(same_settings(&old, &next), expected(&old, &next));
+                }
+            }
+            let mut reordered = old.clone();
+            reordered.swap(0, 1);
+            assert!(!same_settings(&old, &reordered));
+            assert!(!same_settings(&old, &old[..1]));
+
+            let mut thread = Thread::default();
+            thread.options(old.clone());
+            let revision = thread.options_revision();
+            thread.options(old.clone());
+            assert_eq!(thread.options_revision(), revision);
+
+            let mut next = old.clone();
+            next[1].value = "choice-2".into();
+            thread.deferred = Some(("reasoning_effort".into(), "choice-2".into()));
+            thread.options(next.clone());
+            assert_eq!(thread.options_revision(), revision.wrapping_add(1));
+            assert!(thread.deferred.is_none());
+            assert!(same_settings(&thread.settings, &next));
+        }
     }
 }

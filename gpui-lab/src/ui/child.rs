@@ -23,8 +23,28 @@ fn same_document_rows(current: &VecDeque<Message>, incoming: &[Message]) -> bool
         {
             return false;
         }
+        if incoming.len() >= 32 && len <= 1024 {
+            // A bounded last row can change metadata or an interior byte
+            // without changing its size or suffix. Check it before scanning
+            // the equal middle, but still reject a replaced first row early.
+            return same_document_middle(current, incoming, old, new);
+        }
     }
     current.iter().eq(incoming.iter())
+}
+
+#[inline(never)]
+fn same_document_middle(
+    current: &VecDeque<Message>, incoming: &[Message], old: &Message, new: &Message,
+) -> bool {
+    let mut current = current.iter();
+    let mut incoming = incoming.iter();
+    if current.next() != incoming.next() || old != new {
+        return false;
+    }
+    current.next_back();
+    incoming.next_back();
+    current.eq(incoming)
 }
 
 // The background task also owns the transport handle. Retiring the view
@@ -466,4 +486,39 @@ mod document_row_tests {
             assert!(!same_document_rows(&now, &page));
         }
     }
+    #[test]
+    fn bounded_tail_witness_preserves_the_complete_paged_document_comparison() {
+        for n in [7, 31, 32, 33, 100] {
+            for width in [0, 63, 64, 1023, 1024, 1025, 4096] {
+                let mut now: VecDeque<_> = (0..n).map(sample).collect();
+                now.back_mut().unwrap().text = "p".repeat(width);
+                for _ in 0..n / 2 {
+                    let row = now.pop_front().unwrap();
+                    now.push_back(row);
+                }
+                now.back_mut().unwrap().text = "p".repeat(width);
+                let incoming: Vec<_> = now.iter().cloned().collect();
+                assert!(same_document_rows(&now, &incoming));
+
+                for at in [0, 1, n / 2, n - 2, n - 1] {
+                    for change in [
+                        |m: &mut Message| m.outside_context = true,
+                        |m: &mut Message| m.timestamp_ms = Some(37),
+                        |m: &mut Message| m.tool_status = Some("done".into()),
+                        |m: &mut Message| m.streaming = false,
+                        |m: &mut Message| m.text.insert_str(0, "ℤ"),
+                        |m: &mut Message| {
+                            if m.text.starts_with('p') { m.text.replace_range(..1, "q"); }
+                        },
+                    ] {
+                        let mut page = incoming.clone();
+                        change(&mut page[at]);
+                        assert_eq!(same_document_rows(&now, &page), now.iter().eq(page.iter()));
+                    }
+                }
+                assert!(!same_document_rows(&now, &incoming[..n-1]));
+            }
+        }
+    }
+
 }

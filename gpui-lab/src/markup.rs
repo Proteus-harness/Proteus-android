@@ -486,10 +486,16 @@ impl<T: From<String>> Cache<T> {
 
     pub(crate) fn answer<'a>(&mut self, source: &'a str, streaming: bool) -> AnswerProjection<'a, T> {
         // A closing Markdown marker can follow a long prose prefix. The
-        // same classifier must reject such a final byte, so avoid walking
-        // the prefix before using the original rich/cached path.
-        let tail_markup = source.len() >= 4 * 1024
-            && PLAIN_BYTES[usize::from(source.as_bytes()[source.len() - 1])] == MARKUP;
+        // same classifier must reject any definite markup byte. Probe a
+        // short suffix of wide answers too, without changing the rich path.
+        let tail_markup = source.len() >= 4 * 1024 && {
+            let bytes = source.as_bytes();
+            PLAIN_BYTES[usize::from(bytes[bytes.len() - 1])] == MARKUP
+                || (bytes.len() >= 16 * 1024
+                    && bytes[bytes.len() - 16..bytes.len() - 1]
+                        .iter()
+                        .any(|&byte| PLAIN_BYTES[usize::from(byte)] == MARKUP))
+        };
         if !tail_markup && plain_source(source) {
             // The renderer can build its shared text directly from the
             // message; do not allocate a temporary String and block vector.
@@ -538,7 +544,7 @@ impl<T: From<String>> Cache<T> {
             other => return other,
         };
         let header = size_of::<LiveProjection<T>>() + size_of::<Vec<Block<T>>>() + 2 * size_of::<usize>();
-        if header + source.len() + projection_bytes::<T>(&blocks) > Self::MAX_LIVE_BYTES {
+        if retained_projection_bytes::<T>(&blocks, header + source.len(), Self::MAX_LIVE_BYTES).is_none() {
             return AnswerProjection::Blocks(Projection::Transient(blocks));
         }
         let blocks = Arc::new(exact_vec(blocks.into_iter().map(Block::into_renderable::<T>)));
@@ -560,6 +566,11 @@ impl<T: From<String>> Cache<T> {
 
     fn rich_blocks(&mut self, source: &str, streaming: bool) -> Projection<T> {
         if streaming || source.len() >= Self::MAX_ENTRY_BYTES || source.is_empty() {
+            if (96 * 1024 + 1..=384 * 1024).contains(&source.len())
+                && let Some(paragraphs) = wide_wrapped_prose(source)
+            {
+                return Projection::Transient(paragraphs);
+            }
             return Projection::Transient(parse_blocks(source));
         }
         if let Some(index) = self.finished.iter().position(|entry| entry.source.as_ref() == source) {
@@ -570,10 +581,9 @@ impl<T: From<String>> Cache<T> {
         }
         let parsed = parse_blocks(source);
         let header = size_of::<Vec<Block<T>>>() + 2 * size_of::<usize>();
-        let bytes = projection_bytes::<T>(&parsed) + header + source.len();
-        if bytes > Self::MAX_ENTRY_BYTES {
+        let Some(bytes) = retained_projection_bytes::<T>(&parsed, header + source.len(), Self::MAX_ENTRY_BYTES) else {
             return Projection::Transient(parsed);
-        }
+        };
 
         // Budget backing capacities, not text lengths. Different sizes can
         // use the same total budget without re-parsing a 20–60 KiB answer
@@ -592,6 +602,47 @@ impl<T: From<String>> Cache<T> {
     }
 }
 
+const SHARED_TEXT_HEADER: usize = 2 * size_of::<usize>();
+
+fn retained_projection_bytes<T>(blocks: &[Block], fixed: usize, limit: usize) -> Option<usize> {
+    // Even empty cells are charged for their slots and shared text header.
+    // Reject an already-too-wide standalone table without visiting each cell.
+    // Leave small source previews on the existing estimator.
+    if fixed >= 4 * 1024
+        && let [Block::Table(rows, ..)] = blocks
+        && rows.cells.len() > limit.saturating_sub(fixed) / (size_of::<T>() + SHARED_TEXT_HEADER)
+    {
+        return None;
+    }
+    let bytes = fixed + projection_bytes::<T>(blocks);
+    (bytes <= limit).then_some(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn table_budget_rejects_only_proven_oversize_projections() {
+    for count in [0, 1, 4, 23, 768, 1024, 8192] {
+        let cells = (0..count)
+            .map(|i| if i % 3 == 0 { String::new() } else { "Résumé 🐙".to_owned() })
+            .collect();
+        let table = Block::Table(
+            Table { cells, row_ends: vec![0, count].into_boxed_slice() },
+            vec![AlignKind::None; count.min(8)].into_boxed_slice(),
+            Placement::new(0, "", false),
+        );
+        let blocks = [table];
+        for fixed in [1037, 4095, 4096, 10370] {
+            let exact = fixed + projection_bytes::<Arc<str>>(&blocks);
+            for limit in [0, 32 * 1024, 128 * 1024, exact - 1, exact, exact + 1] {
+                assert_eq!(
+                    retained_projection_bytes::<Arc<str>>(&blocks, fixed, limit),
+                    (exact <= limit).then_some(exact)
+                );
+            }
+        }
+    }
+}
+
 fn projection_bytes<T>(blocks: &[Block]) -> usize {
     fn vector_bytes<T>(v: &Vec<T>) -> usize {
         v.capacity() * size_of::<T>()
@@ -600,7 +651,7 @@ fn projection_bytes<T>(blocks: &[Block]) -> usize {
         // A conservative bound for GPUI's shared heap string, even when a
         // short string is actually inlined. Converted arrays use exact_vec.
         let align = size_of::<usize>();
-        (text.len() + 2 * align).next_multiple_of(align)
+        (text.len() + SHARED_TEXT_HEADER).next_multiple_of(align)
     }
     blocks.len() * size_of::<Block<T>>()
         + blocks.iter().map(|block| match block {
@@ -692,20 +743,64 @@ fn literal_byte(bytes: &[u8], at: usize, byte: u8) -> bool {
 fn long_literal_bytes(bytes: &[u8]) -> bool {
     let (chunks, tail) = bytes.as_chunks::<8>();
     let class = |byte: u8| PLAIN_BYTES[usize::from(byte)];
-    for (n, &[a, b, c, d, e, f, g, h]) in chunks.iter().enumerate() {
+    for (n, chunk) in chunks.iter().enumerate() {
+        let &[a, b, c, d, e, f, g, h] = chunk;
         let flags = class(a) | class(b) | class(c) | class(d)
             | class(e) | class(f) | class(g) | class(h);
         if flags & MARKUP != 0 {
             return false;
         }
-        if flags & CONTEXTUAL != 0
-            && !chunks[n].iter().enumerate().all(|(i, &byte)| literal_byte(bytes, n * 8 + i, byte))
-        {
-            return false;
+        if flags & CONTEXTUAL != 0 {
+            // Do not walk the seven other bytes again just because one
+            // letter might begin www. or an EF byte might be a BOM.
+            let word = u64::from_le_bytes(*chunk);
+            let lower = word | u64::from_le_bytes([0x20; 8]);
+            let mut candidates = possibly_zero_bytes(lower ^ u64::from_le_bytes([b'w'; 8]))
+                | possibly_zero_bytes(word ^ u64::from_le_bytes([0xef; 8]));
+            while candidates != 0 {
+                let i = candidates.trailing_zeros() as usize / 8;
+                if !literal_byte(bytes, n * 8 + i, chunk[i]) {
+                    return false;
+                }
+                candidates &= candidates - 1;
+            }
         }
     }
     let offset = bytes.len() - tail.len();
     tail.iter().enumerate().all(|(i, &byte)| literal_byte(bytes, offset + i, byte))
+}
+
+// A zero byte sets its high bit. Borrow may also set a neighboring byte,
+// so this is only a candidate mask; the exact literal_byte check stays.
+#[inline]
+fn possibly_zero_bytes(word: u64) -> u64 {
+    word.wrapping_sub(u64::from_le_bytes([1; 8])) & !word & u64::from_le_bytes([0x80; 8])
+}
+
+#[cfg(test)]
+#[test]
+fn batched_context_candidates_never_skip_the_scalar_lookahead() {
+    let scalar = |bytes: &[u8]| {
+        bytes.iter().enumerate().all(|(i, &byte)| literal_byte(bytes, i, byte))
+    };
+    for at in 0..40 {
+        for byte in 0..=u8::MAX {
+            let mut bytes = *b"Example words, proof still works each time today.";
+            bytes[at] = byte;
+            assert_eq!(long_literal_bytes(&bytes), scalar(&bytes), "{at} {byte}");
+        }
+        for token in [
+            b"www.".as_slice(), b"wWw.", b"WWW.", b"www!", b"vvw.", b"wwww.",
+            b"\xef\xbb\xbf", b"\xef\xbb\xbe", b"\xee\xef\xbb\xbf", b"wvv[",
+        ] {
+            let mut bytes = *b"Alternative words, visible values remain stable.";
+            bytes[at..at + token.len()].copy_from_slice(token);
+            assert_eq!(long_literal_bytes(&bytes), scalar(&bytes), "{at} {token:?}");
+            for end in at + 1..=at + token.len() {
+                assert_eq!(long_literal_bytes(&bytes[..end]), scalar(&bytes[..end]));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -769,14 +864,19 @@ fn wrapped_plain_paragraphs(source: &str) -> Option<Vec<Block>> {
         return None;
     }
     let source = source.strip_suffix('\n').unwrap_or(source);
-    let (_, last) = source.rsplit_once('\n')?;
+    let (before, last) = source.rsplit_once('\n')?;
     if !plain_source(last) {
         return None;
     }
-    let paragraphs = source.split("\n\n");
-    let mut wrapped = false;
-    let mut count = 0;
-    for paragraph in paragraphs.clone() {
+    // The tail probe already proved this wide line. Validate just the
+    // preceding portion in the original order, retaining the exact soft
+    // break or paragraph boundary for output from the full source.
+    let (check, mut wrapped, mut count) = if last.len() >= 8 * 1024 {
+        before.strip_suffix('\n').map_or((before, true, 0), |head| (head, false, 1))
+    } else {
+        (source, false, 0)
+    };
+    for paragraph in check.split("\n\n") {
         if let Some((first, rest)) = paragraph.split_once('\n') {
             if !plain_source(first) || !rest.split('\n').all(plain_source) {
                 return None;
@@ -791,7 +891,91 @@ fn wrapped_plain_paragraphs(source: &str) -> Option<Vec<Block>> {
         return None;
     }
     let mut out = Vec::with_capacity(count);
-    out.extend(paragraphs.map(literal_paragraph));
+    out.extend(source.split("\n\n").map(literal_paragraph));
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn a_proven_wide_final_line_keeps_the_original_paragraph_boundaries() {
+    let tail = "Вся информация доступна. 🧪 ".repeat(731) + "Готово";
+    for (head, count) in [
+        ("First literal line\n", 1),
+        ("First line\nSecond line\n\n", 2),
+        ("Paragraph\n\nMix\nMore\n", 2),
+        ("Paragraph\n\nMix\nMore\n\n", 3),
+    ] {
+        for suffix in ["", "\n"] {
+            let source = format!("{head}{tail}{suffix}");
+            let expected = source.strip_suffix('\n').unwrap_or(&source).split("\n\n");
+            let rendered = wrapped_plain_paragraphs(&source).unwrap();
+            assert_eq!(rendered.len(), count);
+            for (point, raw) in rendered.iter().zip(expected) {
+                assert!(matches!(point, Block::Paragraph { text, prefix, heading: 0,
+                    quote: false, depth: 0 } if text.value == raw && text.spans.is_empty()
+                    && prefix.is_empty()));
+            }
+        }
+    }
+    for source in [
+        format!("First literal line\n\n{tail}"),
+        format!("First literal line\n\n\n{tail}"),
+        format!("First **rich** line\n{tail}"),
+        format!("Head hard break  \n{tail}"),
+        format!("First literal line\r\n{tail}"),
+        format!("\n{tail}"),
+        format!("First literal line\n{tail}\n\n"),
+    ] {
+        assert!(wrapped_plain_paragraphs(&source).is_none());
+    }
+}
+
+// For a much wider reply, prove each literal line from the end first.
+// Head and tail probes avoid taking a second pass through unrelated large
+// markup. Paragraph boundaries use the same unindented soft-LF subset as
+// wrapped_plain_paragraphs; no new inline or GFM grammar is recognized.
+#[cold]
+#[inline(never)]
+fn wide_wrapped_prose(source: &str) -> Option<Vec<Block>> {
+    const PROBE: usize = 4 * 1024;
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    let bytes = source.as_bytes();
+    // At least one actual soft LF must be near the end. A catalog-like
+    // document with every line in its own paragraph is not this shape.
+    let tail = bytes.len() - PROBE;
+    if !memchr::memrchr_iter(b'\n', &bytes[tail..]).take(16).any(|offset| {
+        let at = tail + offset;
+        bytes[at - 1] != b'\n' && bytes.get(at + 1).is_some_and(|&byte| byte != b'\n')
+    }) {
+        return None;
+    }
+
+    let first = memchr::memchr(b'\n', &bytes[..PROBE])?;
+    if !plain_source(&source[..first]) {
+        return None;
+    }
+
+    let mut paragraphs = 1;
+    let mut inside = false;
+    for line in source.rsplit('\n') {
+        if line.is_empty() {
+            if !inside {
+                return None;
+            }
+            paragraphs += 1;
+            inside = false;
+        } else if plain_source(line) {
+            inside = true;
+        } else {
+            return None;
+        }
+    }
+    if !inside {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(paragraphs);
+    out.extend(source.split("\n\n").map(literal_paragraph));
     Some(out)
 }
 
@@ -1074,6 +1258,69 @@ fn explicit_quote_keeps_paragraph_boundaries_beyond_the_inline_size_plan() {
     }
 }
 
+const fn literal_http_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'%' | b'?' | b'=' | b'#' | b'+')
+}
+
+const LITERAL_HTTP_REJECT: [u8; 256] = {
+    let mut map = [0; 256];
+    let mut i = 0;
+    while i < map.len() {
+        map[i] = !literal_http_byte(i as u8) as u8;
+        i += 1;
+    }
+    map
+};
+
+#[inline]
+fn literal_http_target(target: &str) -> bool {
+    let bytes = target.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && if bytes.len() >= 256 {
+            // Preserve the quick rejection for a mostly unrelated URL.
+            bytes[..16].iter().all(|&byte| LITERAL_HTTP_REJECT[usize::from(byte)] == 0)
+                && wide_literal_http_bytes(&bytes[16..])
+        } else {
+            bytes.iter().all(|&byte| LITERAL_HTTP_REJECT[usize::from(byte)] == 0)
+        }
+}
+
+#[cold]
+#[inline(never)]
+fn wide_literal_http_bytes(bytes: &[u8]) -> bool {
+    // The same exact byte set, with one rejection test per eight bytes.
+    // This covers opaque long paths/parameters without changing grammar.
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let reject = |byte: u8| LITERAL_HTTP_REJECT[usize::from(byte)];
+    for &[a, b, c, d, e, f, g, h] in chunks {
+        if reject(a) | reject(b) | reject(c) | reject(d)
+            | reject(e) | reject(f) | reject(g) | reject(h) != 0
+        {
+            return false;
+        }
+    }
+    tail.iter().all(|&byte| LITERAL_HTTP_REJECT[usize::from(byte)] == 0)
+}
+
+#[cfg(test)]
+#[test]
+fn long_literal_http_targets_keep_exact_byte_admission() {
+    for bad in 0..=u8::MAX {
+        for index in [0, 15, 16, 23, 24, 255, 256, 262] {
+            let mut bytes = vec![b'a'; 263];
+            bytes[index] = bad;
+            let old = bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes.iter().copied().all(|byte| byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'%' | b'?' | b'=' | b'#' | b'+'));
+            let seen = bytes[0].is_ascii_alphanumeric()
+                && bytes[..16].iter().copied().all(literal_http_byte)
+                && wide_literal_http_bytes(&bytes[16..]);
+            assert_eq!(old, seen, "byte {bad}, index {index}");
+        }
+    }
+}
+
 // Explicit HTTP autolinks already contain their visible link text. One
 // per LF-separated paragraph with proven literal surrounding text needs
 // neither a Markdown tree nor a stored destination in the Android view.
@@ -1088,9 +1335,7 @@ fn proved_explicit_link(paragraph: &str) -> bool {
     let Some(target) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
         return false;
     };
-    target.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && target.bytes().all(|byte| byte.is_ascii_alphanumeric()
-            || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'%' | b'?' | b'=' | b'#' | b'+'))
+    literal_http_target(target)
         && (before.is_empty() || before.strip_suffix(' ').is_some_and(plain_source))
         && (after.is_empty() || after.strip_prefix(' ').is_some_and(plain_source))
 }
@@ -1173,9 +1418,7 @@ fn named_http_link_paragraphs(source: &str) -> Option<Vec<Block>> {
             return false;
         };
         plain_source(label)
-            && target.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            && target.bytes().all(|byte| byte.is_ascii_alphanumeric()
-                || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'%' | b'?' | b'=' | b'#' | b'+'))
+            && literal_http_target(target)
             && (before.is_empty() || before.strip_suffix(' ').is_some_and(plain_source))
             && (after.is_empty() || after.strip_prefix(' ').is_some_and(plain_source))
     };
@@ -1452,6 +1695,68 @@ fn sparse_rich_table(prefix: &str, body: &str, rows: usize, columns: usize) -> O
     ))
 }
 
+// The row shape check only needs the non-escaped separators and the
+// presence of an ASCII control. Keep the same proof in word-sized lanes.
+#[cold]
+#[inline(never)]
+fn wide_table_columns(bytes: &[u8]) -> Option<usize> {
+    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+    const LOW: u64 = u64::from_ne_bytes([0x7f; 8]);
+    const SLASH: u64 = u64::from_ne_bytes([b'\\'; 8]);
+    const PIPE: u64 = u64::from_ne_bytes([b'|'; 8]);
+    const SUM: u64 = u64::from_ne_bytes([1; 8]);
+    let (chunks, tail) = bytes.as_chunks::<64>();
+    let mut cols = 1;
+    for chunk in chunks {
+        let (words, _) = chunk.as_chunks::<8>();
+        let mut lanes = 0;
+        for word in words {
+            let w = u64::from_ne_bytes(*word);
+            // A byte below 0x20 has no bit to shift into its high bit.
+            if (w | (w << 1) | (w << 2)) & HIGH != HIGH
+                || possibly_zero_bytes(w ^ LOW) != 0
+                || possibly_zero_bytes(w ^ SLASH) != 0
+            {
+                return None;
+            }
+            // Count exactly: unlike the presence test, a neighboring
+            // lane cannot borrow and be mistaken for another pipe.
+            let x = w ^ PIPE;
+            let exact = !(x | ((x & LOW).wrapping_add(LOW))) & HIGH;
+            lanes += exact >> 7;
+        }
+        cols += (lanes.wrapping_mul(SUM) >> 56) as usize;
+    }
+    for &b in tail {
+        if b == b'\\' || b.is_ascii_control() {
+            return None;
+        }
+        cols += usize::from(b == b'|');
+    }
+    Some(cols)
+}
+
+#[cfg(test)]
+#[test]
+fn batched_table_columns_preserve_every_delimiter_and_ascii_rejection() {
+    let mut bytes = [b'x'; 257];
+    for i in (3..bytes.len()).step_by(7) {
+        bytes[i] = b'|';
+    }
+    for byte in 0..=u8::MAX {
+        for at in [0, 1, 7, 8, 30, 62, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256] {
+            let prior = std::mem::replace(&mut bytes[at], byte);
+            let expected = if bytes.iter().any(|&b| b == b'\\' || b.is_ascii_control()) {
+                None
+            } else {
+                Some(1 + bytes.iter().filter(|&&b| b == b'|').count())
+            };
+            assert_eq!(wide_table_columns(&bytes), expected, "{at}: {byte:#04x}");
+            bytes[at] = prior;
+        }
+    }
+}
+
 // A standalone, rectangular GFM table has independent body rows. Parse
 // bounded batches with the same header and alignment; only the packed output
 // survives a batch. A mixed document, ragged rows or escapes need the full
@@ -1472,6 +1777,9 @@ fn batched_table(source: &str) -> Option<Block> {
         let line = line.strip_prefix('|')?.strip_suffix('|')?;
         if line.len() > ROW_BYTES {
             return None;
+        }
+        if line.len() >= 128 {
+            return wide_table_columns(line.as_bytes());
         }
         let mut cols = 1;
         for b in line.bytes() {
@@ -1731,6 +2039,8 @@ fn compact_large_fence(source: &str) -> Option<Node> {
     if !(MIN_BODY..=MAX_MULTIPLE).contains(&source.len()) {
         return if (MAX_MULTIPLE + 1..=256 * 1024).contains(&source.len()) {
             compact_wide_single_fence(source)
+        } else if (256 * 1024 + 1..=1024 * 1024).contains(&source.len()) {
+            compact_completed_root_fences(source)
         } else {
             None
         };
@@ -1754,13 +2064,53 @@ fn compact_large_fence(source: &str) -> Option<Node> {
 fn compact_wide_single_fence(source: &str) -> Option<Node> {
     let fence = scan_fence(source, 0)?;
     if source.len() - fence.end > FENCE_CONTEXT {
-        return None;
+        // The original single-fence probe already found the first body.
+        // Brief root separators can use the exact bounded outline path
+        // without tokenizing a very large second code body.
+        return if fence.end - fence.start >= 16 * 1024 && completed_root_shape(source) {
+            compact_fence_sections(source, fence)
+        } else {
+            None
+        };
     }
     let context_ok = |part: &str| memchr::memchr3(0, b'\r', b'<', part.as_bytes()).is_none();
     if !context_ok(&source[..fence.start]) || !context_ok(&source[fence.end..]) {
         return None;
     }
     parse_fence_outline(source, std::slice::from_ref(&fence))
+}
+
+// A bounded edge probe only chooses whether to try the outline. The
+// body scanner and GFM still verify every proposed code block, including
+// fence lengths, indentation, stopped bodies and surrounding markup.
+fn completed_root_shape(source: &str) -> bool {
+    if !source.starts_with("```") && !source.starts_with("~~~") {
+        return false;
+    }
+    let text = source.strip_suffix('\n').unwrap_or(source);
+    let tail = text.ceil_char_boundary(text.len().saturating_sub(128));
+    let Some((_, last)) = text[tail..].rsplit_once('\n') else {
+        return false;
+    };
+    let delimiter = last.trim_matches([' ', '\t']).as_bytes();
+    delimiter.len() >= 3
+        && matches!(delimiter.first(), Some(b'`' | b'~'))
+        && delimiter.iter().all(|&b| b == delimiter[0])
+}
+
+#[cold]
+#[inline(never)]
+fn compact_completed_root_fences(source: &str) -> Option<Node> {
+    if !completed_root_shape(source) {
+        return None;
+    }
+    let first = scan_fence(source, 0)?;
+    if first.end - first.start < 16 * 1024 || first.after == first.end {
+        return None;
+    }
+    // This is the same bounded outline/verification, not a larger grammar
+    // approximation. It only saves tokens for the proven literal bodies.
+    compact_fence_sections(source, first)
 }
 
 // A Windows fence still owns literal code bytes. Keep this path separate
@@ -2962,6 +3312,25 @@ mod tests {
     }
 
     #[test]
+    fn wide_markup_before_a_literal_end_keeps_exact_parsing_and_cache_behavior() {
+        let prefix = "The left lane is open and the right gate is still closed. ".repeat(420);
+        for tail in ["`code` follows.", "**bold** yes.", " тень да.", " www.example.org yes.", " plain suffix."] {
+            let source = format!("{prefix}{tail}");
+            let mut cache = Cache::default();
+            if plain_source(&source) {
+                assert!(matches!(cache.answer(&source, false), AnswerProjection::Plain(s) if s == source));
+                assert!(cache.finished.is_empty());
+                continue;
+            }
+            let expected = format!("{:?}", parse_blocks(&source));
+            let first = retained(cache.blocks(&source, false));
+            assert_eq!(format!("{first:?}"), expected);
+            assert_eq!(format!("{:?}", cache.blocks(&source, true)), expected);
+            assert!(Arc::ptr_eq(&first, &retained(cache.blocks(&source, false))));
+        }
+    }
+
+    #[test]
     fn repaint_cache_reuses_finished_projection_without_retaining_streams() {
         let mut cache = Cache::default();
         let source = "**Стабильный** ответ `Rust` 🦀";
@@ -3453,3 +3822,91 @@ fn long_literal_batches_preserve_scalar_lookahead_at_every_seam() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn completed_wide_root_fences_preserve_the_full_gfm_projection() {
+    fn full(source: &str) -> Vec<Block> {
+        let Node::Root(root) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let mut out = Vec::new();
+        collect_children(&mut out, root.children, 0, "", false);
+        out
+    }
+    let first = "  let field = process(root, payload); // Заметка 🧪\n    ``` not a closure\n".repeat(3100);
+    let second = "  const file = scan(options, value);\n \\ visible literal line\n".repeat(2900);
+    let mid = format!("````rs title\n{}    ```\n  ````\n\n## Other file\n\n~~~ts\n{}~~~ \t", &first[..first.floor_char_boundary(first.len() / 4)], second);
+    assert!((96 * 1024 + 1..=256 * 1024).contains(&mid.len()));
+    assert!(compact_large_fence(&mid).is_some());
+    assert_eq!(format!("{:?}", parse_blocks(&mid)), format!("{:?}", full(&mid)));
+
+    let source = format!("````rust title\n{first}```\n  ````\n\n# Other file\n\n~~~~js\n{second}  ~~~~ \t\n");
+    assert!((256 * 1024 + 1..=1024 * 1024).contains(&source.len()));
+    assert!(compact_large_fence(&source).is_some());
+    assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{:?}", full(&source)));
+
+    let single = format!("~~~txt\n{first}{second}  ~~~~\n");
+    assert!(compact_large_fence(&single).is_some());
+    assert_eq!(format!("{:?}", parse_blocks(&single)), format!("{:?}", full(&single)));
+
+    for rejected in [
+        format!("<script>\n{source}</script>"),
+        format!("````rust\n{first}{second}"),
+        source.replacen("let field", "let\rfield", 1),
+        format!("{source}\n"),
+        format!("```x`\n{first}{second}```\n"),
+    ] {
+        assert!(compact_large_fence(&rejected).is_none());
+        assert_eq!(format!("{:?}", parse_blocks(&rejected)), format!("{:?}", full(&rejected)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn very_wide_soft_wrapped_prose_matches_exact_gfm_blocks() {
+    fn full(source: &str) -> Vec<Block> {
+        let Node::Root(root) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { panic!() };
+        let mut out = Vec::new();
+        collect_children(&mut out, root.children, 0, "", false);
+        out
+    }
+    let paragraph = "The visible report retains the original sentence.\nПроверенный результат остался в истории. 🧪\n確認した行をそのまま表示します。";
+    let body = format!("{paragraph}\n\n").repeat(1320);
+    let doc = body.strip_suffix("\n\n").unwrap();
+    assert!((96 * 1024 + 1..=384 * 1024).contains(&doc.len()));
+    let last_lf = format!("{doc}\n");
+    let single = format!("{paragraph}\n").repeat(1440);
+    for valid in [doc, last_lf.as_str(), single.as_str()] {
+        let fast = wide_wrapped_prose(valid).expect("proved literal soft wraps");
+        let reference = format!("{:?}", full(valid));
+        assert_eq!(format!("{fast:?}"), reference);
+        let mut cache = Cache::<String>::default();
+        let AnswerProjection::Blocks(Projection::Transient(layout)) = cache.answer(valid, true) else {
+            panic!("expected transient paragraphs");
+        };
+        assert_eq!(format!("{layout:?}"), reference);
+    }
+
+    let unwrapped = "Regular old paragraphs stay on the existing path.\n\n".repeat(2500);
+    for rejected in [
+        unwrapped,
+        format!("{doc}\n\n"),
+        format!("{doc}\n\nSee **new markup**."),
+        format!("{doc}  \nA hard break."),
+        format!("> Quoted intro\n\n{doc}"),
+        doc.replacen("retains", "retains\r", 1),
+        format!("{doc}\nsee www.example.invalid"),
+        format!("{doc}\n   indented"),
+    ] {
+        assert!(wide_wrapped_prose(&rejected).is_none());
+        assert_eq!(format!("{:?}", parse_blocks(&rejected)), format!("{:?}", full(&rejected)));
+    }
+}
+
+// Keep the lane filter in sync if the literal classifier gains a contextual byte.
+const _: () = {
+    let mut i = 0;
+    while i < PLAIN_BYTES.len() {
+        assert!((PLAIN_BYTES[i] == CONTEXTUAL) == matches!(i as u8, b'w' | b'W' | 0xef));
+        i += 1;
+    }
+};

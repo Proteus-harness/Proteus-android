@@ -156,9 +156,14 @@ pub(crate) mod quota {
     pub fn left(data: &Quota) -> Option<f64> {
         let mut minimum = None;
         for b in &data.buckets {
+            // Informational windows are displayed in the details, but they
+            // cannot contribute to the ring. Don't walk the unneeded list.
+            if b.informational {
+                continue;
+            }
             for w in &b.windows {
                 if w.used_percent.is_finite() && w.used_percent >= 0. {
-                    include_window(&mut minimum, remaining(w.used_percent), b.informational);
+                    include_window(&mut minimum, remaining(w.used_percent), false);
                 }
             }
         }
@@ -170,9 +175,8 @@ pub(crate) mod quota {
         }
         if let Some(balance) = &c.balance {
             let trimmed = balance.trim();
-            let significand = trimmed.split(['e', 'E']).next().unwrap_or_default();
             if hide_zero
-                && !significand.bytes().any(|b| matches!(b, b'1'..=b'9'))
+                && !nonzero_significand(trimmed)
                 && trimmed.parse::<f64>().ok() == Some(0.)
             {
                 return None;
@@ -187,6 +191,15 @@ pub(crate) mod quota {
             "нет доступных"
         })
     }
+    fn nonzero_significand(text: &str) -> bool {
+        // Stop at the first nonzero digit or the exponent. The float
+        // parser still decides whether an all-zero significand is valid.
+        matches!(
+            text.bytes().find(|&b| matches!(b, b'e' | b'E' | b'1'..=b'9')),
+            Some(b'1'..=b'9')
+        )
+    }
+
     pub fn visible(data: &Quota, hide_zero: bool) -> bool {
         data.buckets.iter().any(|b| {
             b.informational
@@ -284,6 +297,42 @@ mod tests {
         q.credits.as_mut().unwrap().unlimited = true;
         assert!(quota::visible(&q, true));
     }
+    #[test]
+    fn quota_ring_skips_entire_informational_lists_and_keeps_valid_zero() {
+        let mut data = demo().quota.unwrap();
+        let mut info = data.buckets[0].clone();
+        info.informational = true;
+        info.windows[0].used_percent = 111.;
+        let mut applicable = data.buckets.pop().unwrap();
+        applicable.windows[0].used_percent = -0.;
+        applicable.windows[1].used_percent = f64::NAN;
+
+        data.buckets = vec![info.clone(), applicable.clone(), info.clone()];
+        assert_eq!(quota::left(&data), Some(100.));
+        applicable.windows[0].used_percent = f64::INFINITY;
+        data.buckets[1] = applicable.clone();
+        assert_eq!(quota::left(&data), None);
+        applicable.windows[1].used_percent = 100.;
+        data.buckets[1] = applicable;
+        assert_eq!(quota::left(&data).map(f64::to_bits), Some(0_f64.to_bits()));
+
+        data.buckets = vec![info.clone(), info];
+        assert_eq!(quota::left(&data), None);
+    }
+    #[test]
+    fn hide_zero_credits_keeps_nonzero_significands_and_invalid_labels() {
+        use crate::wire::QuotaCredits;
+        for (text, hidden) in [
+            ("0", true), (" -0.00E-400 ", true), ("0e+6000", true),
+            ("1e-6000", false), ("-.009e-6000", false),
+            ("0e+bad", false), ("0x0", false), ("NaN", false), ("０", false),
+        ] {
+            let c = QuotaCredits { available: false, unlimited: false, balance: Some(text.into()) };
+            assert_eq!(quota::credit(&c, true), (!hidden).then_some(text.trim()));
+            assert_eq!(quota::credit(&c, false), Some(text.trim()));
+        }
+    }
+
     #[test]
     fn independent_display_settings_round_trip_and_format_measurements() {
         let mut a = Appearance::default();

@@ -742,9 +742,53 @@ fn read_small_rpc_bytes(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Res
         }
         len += got;
     }
-    let mut spill = vec![0; READ_BUFFER_BYTES];
-    spill[..len].copy_from_slice(&bytes);
+    read_small_rpc_spill(read, &bytes)
+}
+
+// Just over the inline threshold is still a small acknowledgement. Probe
+// one more bounded block and reserve only the bytes it actually contained.
+#[cold]
+#[inline(never)]
+fn read_small_rpc_spill(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize>,
+    prefix: &[u8; INLINE_REPLY_BYTES + 1],
+) -> Result<SmallReplyBytes> {
+    const SMALL_SPILL_BYTES: usize = 1024;
+    let mut scratch = [0; SMALL_SPILL_BYTES + 1];
+    let mut len = prefix.len();
+    scratch[..len].copy_from_slice(prefix);
+    while len < scratch.len() {
+        let got = read(&mut scratch[len..])?;
+        if got == 0 {
+            return Ok(SmallReplyBytes::Spill(scratch[..len].to_vec()));
+        }
+        len += got;
+    }
+
+    let mut spill = Vec::with_capacity(READ_BUFFER_BYTES);
+    spill.extend_from_slice(&scratch);
+    spill.resize(READ_BUFFER_BYTES, 0);
     read_rpc_tail(read, spill, len).map(SmallReplyBytes::Spill)
+}
+
+#[cfg(test)]
+#[test]
+fn finished_small_rpc_spills_keep_only_the_received_bytes() {
+    for size in [193, 320, 1024, 1025, 8_192] {
+        for chunk in [1, 31, 8_192] {
+            let mut left = size;
+            let reply = read_small_rpc_bytes(|out| {
+                let n = out.len().min(chunk).min(left);
+                out[..n].fill(0x61);
+                left -= n;
+                Ok(n)
+            }).unwrap();
+            let SmallReplyBytes::Spill(bytes) = reply else { panic!() };
+            assert_eq!(bytes.len(), size);
+            assert!(bytes.iter().all(|&b| b == 0x61));
+            assert_eq!(bytes.capacity(), if size <= 1024 { size } else { READ_BUFFER_BYTES });
+        }
+    }
 }
 
 fn parse_rpc(bytes: &[u8]) -> Result<Reply> {
@@ -1293,8 +1337,22 @@ pub struct Frames {
     smaller_frames: u8,
     idle_pings: u8,
     legacy_state: bool,
+    // This completed frame would have grown scratch to MAX_FRAME. Keep
+    // its old retirement watermark while retaining much less backing.
+    bounded_final_growth: bool,
 }
 impl Frames {
+    #[cold]
+    #[inline(never)]
+    fn reserve_completed_frame(&mut self, suffix_len: usize) {
+        const BLOCK: usize = 256 * 1024;
+        let wanted = (self.bytes.len() + suffix_len).next_multiple_of(BLOCK);
+        if wanted < MAX_FRAME {
+            self.bytes.reserve_exact(wanted - self.bytes.len());
+            self.bounded_final_growth = true;
+        }
+    }
+
     pub fn feed(
         &mut self,
         chunk: &[u8],
@@ -1304,7 +1362,18 @@ impl Frames {
         if chunk.is_empty() {
             return Err(Failure::Link);
         }
-        for part in chunk.split_inclusive(|&b| b == b'\n') {
+        let mut start = 0;
+        // The transport lends up to 64 KiB. Search long partial lines in
+        // byte batches, but pass the same inclusive slices to the framer.
+        for end in memchr::memchr_iter(b'\n', chunk)
+            .map(|newline| newline + 1)
+            .chain(std::iter::once(chunk.len()))
+        {
+            if end == start {
+                break; // A terminal newline has no trailing empty part.
+            }
+            let part = &chunk[start..end];
+            start = end;
             let frame_len = self.bytes.len() + part.len();
             if frame_len > MAX_FRAME {
                 return Err(Failure::TooLarge);
@@ -1318,6 +1387,14 @@ impl Frames {
                 // A line already contained in the transport chunk needs no scratch copy.
                 parse_watch(line, &mut self.legacy_state)?
             } else {
+                let capacity = self.bytes.capacity();
+                if capacity >= MAX_FRAME / 2 && capacity - self.bytes.len() < line.len()
+                    && !self.bounded_final_growth
+                {
+                    // Only a complete line proves how much growth is enough.
+                    // A subsequent growth can still reserve the full limit.
+                    self.reserve_completed_frame(line.len());
+                }
                 append_frame_part(&mut self.bytes, line);
                 parse_watch(&self.bytes, &mut self.legacy_state)?
             };
@@ -1336,11 +1413,13 @@ impl Frames {
                 && ((!ping && frame_len <= READ_BUFFER_BYTES) || self.idle_pings == 3)
             {
                 self.bytes = Vec::new();
+                self.bounded_final_growth = false;
                 self.smaller_frames = 0;
             } else if ping {
                 // Heartbeats are not samples of the snapshot size.
-            } else if frame_len <= capacity / 4
-                && (capacity > 256 * 1024 || contained && capacity > READ_BUFFER_BYTES)
+            } else if (capacity > 256 * 1024 || contained && capacity > READ_BUFFER_BYTES)
+                && (frame_len <= capacity / 4
+                    || self.bounded_final_growth && frame_len <= MAX_FRAME / 4)
             {
                 // Three actual smaller snapshots establish the new size.
                 // A medium buffer was not used at all when their complete
@@ -1352,6 +1431,7 @@ impl Frames {
                     } else {
                         self.bytes.shrink_to(frame_len.next_power_of_two());
                     }
+                    self.bounded_final_growth = false;
                     self.smaller_frames = 0;
                 }
             } else {
@@ -1364,6 +1444,29 @@ impl Frames {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn completed_large_watch_frame_bounds_scratch_but_keeps_retirement_threshold() {
+    let snapshot = |len| format!(
+        r#"{{"type":"state","chat":"a","title":"","requests":[],"truncated":false,"messages":[{{"id":"row","role":"assistant","streaming":false,"text":"{}"}}]}}"#,
+        "x".repeat(len),
+    ) + "\n";
+    let mut watch = Frames::default();
+    let large = snapshot(MAX_FRAME / 2 + 32 * 1024);
+    let medium = snapshot(800 * 1024);
+    let mut snapshots = 0;
+    for frame in [&large, &medium, &medium, &medium] {
+        for chunk in frame.as_bytes().chunks(READ_BUFFER_BYTES) {
+            watch.feed(chunk, "a", |_| { snapshots += 1; Ok(()) }).unwrap();
+        }
+        match snapshots {
+            1..=3 => assert_eq!(watch.bytes.capacity(), MAX_FRAME / 2 + 256 * 1024),
+            4 => assert_eq!(watch.bytes.capacity(), 1024 * 1024),
+            _ => panic!("expected one snapshot per line"),
+        }
     }
 }
 
@@ -1388,6 +1491,28 @@ fn three_small_contained_snapshots_retire_medium_watch_scratch() {
     }
     watch.feed(&small, "a", |_| Ok(())).unwrap();
     assert_eq!(watch.bytes.capacity(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn watch_handles_a_split_line_and_multiple_terminators_in_one_chunk() {
+    const STATE: &[u8] = br#"{"type":"state","chat":"a","title":"","requests":[],"truncated":false,"messages":[]}"#;
+    const PING: &[u8] = br#"{"type":"ping"}"#;
+    let mut frames = Frames::default();
+    let mut states = 0;
+    let mut consume = |_| { states += 1; Ok(()) };
+    let split = STATE.len() / 2;
+    frames.feed(&STATE[..split], "a", &mut consume).unwrap();
+    assert_eq!(frames.bytes, &STATE[..split]);
+    // Finish one state, receive a heartbeat and another complete state,
+    // then leave the beginning of a third state buffered.
+    let combined = [&STATE[split..], b"\n", PING, b"\n", STATE, b"\n", &STATE[..split]].concat();
+    frames.feed(&combined, "a", &mut consume).unwrap();
+    assert_eq!(frames.bytes, &STATE[..split]);
+    frames.feed(&STATE[split..], "a", &mut consume).unwrap();
+    frames.feed(b"\n", "a", &mut consume).unwrap();
+    assert!(frames.bytes.is_empty());
+    assert_eq!(states, 3);
 }
 
 #[cfg(test)]

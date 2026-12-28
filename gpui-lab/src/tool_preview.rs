@@ -58,8 +58,12 @@ impl ToolText {
 
     pub(crate) fn expanded(&self) -> Arc<str> {
         self.full.get_or_init(|| {
-            let rendered = expanded(&self.raw);
-            if rendered == self.raw.as_ref() {
+            let raw = self.raw.as_ref();
+            let rendered = expanded(raw);
+            let shown = rendered.as_ref();
+            // In-limit output can borrow the whole source. Equal data
+            // pointers and lengths already prove byte equality in that case.
+            if std::ptr::eq(shown, raw) || shown == raw {
                 self.raw.clone()
             } else {
                 rendered.into()
@@ -124,7 +128,39 @@ pub(crate) fn expanded(source: &str) -> Cow<'_, str> {
             None => wide_lf_expansion(source),
         };
     }
+    // Look for a dense hidden tail before using bulk counting. A single
+    // huge line or a few wide rows keep the existing sparse formatter.
+    if source.len() >= 80 * 1024
+        && memchr::memchr_iter(b'\n', &source.as_bytes()[source.len() - 512..]).nth(5).is_some()
+    {
+        return Cow::Owned(format::clip_block_counting(source, FULL_LINES, FULL_CHARS, |lines| {
+            count_wide_hidden_lines(source, lines)
+        }));
+    }
     standard_expansion(source)
+}
+
+#[inline(never)]
+fn count_wide_hidden_lines<'a>(source: &'a str, mut lines: std::iter::Skip<std::str::Lines<'a>>) -> usize {
+    // The shared formatter already proved the normalized visible prefix
+    // and discarded any partial line. Find a nonempty borrowed line so
+    // its end has an unambiguous position within the original text.
+    const EMPTY_LIMIT: usize = 32;
+    for counted in 1..=EMPTY_LIMIT {
+        let Some(line) = lines.next() else { return counted - 1 };
+        if line.is_empty() {
+            continue;
+        }
+        let rest = line.as_ptr().addr().checked_sub(source.as_ptr().addr())
+            .and_then(|offset| offset.checked_add(line.len()))
+            .and_then(|end| source.get(end..))
+            .and_then(|rest| rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')));
+        return counted + match rest {
+            Some(rest) if rest.len() >= 16 * 1024 => line_count(rest),
+            _ => lines.count(),
+        };
+    }
+    EMPTY_LIMIT + lines.count()
 }
 
 #[inline(never)]
@@ -161,12 +197,7 @@ fn expand_clipped_lf(source: &str, first_hidden: &str) -> Option<String> {
     if !prefix.ends_with('\n') || tail.is_empty() {
         return None;
     }
-    // Ask the shared formatter for only its omitted-row suffix, using an
-    // exact bulk count. A zero visible budget leaves the entire tail.
-    let mut clipped = format::clip_block_counting(tail, 0, 0, |_| line_count(tail) - 1);
-    clipped.reserve_exact(prefix.len());
-    clipped.insert_str(0, prefix);
-    Some(clipped)
+    Some(clipped_lf(prefix, line_count(tail)))
 }
 
 #[inline(never)]
@@ -201,17 +232,20 @@ fn wide_lf_expansion(source: &str) -> Cow<'_, str> {
         memchr::memchr_iter(b'\n', bytes).nth(index).map(|i| before + i)
     }.expect("the counted lines include the clipping boundary");
     // An LF is an ASCII byte, so its following offset is a UTF-8 boundary.
-    let (prefix, tail) = source.split_at(lf + 1);
-    Cow::Owned(clipped_lf(prefix, tail, omitted))
+    Cow::Owned(clipped_lf(&source[..lf + 1], omitted))
 }
 
-fn clipped_lf(prefix: &str, tail: &str, omitted: usize) -> String {
-    // Keep exactly the existing shared suffix and prefix allocation size.
-    // A zero visible budget leaves the whole tail and counts its first row.
-    let mut clipped = format::clip_block_counting(tail, 0, 0, |_| omitted - 1);
-    clipped.reserve_exact(prefix.len());
-    clipped.insert_str(0, prefix);
-    clipped
+fn clipped_lf(prefix: &str, omitted: usize) -> String {
+    use std::fmt::Write as _;
+    const REMAINING: &str = "Ещё строк: ";
+    // The prefix and omitted count are already exact. Write the same
+    // marker as the shared formatter without a temporary label buffer.
+    let digits = omitted.checked_ilog10().map_or(1, |n| n as usize + 1);
+    let mut out = String::with_capacity(prefix.len() + REMAINING.len() + digits);
+    out.push_str(prefix);
+    out.push_str(REMAINING);
+    write!(&mut out, "{omitted}").expect("writing into a string");
+    out
 }
 
 #[inline(never)]
@@ -285,6 +319,87 @@ fn normalize_crlf_block(source: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_borrowed_full_source_and_shorter_prefix_keep_identity() {
+        for text in [
+            "plain byte tail 🧪".repeat(891),
+            "step 01%\r02% stable ".repeat(792) + "done",
+            String::new(),
+        ] {
+            let raw: Arc<str> = text.into();
+            let view = ToolText::new(raw.clone());
+            assert!(Arc::ptr_eq(&raw, &view.expanded()));
+            let with_tail: Arc<str> = format!("{raw}\u{2003}\r\n").into();
+            let view = ToolText::new(with_tail.clone());
+            let shown = view.expanded();
+            assert_eq!(shown.as_ref(), raw.as_ref());
+            assert!(!Arc::ptr_eq(&with_tail, &shown));
+            assert!(Arc::ptr_eq(&shown, &view.expanded()));
+            assert!(Arc::ptr_eq(&with_tail, &view.original()));
+        }
+    }
+
+    #[test]
+    fn clipped_lf_marker_keeps_the_exact_text_and_decimal_count() {
+        for prefix in ["\n".repeat(400), "ответ 🪶\n".repeat(400)] {
+            for rows in [1, 9, 10, 99, 100, 999, 1000, 4096] {
+                let text = prefix.clone() + &"\n".repeat(rows);
+                assert_eq!(clipped_lf(&prefix, rows), format::clip_block(&text, FULL_LINES, FULL_CHARS));
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_expansion_counts_only_the_formatter_remaining_lines() {
+        let lf = "completed 🧪".repeat(5) + "\n";
+        let crlf = "результат 界".repeat(4) + "\r\n";
+        let bare = "step\rprogress🧪\n".to_owned();
+        let sources = [
+            lf.repeat(400),
+            crlf.repeat(400),
+            "x".repeat(FULL_CHARS - 2) + "\r\n",
+            "界".repeat(FULL_CHARS / 3) + "🧪",
+            "x".repeat(65_537) + "\n",
+            bare.repeat(399),
+        ];
+        for prefix in sources {
+            for separator in ["", "\n", "\r\n", "\r", "\n\n", "\r\n\n"] {
+                for tail in [
+                    lf.repeat(4_500),
+                    crlf.repeat(5_100),
+                    bare.repeat(4_208),
+                    "x界".repeat(22_737) + "\r",
+                    "\u{2003}\n".repeat(22_000),
+                ] {
+                    let text = prefix.clone() + separator + &tail;
+                    let expected = format::clip_block(&text, FULL_LINES, FULL_CHARS);
+                    let rendered = ToolText::new(text.as_str());
+                    assert_eq!(rendered.expanded().as_ref(), expected);
+                    assert_eq!(rendered.original().as_ref(), text);
+                }
+            }
+        }
+        for empty_rows in [0, 1, 7, 8, 9, 31, 32, 33, 64] {
+            for eol in ["\n", "\r\n", "\r\r\n"] {
+                let text = crlf.repeat(FULL_LINES) + &eol.repeat(empty_rows) + &bare.repeat(6700);
+                assert_eq!(expanded(&text), format::clip_block(&text, FULL_LINES, FULL_CHARS));
+            }
+        }
+        for n in [0, 1, 5, 6, 7] {
+            for separator in ["\n", "\r\n", "\r\r\n"] {
+                let text = "a界🧪".repeat(17_000) + &separator.repeat(n) + "unterminated 🧪";
+                assert_eq!(expanded(&text), format::clip_block(&text, FULL_LINES, FULL_CHARS));
+            }
+        }
+        for size in [65_534, 65_535, 65_536, 65_537, 65_538, 81_918, 81_919, 81_920, 81_921, 81_922] {
+            for row in ["x", "x\n", "x\r\n"] {
+                let mut text = row.repeat(size);
+                text.truncate(size);
+                assert_eq!(expanded(&text), format::clip_block(&text, FULL_LINES, FULL_CHARS));
+            }
+        }
+    }
 
     #[test]
     fn long_outputs_have_desktop_limits_and_grammar() {

@@ -214,6 +214,15 @@ impl Scheduler {
         self.window.is_some()
     }
 
+    fn stop(&mut self) -> Option<Window> {
+        // Preserve select("", None)'s same-window no-op edge.
+        if self.window.as_ref().is_some_and(|w| w.chat.is_empty() && w.head().is_none()) {
+            return None;
+        }
+        self.interrupt();
+        self.window.take()
+    }
+
     fn wanted(&self) -> Option<Step> {
         if self.interactive != 0 || self.in_flight.is_some() {
             return None;
@@ -301,7 +310,10 @@ impl Link {
     }
 
     pub(crate) fn stop_prefetch(&self) {
-        self.ahead.state.lock().unwrap().select("", None);
+        // Cancel and unpublish under the lock, but don't keep an interactive
+        // request waiting for allocator teardown of the retired page queue.
+        let retired = self.ahead.state.lock().unwrap().stop();
+        drop(retired);
     }
 
     pub(crate) fn prefetch(
@@ -383,6 +395,30 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_detaches_the_same_pages_before_dropping_them() {
+        let ahead = ReadAhead::default();
+        let step = rows(101);
+        let mut state = ahead.state.lock().unwrap();
+        assert!(state.select("old", Some(step)));
+        let window = state.window.as_mut().unwrap();
+        window.push(step, BufferedPage::Wire(vec![7; 256 * 1024].into_boxed_slice()), None);
+        state.interactive = 1;
+        drop(state);
+
+        let retired = ahead.state.lock().unwrap().stop();
+        let retired = retired.unwrap();
+        let state = ahead.state.try_lock().unwrap();
+        assert!(state.window.is_none());
+        assert!(state.wanted().is_none());
+        assert_eq!(state.interactive, 1);
+        drop(state);
+        assert_eq!(retired.chat, "old");
+        assert_eq!(retired.bytes, 256 * 1024);
+        assert_eq!(retired.head(), Some(step));
+        assert!(matches!(&retired.pages[0].1, BufferedPage::Wire(bytes) if bytes.iter().all(|&b| b == 7)));
+    }
 
     #[test]
     fn inline_ack_holds_and_releases_the_same_foreground_permit() {
