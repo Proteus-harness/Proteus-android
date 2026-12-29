@@ -38,6 +38,8 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     private static final String COMPLETION_CHANNEL = "work_completion";
     private static final int COMPLETION_ID = 1;
     private static final int REQUEST_NOTIFICATIONS = 0x6000;
+    private static final int REQUEST_BACKGROUND = 0x6001;
+    static native void backgroundChanged(boolean enabled);
     // Process-wide: the watch can outlive the Activity. A permission dialog
     // or a visible split-screen window may pause us without hiding the chat.
     private static volatile boolean visible;
@@ -45,13 +47,48 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     @Override protected void onStart() {
         super.onStart();
         visible = true;
+        DesktopService.visible(getApplicationContext(), true);
     }
     @Override protected void onStop() {
         visible = false;
+        DesktopService.visible(getApplicationContext(), false);
         super.onStop();
     }
 
-    // Only a real send can ask, never startup, reconnect or a watch frame.
+    public void desktopConnected(long owner) {
+        runOnUiThread(() -> DesktopService.connected(getApplicationContext(), owner));
+    }
+    public void desktopWatching(long owner) {
+        runOnUiThread(() -> DesktopService.watching(owner));
+    }
+    public void desktopLost(long owner) {
+        runOnUiThread(() -> DesktopService.lost(getApplicationContext(), owner));
+    }
+    public void disableBackground() {
+        runOnUiThread(() -> DesktopService.enable(getApplicationContext(), false));
+    }
+    public void enableBackground() {
+        runOnUiThread(() -> {
+            if (!visible || isFinishing() || isDestroyed() || !hasWindowFocus()) return;
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                // A denial must not be followed by another prompt on first send.
+                getSharedPreferences("notifications", MODE_PRIVATE).edit().putBoolean("asked", true).apply();
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_BACKGROUND);
+            } else {
+                DesktopService.enable(getApplicationContext(), true);
+            }
+        });
+    }
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == REQUEST_BACKGROUND && results.length == 1
+                && results[0] == PackageManager.PERMISSION_GRANTED) {
+            DesktopService.enable(getApplicationContext(), true);
+        }
+    }
+
+    // The completion prompt alone can never enable background operation.
     public void requestCompletionPermission() {
         if (Build.VERSION.SDK_INT < 33) return;
         runOnUiThread(() -> {
@@ -66,6 +103,13 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
                         REQUEST_NOTIFICATIONS);
             }
         });
+    }
+
+    static PendingIntent openChat(Context app) {
+        Intent open = new Intent(app, LabActivity.class).setAction(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(app, 0, open, PendingIntent.FLAG_IMMUTABLE);
     }
 
     // Called from the reader thread. Reject foreground edges immediately and
@@ -87,16 +131,12 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
                 } else if (channel.getImportance() == NotificationManager.IMPORTANCE_NONE) {
                     return;
                 }
-                Intent open = new Intent(app, LabActivity.class).setAction(Intent.ACTION_MAIN)
-                        .addCategory(Intent.CATEGORY_LAUNCHER)
-                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                PendingIntent tap = PendingIntent.getActivity(app, 0, open, PendingIntent.FLAG_IMMUTABLE);
                 Notification notification = new Notification.Builder(app, COMPLETION_CHANNEL)
                         .setSmallIcon(android.R.drawable.stat_notify_chat)
                         .setContentTitle("Работа завершена")
                         .setContentText("Откройте Proteus, чтобы посмотреть результат")
                         .setVisibility(Notification.VISIBILITY_PRIVATE)
-                        .setContentIntent(tap)
+                        .setContentIntent(openChat(app))
                         .setAutoCancel(true)
                         .build();
                 manager.notify(COMPLETION_ID, notification);

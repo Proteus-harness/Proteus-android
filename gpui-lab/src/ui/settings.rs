@@ -674,6 +674,17 @@ impl Chat {
     }
 
     fn connection_options(&self, cx: &Context<Self>) -> Div {
+        let label = "Связь в фоне";
+        let background = switch_line(label, false, self.form_height())
+            .id("background-link").role(Role::Switch)
+            .aria_label(label).aria_toggled(self.background.into())
+            .rounded(self.control_radius()).active(|d| d.bg(rgb(HOVER)))
+            .child(toggle(self.background, self.radii(), cx))
+            .on_click(cx.listener(|chat, _, _, _| {
+                if chat.paired && chat.settings_idle(Page::Tab(Tab::Connection)) {
+                    chat.os.set_background(!chat.background);
+                }
+            }));
         let unpair = setting("Отвязать устройство", self.form_height())
             .id("unpair")
             .role(Role::Button)
@@ -687,7 +698,10 @@ impl Chat {
                     chat.open(Panel::Forget, w, cx);
                 }
             }));
-        section(Tab::Connection.title()).child(self.card().child(unpair))
+        section(Tab::Connection.title()).child(self.card()
+            .child(background)
+            .child(small().child("Сохранять соединение с компьютером. Для этого нужно разрешить тихое уведомление Android."))
+            .child(cell(unpair, true)))
     }
 
     fn settings_tabs(&self, width: Pixels, rem: Pixels, cx: &Context<Self>) -> Stateful<Div> {

@@ -49,6 +49,10 @@ impl Failure {
         }
     }
 
+    pub fn keeps_link(self) -> bool {
+        matches!(self, Self::Stale | Self::CoreUnavailable | Self::Busy)
+    }
+
     pub fn send_delivery_uncertain(self) -> bool {
         // Desktop can return unavailable when Core accepted a send but its
         // response was lost. This alone does not mean the phone link is down.
@@ -1325,6 +1329,10 @@ impl Link {
             rpc(stream, &request.header, request.payload)
         })
     }
+    pub fn on_disconnect(&self, notify: impl FnOnce() + Send + 'static) -> Result<()> {
+        self.client.on_disconnect(notify).map_err(|_| Failure::Link)
+    }
+
     pub fn cancel(&self) {
         self.stop_prefetch();
         self.client.cancel()

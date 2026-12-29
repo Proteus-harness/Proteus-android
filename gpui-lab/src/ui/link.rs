@@ -29,6 +29,7 @@ impl Drop for Watch {
 impl Drop for Chat {
     fn drop(&mut self) {
         if let Some(link) = &self.link {
+            self.os.desktop_lost(self.visit);
             link.cancel()
         }
     }
@@ -189,6 +190,10 @@ impl Chat {
                                 }
                             }
                         }
+                        if let Err(e) = chat.observe_disconnect(&link, w, cx) {
+                            chat.lost(e, w, cx);
+                            return;
+                        }
                         chat.link = Some(link);
                         chat.stop_retry();
                         // Only restore an existing visit on reconnect. A different
@@ -222,6 +227,39 @@ impl Chat {
         .detach();
         cx.notify();
     }
+    // The catalog can stay open without a watch. Observe the actual QUIC
+    // connection without polling or keeping the client alive after unpair.
+    fn observe_disconnect(
+        &mut self, link: &Arc<Link>, w: &mut Window, cx: &mut Context<Self>,
+    ) -> std::result::Result<(), Failure> {
+        self.visit += 1;
+        let owner = self.visit;
+        let os = self.os.clone();
+        let (closed, rx) = async_channel::bounded(1);
+        os.desktop_connected(owner);
+        if let Err(error) = link.on_disconnect(move || {
+            os.desktop_lost(owner);
+            let _ = closed.try_send(());
+        }) {
+            self.os.desktop_lost(owner);
+            return Err(error);
+        }
+        let current = Arc::downgrade(link);
+        cx.spawn_in(w, async move |this, cx| {
+            if rx.recv().await.is_err() { return; }
+            let _ = this.update_in(cx, |chat, w, cx| {
+                // Never preempt a reader's final frame, receipt or Denied.
+                if chat.watch.is_none() && !chat.pending && !chat.loading
+                    && let Some(link) = current.upgrade()
+                    && chat.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, &link))
+                {
+                    chat.lost(Failure::Link, w, cx);
+                }
+            });
+        }).detach();
+        Ok(())
+    }
+
     pub(super) fn may_retry(&self, window_active: bool) -> bool {
         self.may_retry_at(window_active, Instant::now())
     }
@@ -273,6 +311,7 @@ impl Chat {
         if self.pending || self.connecting {
             return;
         }
+        self.os.set_background(false);
         self.stop_link();
         self.session_summary_hint.clear();
         self.sessions = Vec::new();
@@ -344,17 +383,20 @@ impl Chat {
         self.queued_catalog = None;
     }
     fn stop_link(&mut self) {
+        let owner = self.visit;
         self.stop_visit();
         if let Some(link) = self.link.take() {
+            self.os.desktop_lost(owner);
             link.cancel();
         }
     }
 
     fn watch_failed(&mut self, error: Failure, w: &mut Window, cx: &mut Context<Self>) {
-        if matches!(error, Failure::Stale | Failure::CoreUnavailable | Failure::Busy) {
+        if error.keeps_link() {
             // A refused subscription or a restarted Core is not a failed
             // Desktop link. Retire this watch, not the device connection.
             self.stop_visit();
+            self.os.desktop_watching(self.visit);
             self.open(Panel::Sessions, w, cx);
             self.query(Query::List, w, cx);
             self.notice = Some(error.label());
@@ -406,6 +448,7 @@ impl Chat {
         self.active = Some(id.clone());
         self.ready = false;
         self.visit += 1;
+        self.os.desktop_watching(self.visit);
         if !resume {
             self.reset_transcript();
             self.list.set_follow_mode(FollowMode::Tail);
@@ -461,6 +504,11 @@ impl Chat {
                 }
             };
             if let Err(e) = run() {
+                // GPUI can be suspended until the next activation. Retire the
+                // notification now; Android ignores owners of cancelled watches.
+                if !e.keeps_link() {
+                    os.desktop_lost(visit);
+                }
                 let _ = inbox.publish(Err(e));
             }
         });
@@ -477,7 +525,7 @@ impl Chat {
                             // network without allocating/rendering virtual rows.
                             return true;
                         }
-                        let (state, failure) = watch.1.take();
+                        let (state, failure, retry_now) = watch.1.take();
                         if let Some(state) = state {
                             let previous = chat.ready.then_some(&chat.thread.tail);
                             if chat.session_summary_hint.apply(&mut chat.sessions, &state, previous) {
@@ -493,7 +541,15 @@ impl Chat {
                             }
                         }
                         if let Some(error) = failure {
-                            chat.watch_failed(error, w, cx);
+                            if retry_now && chat.paired {
+                                // Recover drafts exactly as on normal link loss;
+                                // only reauthenticate, never replay the action.
+                                chat.stop_link();
+                                chat.dismiss(w, cx);
+                                chat.connect(None, w, cx);
+                            } else {
+                                chat.watch_failed(error, w, cx);
+                            }
                             return false;
                         }
                         cx.notify();

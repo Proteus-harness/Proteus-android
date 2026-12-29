@@ -18,7 +18,7 @@ class JavaPreflightTests(unittest.TestCase):
             lab.mkdir()
             for name in (
                 "apk.sh", "Cargo.toml", "Cargo.lock", "LabActivity.java", "ImeInput.java",
-                "Platform.java", "QrRaster.java", "AndroidManifest.xml",
+                "DesktopService.java", "DesktopSession.java", "Platform.java", "QrRaster.java", "AndroidManifest.xml",
             ):
                 shutil.copyfile(LAB / name, lab / name)
             sdk = root / "android SDK"

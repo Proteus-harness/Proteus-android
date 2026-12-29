@@ -112,6 +112,7 @@ pub struct Chat {
     markdown: std::cell::RefCell<crate::markup::Cache<SharedString>>,
     ready: bool,
     paired: bool,
+    background: bool,
     connecting: bool,
     pending: bool,
     submissions: Submissions,
@@ -175,6 +176,15 @@ impl Chat {
         let look = Appearance::load(&os.preferences());
         cx.set_global(look.motion);
         let mut chat = Self::view(os, look, window, cx);
+        let changes = crate::platform::background_changes();
+        cx.spawn(async move |this, cx| {
+            while let Ok(enabled) = changes.recv().await {
+                if this.update(cx, |chat, cx| {
+                    chat.background = enabled;
+                    cx.notify();
+                }).is_err() { break; }
+            }
+        }).detach();
         chat.connect(None, window, cx);
         chat
     }
@@ -228,6 +238,7 @@ impl Chat {
             markdown: Default::default(),
             ready: false,
             paired: false,
+            background: false,
             connecting: false,
             pending: false,
             submissions: Submissions::default(),
@@ -301,7 +312,7 @@ impl Chat {
                 return;
             }
             if active && let Some(watch) = &chat.watch {
-                let _ = watch.1.wake();
+                let _ = watch.1.resume();
             }
             if active && chat.retry > 0 && chat.paired && chat.link.is_none() && !chat.connecting {
                 // A real return to the app can bring a different network. Do

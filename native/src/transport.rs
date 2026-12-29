@@ -93,6 +93,21 @@ impl Client {
         Ok(conn)
     }
 
+    /// Observe the existing QUIC connection even when no chat stream is open.
+    /// Explicit cancellation retires the observer along with the client.
+    pub fn on_disconnect(&self, notify: impl FnOnce() + Send + 'static) -> Result<()> {
+        let connection = self.connection()?.clone();
+        let stop = self.stop.clone();
+        runtime()?.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {},
+                _ = connection.closed() => notify(),
+            }
+        });
+        Ok(())
+    }
+
     pub fn route(&self) -> Result<i32> {
         let paths = self.connection()?.paths();
         Ok(match paths.iter().find(|path| path.is_selected()) {

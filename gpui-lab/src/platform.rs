@@ -8,7 +8,7 @@ use jni::{
     objects::{JByteArray, JClass, JObject, JString, JValue, Reference},
     refs::Global,
 };
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 pub struct Platform {
@@ -83,6 +83,22 @@ fn with_fixed_picker_scratch<const N: usize, T>(
     consume(&mut scratch[..length])
 }
 
+// Java owns the opt-in (including the notification action). Only the latest
+// value matters when GPUI resumes; this receiver belongs to the root chat.
+static BACKGROUND: LazyLock<(async_channel::Sender<bool>, async_channel::Receiver<bool>)> =
+    LazyLock::new(|| async_channel::bounded(1));
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_backgroundChanged(
+    _: EnvUnowned, _: JClass, enabled: bool,
+) {
+    let _ = BACKGROUND.0.force_send(enabled);
+}
+
+pub fn background_changes() -> async_channel::Receiver<bool> {
+    BACKGROUND.1.clone()
+}
+
 static PICK: Mutex<Option<Pending>> = Mutex::new(None);
 
 fn take_pick(kind: i32, token: i64) -> Option<Pending> {
@@ -146,6 +162,28 @@ impl Platform {
             array.set_region(env, 0, &vec![0; bytes.len()])?;
             Ok(bytes)
         })
+    }
+    pub fn set_background(&self, enable: bool) {
+        self.notification_call(if enable {
+            jni_str!("enableBackground")
+        } else {
+            jni_str!("disableBackground")
+        });
+    }
+    pub fn desktop_connected(&self, owner: u64) {
+        self.desktop_event(jni_str!("desktopConnected"), owner);
+    }
+    pub fn desktop_watching(&self, owner: u64) {
+        self.desktop_event(jni_str!("desktopWatching"), owner);
+    }
+    pub fn desktop_lost(&self, owner: u64) {
+        self.desktop_event(jni_str!("desktopLost"), owner);
+    }
+    fn desktop_event(&self, method: &jni::strings::JNIStr, owner: u64) {
+        let _ = self.access(|env, activity| {
+            env.call_method(activity, method, jni_sig!("(J)V"), &[JValue::Long(owner as i64)])?;
+            Ok(())
+        });
     }
     pub fn request_completion_permission(&self) {
         self.notification_call(jni_str!("requestCompletionPermission"));
