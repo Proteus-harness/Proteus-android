@@ -43,6 +43,7 @@ icons!("proteus-android/icons/";
     "file",
     "folder-plus",
     "folder",
+    "folder-open",
     "gauge",
     "loader-circle",
     "logs",

@@ -85,6 +85,7 @@ appearance_fields! {
     scale: f32 => f64,
     text_size: u8,
     compact_tools: bool,
+    large_rows: bool,
     autoscroll: bool,
     show_time: bool,
     show_tps: bool,
@@ -105,6 +106,7 @@ impl Default for Appearance {
             scale: 1.,
             text_size: 16,
             compact_tools: true,
+            large_rows: false,
             autoscroll: true,
             show_time: true,
             show_tps: true,
@@ -120,7 +122,28 @@ impl Default for Appearance {
     }
 }
 
+/// Layout pitch, distinct from the visual heights of controls. A touch
+/// minimum belongs on the slot only when the user asks for larger targets.
+#[derive(Clone, Copy)]
+pub(crate) struct Rows {
+    pub setting: f32,
+    pub option: f32,
+    pub session: f32,
+    pub picker: f32,
+}
+
 impl Appearance {
+    pub(crate) fn rows(&self) -> Rows {
+        use crate::control_metrics as m;
+        let minimum = if self.large_rows { 44. } else { 0. };
+        Rows {
+            setting: m::SETTING_HEIGHT.max(minimum),
+            option: m::OPTION_HEIGHT.max(minimum),
+            session: (m::COMPACT_ROW_HEIGHT + m::COMPACT_ROW_GAP).max(minimum),
+            picker: m::COMPACT_ROW_HEIGHT.max(minimum),
+        }
+    }
+
     pub fn load(saved: &str) -> Self {
         // Quickly decline differently shaped input before speculating on the
         // typed path. This guard only affects speed, not accepted settings.
@@ -153,7 +176,7 @@ impl Appearance {
             o.retain(|key, value| match key.as_str() {
                 "corners" | "scale" => value.is_number(),
                 "text_size" => u8::deserialize(&*value).is_ok(),
-                "compact_tools" | "autoscroll" | "show_time" | "show_tps" | "show_model"
+                "compact_tools" | "large_rows" | "autoscroll" | "show_time" | "show_tps" | "show_model"
                 | "show_input" | "show_output" | "show_cache" | "show_tokens" => value.is_boolean(),
                 // Drop an unsupported widget layout before applying legacy
                 // defaults, not the independent appearance preferences.
@@ -296,6 +319,21 @@ pub fn tick(fraction: f32, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_row_spacing_and_large_touch_targets_survive_upgrade() {
+        let mut look = Appearance::load(r#"{"corners":7,"compact_tools":false}"#);
+        let pitch = |r: Rows| (r.session, r.option, r.setting, r.picker);
+        assert_eq!(pitch(look.rows()), (30., 26., 35., 28.));
+        look.large_rows = true;
+        let saved = serde_json::to_string(&look).unwrap();
+        assert!(serde_json::from_str::<SavedAppearance>(&saved).is_ok());
+        let restored = Appearance::load(&saved);
+        assert_eq!(pitch(restored.rows()), (44., 44., 44., 44.));
+        assert_eq!((restored.corners, restored.compact_tools), (7., false));
+        let bad = Appearance::load(r#"{"large_rows":"other","corners":3}"#);
+        assert_eq!((bad.large_rows, bad.corners), (false, 3.));
+    }
+
     #[test]
     fn footer_uses_local_wall_time_and_keeps_signed_years() {
         use chrono::{TimeZone as _, Utc};

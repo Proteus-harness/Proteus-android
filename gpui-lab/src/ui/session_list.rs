@@ -1,18 +1,14 @@
 //! The bottom sheet owns the header and IME. Only the rows scroll.
 use super::*;
-use crate::control_metrics::{CAPTION_LINE, COMPACT_ROW_GAP, COMPACT_ROW_HEIGHT};
+use crate::control_metrics::COMPACT_ROW_HEIGHT;
 use crate::session_catalog::{SessionLayout, SessionLine, project_caption};
 
-// Keep Desktop's face and caption inside a full-width Android tap target.
-fn slot() -> Div {
-    row()
-        .w_full()
-        .min_w_0()
-        .h(rems((COMPACT_ROW_HEIGHT + COMPACT_ROW_GAP) / 16.))
-        .min_h(px(44.))
-}
-
 impl Chat {
+    // UniformList measures one slot for all projects, sessions and retired rows.
+    fn session_slot(&self) -> Div {
+        row().w_full().min_w_0().h(px(self.look.rows().session))
+    }
+
     pub(super) fn sessions(&self, cx: &Context<Self>) -> Div {
         let content = col().relative().min_h_0().overflow_hidden();
         if self.sessions.is_empty() {
@@ -60,7 +56,7 @@ impl Chat {
                                 chat.session_item(i, narrow, cx).into_any_element()
                             }
                             // A retired measurement still needs a non-zero height.
-                            None => slot().into_any_element(),
+                            None => chat.session_slot().into_any_element(),
                         }
                     })
                     .collect::<Vec<_>>()
@@ -103,26 +99,21 @@ impl Chat {
         let visit = self.visit;
         let layout = layout.clone();
         let ink = if open { INK } else { QUIET };
-        slot()
+        self.session_slot()
             .id(ElementId::Uuid(project))
             .role(Role::Button)
             .aria_expanded(open)
             .aria_label(&name)
+            .aria_description(format!("Чатов: {count}"))
             .rounded(self.control_radius())
             .active(|s| s.bg(rgba(0xffffff14)))
             .child(
                 self.session_face()
                     .px_2()
                     .text_color(rgb(ink))
-                    .child(icon("folder", 16., ink))
+                    .child(icon(if open { "folder-open" } else { "folder" }, 14., ink))
                     .child(div().flex_1().min_w_0().truncate().child(name))
-                    .child(
-                        small()
-                            .flex_none()
-                            .line_height(rems(CAPTION_LINE / 16.))
-                            .child(count.to_string()),
-                    )
-                    .child(motion::chevron("fold-project", open, 14., cx)),
+                    .when(!open, |d| d.child(small().flex_none().child(count.to_string()))),
             )
             .on_click(cx.listener(move |chat, _, _, cx| {
                 if chat.visit == visit
@@ -153,7 +144,7 @@ impl Chat {
             .session_face()
             .pl(px(28.))
             .pr_1()
-            .when(selected, |s| s.bg(choice_fill()))
+            .when(selected, |s| s.bg(rgb(SELECTED)))
             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
             .when(draft, |s| {
                 if narrow || card.pending > 0 {
@@ -177,7 +168,7 @@ impl Chat {
                 )
             })
             .when(card.running, |s| s.child(motion::spinner(14., GREEN)));
-        slot()
+        self.session_slot()
             .id(("session", i))
             .role(Role::Button)
             .aria_label(title)

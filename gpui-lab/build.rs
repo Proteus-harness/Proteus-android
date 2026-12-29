@@ -24,6 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("FIELD", "secondary.background"),
         ("SURFACE", "muted.background"),
         ("RAIL", "sidebar.background"),
+        ("SELECTED", "sidebar.accent.background"),
+        ("MARKED", "list.active.border"),
         ("GROUP", "group_box.background"),
         ("TRACK", "switch.background"),
         ("THUMB", "slider.thumb.background"),

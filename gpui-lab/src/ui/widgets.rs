@@ -18,13 +18,12 @@ pub(super) struct ModelViewport {
 }
 
 impl ModelViewport {
-    const HEIGHT_HINT: f32 = 45.;
-
     fn rows(
         &mut self,
         view: OptionsView,
         query: &str,
         options: &[wire::SettingChoice],
+        height: Pixels,
     ) -> Option<(Rc<[crate::catalog::ModelLine]>, Option<ListState>)> {
         let Some((rows, changed)) = self.projection.rows((view.visit, view.revision), query, options) else {
             self.list = None;
@@ -33,7 +32,7 @@ impl ModelViewport {
         if changed {
             self.list = (rows.len() > crate::catalog::ModelProjection::EAGER_ROWS).then(|| {
                 ListState::new(rows.len(), ListAlignment::Top, px(72.))
-                    .with_uniform_item_height(px(Self::HEIGHT_HINT))
+                    .with_uniform_item_height(height)
             });
         }
         Some((rows, self.list.clone()))
@@ -489,7 +488,7 @@ impl Chat {
             };
             let (entry, title) = self.labeled_line("choose-model", name);
             body = body.child(
-                entry.px_0()
+                entry.px_0().min_h(px(self.look.rows().setting))
                     .child(
                         shared::selector_face(row(), self.control_radius())
                             .w_full()
@@ -539,23 +538,28 @@ impl Chat {
         }
         body
     }
-    fn model_provider(provider: &str) -> Div {
-        small().text_color(rgb(QUIET)).px_1().py_1().child(provider.to_owned())
+    fn model_provider(&self, provider: &str) -> Div {
+        row().flex_none().min_h(px(self.look.rows().picker)).px_2()
+            .child(small().min_w_0().text_color(rgb(QUIET)).child(provider.to_owned()))
     }
 
     fn model_choice(&self, f: &wire::Setting, i: usize, view: OptionsView, cx: &Context<Self>) -> Stateful<Div> {
         let option = &f.options[i];
         let selected = option.value == self.thread.selected(f);
         let (entry, title) = self.labeled_line(("choice", i), &option.name);
+        // Desktop picker.rs uses an inset selection, not the full-width
+        // committed surface of a settings menu. Long model names can wrap.
         entry
-            .px(rems(metrics::OPTION_PAD_X / 16.))
+            .relative()
+            .min_h(px(self.look.rows().picker))
+            .px_2()
             .aria_selected(selected)
-            .child(shared::menu_option(
-                title,
-                selected.then(|| icon("check", metrics::CHECK, BLUE)),
-                self.control_radius(),
-                choice_fill(),
+            .when(selected, |d| d.child(
+                div().absolute().left(px(3.)).right(px(3.)).top(px(2.)).bottom(px(2.))
+                    .rounded(self.control_radius()).bg(choice_fill()),
             ))
+            .child(div().flex_1().min_w_0().child(title))
+            .when(selected, |d| d.child(icon("check", metrics::CHECK, BLUE)))
             .on_click(cx.listener(move |chat, _, w, cx| chat.choose_option(view, "model", i, w, cx)))
     }
 
@@ -565,7 +569,7 @@ impl Chat {
         match item {
             crate::catalog::ModelLine::Provider(i) => {
                 if let Some(provider) = f.options.get(i as usize).and_then(|o| o.group.as_deref()) {
-                    Self::model_provider(provider).into_any_element()
+                    self.model_provider(provider).into_any_element()
                 } else {
                     div().into_any_element()
                 }
@@ -587,20 +591,22 @@ impl Chat {
                     .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
             )
             .child(self.catalog_header(Panel::ModelList, "Модель", w, cx));
-        let surface = col().min_h_0().max_h(px(356.)).child(header);
-        let eager = col().id("choices").min_h_0().overflow_y_scroll().gap(px(1.));
+        let height = px(self.look.rows().picker);
+        // Keep the searchable header and up to eight choices visible.
+        let surface = col().min_h_0().max_h(px(44.) + height * 8.).child(header);
+        let eager = col().id("choices").min_h_0().overflow_y_scroll();
         let Some(f) = self.thread.settings.iter().find(|f| f.id == "model") else {
             *self.model_viewport.borrow_mut() = ModelViewport::default();
             *self.model_search.borrow_mut() = Default::default();
             return surface.child(eager.child(small().p_2().child("Подходящих моделей нет")));
         };
-        let projection = self.model_viewport.borrow_mut().rows(view, &self.search.text, &f.options);
+        let projection = self.model_viewport.borrow_mut().rows(view, &self.search.text, &f.options, height);
         if let Some((rows, state)) = projection {
             let count = rows.len();
             return match state {
                 Some(state) => surface.child(
                     list(state, cx.processor(move |chat, index, _, cx| {
-                        let mut wrapper = div().w_full().pb(px(if index + 1 < count { 1. } else { 0. }));
+                        let mut wrapper = div().w_full();
                         if chat.options_view() == view
                             && let Some(field) = chat.thread.settings.iter().find(|f| f.id == "model")
                             && let Some(&item) = rows.get(index)
@@ -609,7 +615,7 @@ impl Chat {
                         } else {
                             // A retired layout must not collapse to zero height
                             // and measure its entire old range before replacement.
-                            wrapper = wrapper.min_h(px(ModelViewport::HEIGHT_HINT));
+                            wrapper = wrapper.min_h(height);
                         }
                         wrapper.into_any_element()
                     }))
@@ -636,7 +642,7 @@ impl Chat {
             if group != option.group.as_deref() {
                 group = option.group.as_deref();
                 if let Some(provider) = group {
-                    body = body.child(Self::model_provider(provider));
+                    body = body.child(self.model_provider(provider));
                 }
             }
             body = body.child(self.model_choice(f, i, view, cx));

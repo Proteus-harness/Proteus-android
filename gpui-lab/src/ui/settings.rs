@@ -101,7 +101,7 @@ fn fit_menu(
     // Keep the anchor relationship where it fits. In a very short window
     // overlap the anchor if necessary, rather than hiding the menu offscreen.
     let height = (if up { above } else { below })
-        .max(TOUCH)
+        .max(px(metrics::OPTION_HEIGHT))
         .min(bottom - top);
     let offset = if up {
         size.height - above_end.max(top + height)
@@ -127,18 +127,16 @@ fn cell(content: impl IntoElement, divider: bool) -> Div {
         .child(content)
 }
 // Touch slots already include the space above and below the visual control.
-const TOUCH: Pixels = px(44.);
-
-fn touch_line() -> Div {
-    shared::setting_line().min_h(TOUCH).py_0()
+fn form_line(height: Pixels) -> Div {
+    shared::setting_line().min_h(height).py_0()
 }
-fn setting(name: &str) -> Div {
-    touch_line().child(shared::setting_title().flex_1().child(name.to_owned()))
+fn setting(name: &str, height: Pixels) -> Div {
+    form_line(height).child(shared::setting_title().flex_1().child(name.to_owned()))
 }
 // Keep the grip with its caption. On a narrow row the reset and switch move
 // together, right-aligned below it, without clipping either touch target.
-fn switch_line(name: &'static str, grip: bool) -> Div {
-    touch_line()
+fn switch_line(name: &'static str, grip: bool, height: Pixels) -> Div {
+    form_line(height)
         .flex_wrap()
         .justify_end()
         .child(
@@ -158,24 +156,25 @@ fn switch_line(name: &'static str, grip: bool) -> Div {
 fn adjustable_row(
     title: &'static str,
     reset: Option<Stateful<Div>>,
+    height: Pixels,
     control_width: f32,
     control: impl IntoElement,
 ) -> Div {
-    touch_line()
+    form_line(height)
         .flex_wrap()
         .child(
             shared::setting_title()
                 .gap_1()
                 .max_w_full()
                 .child(div().min_w_0().child(title))
-                .child(div().flex_none().size(TOUCH).children(reset)),
+                .child(div().flex_none().size(height).children(reset)),
         )
         .child(
             row()
                 .flex_1()
                 .flex_basis(px(control_width))
                 .min_w_0()
-                .min_h(TOUCH)
+                .min_h(height)
                 .justify_end()
                 .child(control),
         )
@@ -203,6 +202,10 @@ fn toggle(on: bool, radii: CornersFor, cx: &App) -> Div {
         ))
 }
 impl Chat {
+    fn form_height(&self) -> Pixels {
+        px(self.look.rows().setting)
+    }
+
     fn card(&self) -> Div {
         shared::card(self.corners()).bg(rgb(GROUP)).flex_none()
     }
@@ -216,7 +219,8 @@ impl Chat {
     ) -> Stateful<Div> {
         let owner = self.page;
         self.button(id, format!("Сбросить: {title}"))
-            .size(TOUCH)
+            .size(self.form_height())
+            .min_h(self.form_height()).min_w(self.form_height())
             .child(icon("rotate-cw", 16., QUIET))
             .on_click(cx.listener(move |chat, _, _, cx| {
                 cx.stop_propagation();
@@ -253,7 +257,7 @@ impl Chat {
             .aria_toggled(current.into())
             .rounded(self.control_radius())
             .active(|d| d.bg(rgb(HOVER)))
-            .child(row().flex_none().min_h(TOUCH).gap_2()
+            .child(row().flex_none().min_h(self.form_height()).gap_2()
                 .children(reset).child(toggle(current, self.radii(), cx)))
             .on_click(cx.listener(move |chat, _, _, cx| apply(chat, !current, cx)))
     }
@@ -271,7 +275,7 @@ impl Chat {
             }
         };
         self.switch_row(
-            switch_line(name, false).id(name),
+            switch_line(name, false, self.form_height()).id(name),
             name,
             on,
             default,
@@ -349,7 +353,7 @@ impl Chat {
         }
         for (i, field) in order.order.iter().copied().enumerate() {
             let name = field.title();
-            let line = switch_line(name, true)
+            let line = switch_line(name, true, self.form_height())
                 .id(("stamp", field as usize))
                 .when(self.reorder.is_some_and(|(_, at)| at == i), |d| {
                     d.bg(rgb(EDGE))
@@ -415,7 +419,7 @@ impl Chat {
         );
         // Only the field rows belong to the long-press hit map.
         let hint = row()
-            .min_h(TOUCH)
+            .min_h(self.form_height())
             .gap_2()
             .child(
                 small()
@@ -486,7 +490,7 @@ impl Chat {
             .aria_label(label)
             .aria_description(title)
             .aria_expanded(open)
-            .min_h(TOUCH)
+            .min_h(self.form_height())
             .min_w_0()
             .max_w_full()
             .child(
@@ -510,7 +514,7 @@ impl Chat {
                     cx.notify();
                 }
             }));
-        adjustable_row(title, reset, 150., trigger)
+        adjustable_row(title, reset, self.form_height(), 150., trigger)
     }
 
     // The existing animated menu layer and Back handling serve every short
@@ -540,9 +544,12 @@ impl Chat {
             .max().unwrap_or_default();
         // Native PopupMenu bounds exclude the frame and extra corner inset.
         let frame_edges = (extra + px(1.)) * 2.;
+        let option = scaled(self.look.rows().option);
         let preferred = size(
-            (natural + inset * 2. + outer).min(scaled(metrics::MENU_MAX_WIDTH) + frame_edges),
-            ((TOUCH + gap) * field.len() as f32 - gap + outer)
+            (natural + inset * 2. + outer)
+                .max(scaled(128.) + frame_edges)
+                .min(scaled(metrics::MENU_MAX_WIDTH) + frame_edges),
+            ((option + gap) * field.len() as f32 - gap + outer)
                 .min(scaled(metrics::MENU_MAX_HEIGHT) + frame_edges),
         );
         let safe = safe_area(w);
@@ -572,8 +579,7 @@ impl Chat {
             .children((0..field.len()).map(|i| {
                 let checked = i == selected;
                 let label = field.label(i);
-                // The hit target stays tall. Paint the 26px native item, not
-                // its touch slot, so the selected corners retain their shape.
+                // The native face stays at 26px even with larger touch slots.
                 row()
                     .id(("choice", i))
                     .group("settings-option")
@@ -581,7 +587,7 @@ impl Chat {
                     .aria_label(label)
                     .aria_selected(checked)
                     .aria_toggled(checked.into())
-                    .min_h(TOUCH)
+                    .min_h(option)
                     .min_w_0()
                     .flex_none()
                     .child(
@@ -592,7 +598,7 @@ impl Chat {
                                 label,
                                 checked.then(|| icon("check", metrics::CHECK, INK)),
                                 inner,
-                                rgb(FIELD).into(),
+                                rgb(SELECTED).into(),
                             )),
                     )
                     .on_click(cx.listener(move |chat, _, _, cx| {
@@ -647,7 +653,7 @@ impl Chat {
             .child(cell(self.flag(TranscriptFlag::AutoScroll, cx), true))
             .child(cell(self.flag(TranscriptFlag::CompactTools, cx), true))
             .child(cell(
-                setting("Подпись ответа")
+                setting("Подпись ответа", self.form_height())
                     .id("caption-settings")
                     .role(Role::Button)
                     .rounded(self.control_radius())
@@ -660,7 +666,18 @@ impl Chat {
         let appearance = self
             .card()
             .child(self.numeric("Скругление", Control::Radius, cx))
-            .child(cell(self.selector(0, choices::MOTION, cx), true));
+            .child(cell(self.selector(0, choices::MOTION, cx), true))
+            .child(cell(
+                self.switch_row(
+                    switch_line("Крупные строки", false, self.form_height()).id("large-rows"),
+                    "Крупные строки",
+                    self.look.large_rows,
+                    Appearance::default().large_rows,
+                    cx,
+                    |chat, value| chat.look.large_rows = value,
+                ),
+                true,
+            ));
         col()
             .gap_5()
             .child(section("Чат").child(chat))
@@ -670,7 +687,7 @@ impl Chat {
                 d.child(
                     section("Подключение").child(
                         self.card().child(
-                            setting("Отвязать устройство")
+                            setting("Отвязать устройство", self.form_height())
                                 .id("unpair")
                                 .role(Role::Button)
                                 .rounded(self.control_radius())
@@ -843,7 +860,7 @@ impl Chat {
             label(max as f32).child(format!("{} {unit}", "0".repeat(max.to_string().len()))),
         )
         .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
-        adjustable_row(title, reset, 192., slider)
+        adjustable_row(title, reset, self.form_height(), 120., slider)
     }
 
     fn commit_size(&mut self, key: Control, position: Option<usize>) {
@@ -935,7 +952,7 @@ impl Chat {
             .flex_1()
             .id(("track", key as usize))
             .min_w_0()
-            .h(TOUCH)
+            .h(self.form_height())
             .relative()
             .child(
                 canvas(

@@ -14,6 +14,7 @@ pub(super) fn name(widget: Widget) -> &'static str {
 
 impl Chat {
     pub(super) fn widget_options(&self, cx: &Context<Self>) -> Div {
+        let height = self.form_height();
         let mut rows = self
             .card()
             .child(self.numeric("Масштаб", Control::Scale, cx));
@@ -29,7 +30,7 @@ impl Chat {
             let title = name(widget);
             // Widget scale belongs to the preview and the dock, not form labels.
             let caption = shared::setting_title()
-                .min_h(TOUCH)
+                .min_h(height)
                 .flex_1()
                 .flex_basis(px(148.))
                 .max_w_full()
@@ -64,7 +65,7 @@ impl Chat {
                     }
                 ),
             )
-            .size(TOUCH)
+            .size(height).min_w(height).min_h(height)
             .aria_toggled(placement.pinned.into())
             .child(
                 row().justify_center().size(px(metrics::FACE_HEIGHT))
@@ -86,7 +87,7 @@ impl Chat {
             )
             .role(Role::Switch)
             .aria_toggled(placement.visible.into())
-            .size(TOUCH)
+            .size(height).min_w(height).min_h(height)
             .justify_end()
             .child(toggle(placement.visible, self.radii(), cx))
             .on_click(cx.listener(move |chat, _, _, cx| {
@@ -98,11 +99,11 @@ impl Chat {
                 }
             }));
             rows = rows.child(cell(
-                touch_line()
+                form_line(height)
                     .flex_wrap()
                     .child(caption)
-                    .child(shared::item_controls()
-                        .flex_1().flex_basis(px(96.)).min_w_0().child(pin).child(switch)),
+                    .justify_end()
+                    .child(shared::item_controls().flex_none().max_w_full().child(pin).child(switch)),
                 true,
             ));
         }
@@ -111,7 +112,7 @@ impl Chat {
             .flex_none()
             .child(
                 row()
-                    .min_h(TOUCH)
+                    .min_h(height)
                     .justify_between()
                     .child(heading("Виджеты").min_w_0())
                     .when(changed, |d| {
@@ -163,7 +164,7 @@ impl Chat {
             let name = "Скрывать нулевой баланс кредитов";
             controls = controls.child(cell(
                 self.switch_row(
-                    switch_line(name, false).id("zero-credits"),
+                    switch_line(name, false, self.form_height()).id("zero-credits"),
                     name,
                     self.look.indicators.hide_zero_credits,
                     Preferences::default().hide_zero_credits,

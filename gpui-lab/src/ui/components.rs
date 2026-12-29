@@ -8,7 +8,7 @@ pub(super) const RED: u32 = 0xf68682;
 pub(super) const BLUE: u32 = LINK;
 pub(super) fn choice_fill() -> Hsla {
     // Graphite list.active.border, not the text link color (picker.rs).
-    Hsla::from(rgb(SLIDER)).opacity(0.22)
+    Hsla::from(rgb(MARKED)).opacity(0.22)
 }
 pub(super) fn selector_border() -> Hsla {
     crate::shared::selector_border(rgb(INK).into())
