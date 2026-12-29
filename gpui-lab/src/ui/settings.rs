@@ -1,6 +1,7 @@
-//! One feature list with details for the caption and individual widgets.
+//! Android client tabs, with inline turn fields and per-widget detail pages.
 mod widgets;
 use super::*;
+use crate::appearance::settings_nav::{Page, Tab};
 use crate::appearance::{CornersFor, choices, tick};
 use crate::control_metrics as metrics;
 pub(super) use crate::slider::Control;
@@ -63,14 +64,6 @@ fn paint_effort(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Page {
-    Root,
-    Caption,
-    // Retain the last trigger for the inert closing frame. As for Motion,
-    // only motion_menu owns visibility and Back dismisses it before the page.
-    Widget(Widget, Option<usize>),
-}
 #[derive(Clone, Copy)]
 enum TranscriptFlag {
     CompactTools,
@@ -217,7 +210,7 @@ impl Chat {
         cx: &Context<Self>,
         reset: impl Fn(&mut Chat, &mut Context<Chat>) + 'static,
     ) -> Stateful<Div> {
-        let owner = self.page;
+        let owner = self.settings_nav.page;
         self.button(id, format!("Сбросить: {title}"))
             .size(self.form_height())
             .min_h(self.form_height()).min_w(self.form_height())
@@ -239,7 +232,7 @@ impl Chat {
         cx: &Context<Self>,
         set: impl Fn(&mut Chat, bool) + Copy + 'static,
     ) -> Stateful<Div> {
-        let owner = self.page;
+        let owner = self.settings_nav.page;
         let apply = move |chat: &mut Chat, value, cx: &mut Context<Chat>| {
             if chat.settings_idle(owner) {
                 set(chat, value);
@@ -266,7 +259,7 @@ impl Chat {
         let defaults = Appearance::default();
         let (name, on, default) = match flag {
             TranscriptFlag::CompactTools => (
-                "Группировать вызовы",
+                "Компактные цепочки инструментов",
                 self.look.compact_tools,
                 defaults.compact_tools,
             ),
@@ -305,7 +298,7 @@ impl Chat {
         inside: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.on_settings_page(Page::Caption) {
+        if !self.on_settings_page(Page::Tab(Tab::Chat)) || self.slider.is_some() {
             return false;
         }
         match phase {
@@ -418,14 +411,16 @@ impl Chat {
             .inset_0(),
         );
         // Only the field rows belong to the long-press hit map.
-        let hint = row()
-            .min_h(self.form_height())
+        let header = row()
             .gap_2()
             .child(
-                small()
+                col()
                     .flex_1()
                     .min_w_0()
-                    .child("Удерживайте строку и перетащите её, чтобы изменить порядок."),
+                    .child(heading("Подпись ответа"))
+                    .child(small().child(
+                        "Удерживайте строку и перетащите её, чтобы изменить порядок.",
+                    )),
             )
             .when(self.look.order != TurnField::DEFAULT, |d| {
                 d.child(self.reset_mark(
@@ -440,7 +435,7 @@ impl Chat {
                     },
                 ))
             });
-        shared::section().flex_none().child(hint).child(fields)
+        shared::section().flex_none().child(header).child(fields)
     }
 
     fn settings_idle(&self, page: Page) -> bool {
@@ -464,10 +459,10 @@ impl Chat {
     }
 
     fn selector(&self, index: usize, field: &'static dyn choices::Choice, cx: &Context<Self>) -> Div {
-        let owner = self.page;
+        let owner = self.settings_nav.page;
         let target = match owner {
             Page::Widget(widget, _) => Page::Widget(widget, Some(index)),
-            _ => Page::Root,
+            _ => Page::Tab(Tab::Appearance),
         };
         let open = owner == target && self.motion_menu.is_some();
         let title = field.title();
@@ -508,13 +503,13 @@ impl Chat {
             .on_click(cx.listener(move |chat, _, _, cx| {
                 cx.stop_propagation();
                 if chat.settings_idle(owner) {
-                    chat.page = target;
+                    chat.settings_nav.page = target;
                     chat.motion_anchor = anchor.clone();
                     chat.motion_menu = Some(anchor.get());
                     cx.notify();
                 }
             }));
-        adjustable_row(title, reset, self.form_height(), 150., trigger)
+        adjustable_row(title, reset, self.form_height(), 220., trigger)
     }
 
     // The existing animated menu layer and Back handling serve every short
@@ -525,9 +520,9 @@ impl Chat {
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let owner = self.page;
+        let owner = self.settings_nav.page;
         let (field, key) = match owner {
-            Page::Root => (choices::MOTION, 0),
+            Page::Tab(Tab::Appearance) => (choices::MOTION, 0),
             Page::Widget(widget, Some(i)) => (choices::for_widget(widget)[i], i + 1),
             _ => return div(),
         };
@@ -629,43 +624,37 @@ impl Chat {
             })
     }
     pub(super) fn on_settings_page(&self, page: Page) -> bool {
-        self.panel == Some(Panel::Appearance) && self.page == page
+        self.panel == Some(Panel::Appearance) && self.settings_nav.page == page
     }
 
     pub(super) fn settings_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        if self.panel != Some(Panel::Appearance) || self.page == page {
+        if self.panel != Some(Panel::Appearance) || !self.settings_nav.select(page, self.paired) {
             return;
         }
         self.slider = None;
-        self.motion_menu = None;
         self.reorder = None;
-        if page != Page::Root {
-            self.settings_scroll[1].set_offset(Point::default());
-        }
-        self.page = page;
+        self.motion_menu = None;
+        // Don't replay a closing selector against another page's trigger.
+        self.menu_layer = Layer::default();
         cx.notify();
     }
 
-    fn settings_home(&self, cx: &Context<Self>) -> Div {
-        let chat = self
+    fn chat_options(&self, cx: &Context<Self>) -> Div {
+        let dialog = self
             .card()
             .child(self.numeric("Размер текста", Control::Font, cx))
-            .child(cell(self.flag(TranscriptFlag::AutoScroll, cx), true))
             .child(cell(self.flag(TranscriptFlag::CompactTools, cx), true))
-            .child(cell(
-                setting("Подпись ответа", self.form_height())
-                    .id("caption-settings")
-                    .role(Role::Button)
-                    .rounded(self.control_radius())
-                    .aria_label("Подпись ответа")
-                    .active(|d| d.bg(rgb(HOVER)))
-                    .child(icon("chevron-right", 14., DIM))
-                    .on_click(cx.listener(|chat, _, _, cx| chat.settings_page(Page::Caption, cx))),
-                true,
-            ));
+            .child(cell(self.flag(TranscriptFlag::AutoScroll, cx), true));
+        col()
+            .gap_5()
+            .child(section("Диалог").child(dialog))
+            .child(self.caption_options(cx))
+    }
+
+    fn appearance_options(&self, cx: &Context<Self>) -> Div {
         let appearance = self
             .card()
-            .child(self.numeric("Скругление", Control::Radius, cx))
+            .child(self.numeric("Скругление углов", Control::Radius, cx))
             .child(cell(self.selector(0, choices::MOTION, cx), true))
             .child(cell(
                 self.switch_row(
@@ -681,39 +670,83 @@ impl Chat {
                 ),
                 true,
             ));
-        col()
-            .gap_5()
-            .child(section("Чат").child(chat))
-            .child(section("Внешний вид").child(appearance))
-            .child(self.widget_options(cx))
-            .when(self.paired, |d| {
-                d.child(
-                    section("Подключение").child(
-                        self.card().child(
-                            setting("Отвязать устройство", self.form_height())
-                                .id("unpair")
-                                .role(Role::Button)
-                                .rounded(self.control_radius())
-                                .aria_label("Отвязать устройство")
-                                .text_color(rgb(RED))
-                                .active(|d| d.bg(rgb(HOVER)))
-                                .child(icon("unlink", 16., RED))
-                                .on_click(
-                                    cx.listener(|chat, _, w, cx| chat.open(Panel::Forget, w, cx)),
-                                ),
-                        ),
-                    ),
-                )
-            })
+        section("Интерфейс").child(appearance)
     }
 
-    pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
-        let (title, body) = match self.page {
-            Page::Root => ("Настройки", self.settings_home(cx)),
-            Page::Caption => ("Подпись ответа", self.caption_options(cx)),
-            Page::Widget(widget, _) => (widgets::name(widget), self.widget_preferences(widget, cx)),
+    fn connection_options(&self, cx: &Context<Self>) -> Div {
+        let unpair = setting("Отвязать устройство", self.form_height())
+            .id("unpair")
+            .role(Role::Button)
+            .rounded(self.control_radius())
+            .aria_label("Отвязать устройство")
+            .text_color(rgb(RED))
+            .active(|d| d.bg(rgb(HOVER)))
+            .child(icon("unlink", 16., RED))
+            .on_click(cx.listener(|chat, _, w, cx| {
+                if chat.paired && chat.settings_idle(Page::Tab(Tab::Connection)) {
+                    chat.open(Panel::Forget, w, cx);
+                }
+            }));
+        section(Tab::Connection.title()).child(self.card().child(unpair))
+    }
+
+    fn settings_tabs(&self, width: Pixels, rem: Pixels, cx: &Context<Self>) -> Stateful<Div> {
+        let owner = self.settings_nav.page;
+        let tabs = Tab::available(self.paired);
+        // Four natural-width tabs fit most phones. If they don't, split into
+        // two pairs instead of leaving Connection alone on a full-width row.
+        let paired_rows = self.paired && width < rem * 23.;
+        let half = ((width - rem).max(px(0.)) * 0.5).floor(); // px_2 on both sides
+        row()
+            .id("settings-tabs")
+            .role(Role::TabList)
+            .aria_label("Настройки")
+            .flex_none()
+            .flex_wrap()
+            .px_2()
+            .children(tabs.iter().map(|&tab| {
+                let active = owner.tab() == tab;
+                self.button(("settings-tab", tab as usize), tab.title())
+                    .role(Role::Tab)
+                    .aria_selected(active)
+                    .relative()
+                    .flex_auto()
+                    .min_w(px(52.))
+                    .when(paired_rows, |d| d.flex_basis(half))
+                    .max_w_full()
+                    .px_2()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if active { INK } else { QUIET }))
+                    .when(active, |d| {
+                        d.child(shared::tab_surface(self.control_radius()).bg(choice_fill()))
+                    })
+                    .child(div().relative().min_w_0().text_center().child(tab.title()))
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        if chat.on_settings_page(owner) {
+                            chat.settings_page(Page::Tab(tab), cx);
+                        }
+                    }))
+            }))
+    }
+
+    pub(super) fn settings(&self, width: Pixels, rem: Pixels, cx: &Context<Self>) -> Div {
+        let (title, key, body) = match self.settings_nav.page {
+            Page::Tab(tab) => {
+                let body = match tab {
+                    Tab::Chat => self.chat_options(cx),
+                    Tab::Appearance => self.appearance_options(cx),
+                    Tab::Widgets => self.widget_options(cx),
+                    Tab::Connection => self.connection_options(cx),
+                };
+                ("Настройки", tab.title(), body)
+            }
+            Page::Widget(widget, _) => {
+                let name = widgets::name(widget);
+                (name, name, self.widget_preferences(widget, cx))
+            }
         };
-        let scroll = &self.settings_scroll[usize::from(self.page != Page::Root)];
+        let scroll = self.settings_nav.scroll();
         let content = col()
             .w_full()
             .max_w(px(752.))
@@ -742,6 +775,7 @@ impl Chat {
                             .child(title),
                     ),
             )
+            .child(self.settings_tabs(width, rem, cx))
             .child(
                 col()
                     .flex_1()
@@ -753,6 +787,8 @@ impl Chat {
                     .child(
                         col()
                             .id("settings-scroll")
+                            .role(Role::TabPanel)
+                            .aria_label(key)
                             .min_h_0()
                             .flex_1()
                             .overflow_y_scroll()
@@ -763,7 +799,7 @@ impl Chat {
                                     .w_full()
                                     .child(motion::PageTransition::new(
                                         "settings-page",
-                                        title,
+                                        key,
                                         col()
                                             .w_full()
                                             .items_center()
@@ -829,11 +865,12 @@ impl Chat {
                 },
             )
         });
+        let owner = self.settings_nav.page;
         let step = |increase: bool| {
             let entity = cx.entity();
             move |_: Option<&accesskit::ActionData>, _: &mut Window, cx: &mut App| {
                 entity.update(cx, |chat, cx| {
-                    if chat.settings_idle(Page::Root) {
+                    if chat.settings_idle(owner) {
                         let next = if increase { (value + 1).min(max) } else { value.saturating_sub(1).max(min) };
                         chat.commit_size(control, Some(next - min));
                         cx.notify();
@@ -885,7 +922,12 @@ impl Chat {
     fn slider_surface_is_open(&self, key: Control) -> bool {
         match key {
             Control::Effort => self.panel == Some(Panel::Models),
-            _ => self.on_settings_page(Page::Root) && self.motion_menu.is_none(),
+            _ => {
+                self.panel == Some(Panel::Appearance)
+                    && self.settings_nav.page.owns_slider(key)
+                    && self.motion_menu.is_none()
+                    && self.reorder.is_none()
+            }
         }
     }
 

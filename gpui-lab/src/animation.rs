@@ -9,6 +9,37 @@ use std::{
 #[path = "activity.rs"]
 pub(crate) mod activity;
 
+pub(crate) mod jump {
+    use super::{Frame, Layer, Thread};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Glyph {
+        Arrow,
+        Still,
+        Wave,
+    }
+
+    // An outgoing surface keeps its last glyph, but no longer owns a tick.
+    // Include the outgoing panel too, until the overlay actually unmounts.
+    pub(crate) fn glyph<T>(
+        thread: &Thread, live: bool, shown: bool, panel: &Layer<T>, frame: Frame<()>,
+    ) -> Glyph {
+        // Thread::busy spans preparation, tool calls, and streaming.
+        if !live || !thread.busy() {
+            Glyph::Arrow
+        } else if !shown || panel.mounted.is_some() || frame.closing || frame.opacity <= 0. {
+            Glyph::Still
+        } else {
+            Glyph::Wave
+        }
+    }
+
+    pub(crate) fn lift(phase: Option<f32>, index: usize) -> f32 {
+        let Some(phase) = phase else { return 0. };
+        include!("../../branding/wave_lift.rs")
+    }
+}
+
 include!("../../branding/timing.rs");
 include!("../../branding/presence.rs");
 
@@ -359,6 +390,71 @@ impl Disclosures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_tracks_the_live_run_through_streaming_and_remounts() {
+        use crate::wire::State;
+        use jump::Glyph::*;
+        let mut thread = Thread::default();
+        let now = Instant::now();
+        let mut layer = Layer::default();
+        let panel = Layer::<()>::default();
+        let shown = layer.frame(Some(()), false, now).unwrap();
+        let glyph = |thread: &Thread| jump::glyph(thread, true, true, &panel, shown);
+        assert_eq!(glyph(&thread), Arrow);
+        let mut state = State { run_id: Some("run".into()), ..State::default() };
+        thread.replace(state.clone());
+        assert!(thread.thinking());
+        assert_eq!(glyph(&thread), Wave);
+        state.messages.push(serde_json::from_value(serde_json::json!({
+            "id": "answer", "role": "assistant", "text": "Ответ", "streaming": true
+        })).unwrap());
+        thread.replace(state.clone());
+        assert!(!thread.thinking());
+        assert_eq!(glyph(&thread), Wave);
+        assert_eq!(jump::glyph(&thread, false, true, &panel, shown), Arrow);
+        assert_eq!(jump::glyph(&thread, true, false, &panel, shown), Still);
+        let closing = layer.frame(None, true, now).unwrap();
+        assert_eq!(jump::glyph(&thread, true, true, &panel, closing), Still);
+        assert!(layer.frame(None, true, now + SLOW).is_none());
+        let opening = layer.frame(Some(()), true, now + SLOW).unwrap();
+        assert_eq!(jump::glyph(&thread, true, true, &panel, opening), Still);
+        let back = layer.frame(Some(()), true, now + SLOW + FAST).unwrap();
+        assert_eq!(jump::glyph(&thread, true, true, &panel, back), Wave);
+        state.run_id = None;
+        thread.replace(state);
+        assert_eq!(glyph(&thread), Arrow);
+    }
+
+    #[test]
+    fn jump_waits_for_the_panel_to_finish_closing() {
+        use jump::Glyph::*;
+        let mut thread = Thread::default();
+        thread.replace(crate::wire::State { run_id: Some("run".into()), ..Default::default() });
+        let now = Instant::now();
+        let mut panel = Layer::default();
+        let frame = Layer::default().frame(Some(()), false, now).unwrap();
+        let glyph = |panel: &Layer<()>| jump::glyph(&thread, true, true, panel, frame);
+        panel.frame(Some(()), false, now).unwrap();
+        assert_eq!(glyph(&panel), Still);
+        assert!(panel.frame(None, true, now).unwrap().closing);
+        assert_eq!(glyph(&panel), Still);
+        assert!(panel.frame(None, true, now + SLOW).is_none());
+        assert_eq!(glyph(&panel), Wave);
+    }
+
+    #[test]
+    fn jump_dots_stagger_on_the_shared_sweep_and_rest_without_motion() {
+        let lifts = |phase| [0, 1, 2].map(|i| jump::lift(phase, i));
+        assert_eq!(lifts(None), [0.; 3]);
+        let at = |ms| lifts(Some(activity::sweep(Duration::from_millis(ms)).0));
+        let [a, b, c] = at(300);
+        assert!((a - 1.).abs() < 1e-6 && a > b && b > c && c > 0.);
+        let [a, b, c] = at(600);
+        assert!(a < b && b < c);
+        assert_eq!(at(900), [0.; 3]);
+        assert_eq!(at(1500), at(300));
+    }
 
     #[test]
     fn cached_disclosure_duration_preserves_the_shared_curve_and_retaps() {

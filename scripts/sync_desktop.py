@@ -45,6 +45,8 @@ PARTS = {
         ("/// A simplified representation of the grid-template-* value", "/// The CSS styling")]),
     "strength.rs": ("src/ui/motion/shimmer.rs", [
         ("pub(in crate::ui) fn strength(", "    pub(in crate::ui) fn new(")]),
+    "wave_lift.rs": ("src/ui/motion/wave_dots.rs", [
+        ("((phase * std::f32::consts::TAU", "} else {")]),
     "caption_runs.rs": ("src/ui/motion/shimmer.rs", [
         ("fn caption_runs(", "#[cfg(test)]")]),
     "stepper.rs": ("src/ui/extensions/declarative/steps.rs", [

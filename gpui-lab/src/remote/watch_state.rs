@@ -27,6 +27,7 @@ enum Field {
     Quota,
     Messages,
     Requests,
+    QueueControls,
     Older,
     Truncated,
 }
@@ -80,6 +81,7 @@ impl<'de, M: MapAccess<'de>> MapAccess<'de> for Body<'_, M> {
                 }
                 Some(Field::Messages) => "messages",
                 Some(Field::Requests) => "requests",
+                Some(Field::QueueControls) => "queue_controls",
                 Some(Field::Older) => "older",
                 Some(Field::Truncated) => "truncated",
                 None if self.tagged => return Ok(None),

@@ -301,6 +301,7 @@ fn validate_reply(frame: Reply) -> Result<Reply> {
         Reply::State(s)
             if !valid(&s.chat)
                 || !valid_rows(&s.messages)
+                || s.queue_controls.len() > s.messages.len()
                 || s.live_usage.as_ref().and_then(|u| u.tps)
                     .is_some_and(|n| !n.is_finite() || n < 0.)
                 || s.older.is_some_and(|c| !crate::history::row_cursor(c))
@@ -385,6 +386,7 @@ impl std::ops::Deref for SendText {
 pub enum Action {
     Send(SendText, Option<Arc<Upload>>),
     Cancel(String),
+    Queue(Uuid, crate::wire::QueueOp),
     Approve(String, bool),
     Answer(String, BTreeMap<String, Vec<String>>),
     Set(String, String),
@@ -433,6 +435,12 @@ enum QueryHeader<'a> {
         row: &'a str,
     },
     Forget,
+    Queue {
+        chat: &'a str,
+        message_id: Uuid,
+        command: crate::wire::QueueOp,
+        id: Uuid,
+    },
     Cancel {
         chat: &'a str,
         run_id: &'a str,
@@ -496,7 +504,7 @@ impl Query {
         // Changing a model/effort is a write too, but returns the complete
         // option catalog rather than a small acknowledgement.
         matches!(self, Self::Do(
-            Action::Send(..) | Action::Cancel(..) | Action::Approve(..)
+            Action::Send(..) | Action::Cancel(..) | Action::Queue(..) | Action::Approve(..)
             | Action::Answer(..) | Action::New(..) | Action::Forget
         ))
     }
@@ -552,6 +560,9 @@ impl Query {
                 row,
             },
             Self::Do(Forget) => QueryHeader::Forget,
+            Self::Do(Queue(message_id, command)) => QueryHeader::Queue {
+                chat, message_id: *message_id, command: *command, id: Uuid::new_v4(),
+            },
             Self::Do(Cancel(run_id)) => QueryHeader::Cancel {
                 chat,
                 run_id,

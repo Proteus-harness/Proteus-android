@@ -34,7 +34,7 @@ pub(in crate::ui) fn frame_time(cx: &mut App) -> Instant {
 }
 
 fn foreground(w: &Window) -> bool {
-    w.is_window_active() && w.is_visible()
+    crate::host::is_resumed() && w.is_window_active() && w.is_visible()
 }
 
 pub(in crate::ui) fn phase(w: &Window, cx: &mut App) -> Option<f32> {

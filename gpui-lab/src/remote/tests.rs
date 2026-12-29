@@ -105,6 +105,7 @@ fn small_reply_policy_keeps_catalog_commands_and_foreground_validation() {
         Query::Do(Approve("approval".into(), true)),
         Query::Do(Answer("form".into(), BTreeMap::new())),
         Query::Do(Cancel("turn".into())),
+        Query::Do(Queue(Uuid::from_u128(3), crate::wire::QueueOp::Discard)),
         Query::Do(New(None)),
         Query::Do(Forget),
     ] {
@@ -551,6 +552,12 @@ fn desktop_interop() {
     assert_eq!(active.live_usage.as_ref().unwrap().output_tokens, Some(80));
     act(Cancel(active.run_id.unwrap()));
     let done = until(|s| s.run_id.is_none());
+    let row = Uuid::from_u128(3);
+    assert!(!active.queue_controls[&row].retained);
+    assert!(done.queue_controls[&row].editable && done.queue_controls[&row].retained);
+    act(Queue(row, crate::wire::QueueOp::Edit { bytes: "Далее".len() }));
+    let empty = until(|s| s.queue_controls.is_empty());
+    assert_eq!(empty.messages.len(), 2);
     assert!(done.messages[1].outside_context);
     assert_eq!(done.messages[1].turn.as_ref().unwrap().tps, Some(24.8));
     assert_eq!(
@@ -560,6 +567,28 @@ fn desktop_interop() {
     stream.cancel();
     drop(stream);
     act(Forget);
+}
+
+#[test]
+fn queue_actions_address_one_row_without_retransmitting_the_draft() {
+    use crate::wire::QueueOp;
+    let row = Uuid::from_u128(42);
+    for (op, expected) in [
+        (QueueOp::Edit { bytes: 9 }, json!({"edit":{"bytes":9}})),
+        (QueueOp::Discard, json!("discard")),
+        (QueueOp::Resend, json!("resend")),
+    ] {
+        let q = Query::Do(Action::Queue(row, op));
+        let request = q.encode("session").unwrap();
+        assert!(request.payload.is_empty());
+        let mut header: serde_json::Value = serde_json::from_slice(&request.header).unwrap();
+        let id = header.as_object_mut().unwrap().remove("id").unwrap();
+        let id = Uuid::parse_str(id.as_str().unwrap()).unwrap();
+        assert!(!id.is_nil() && id != row);
+        assert_eq!(header, json!({
+            "op":"queue", "chat":"session", "message_id":row, "command":expected
+        }));
+    }
 }
 
 #[test]

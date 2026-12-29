@@ -48,7 +48,7 @@ impl Chat {
                         .active(|d| d.bg(rgb(HOVER)))
                         .child(icon("chevron-right", metrics::CARET, DIM))
                         .on_click(cx.listener(move |chat, _, _, cx| {
-                            if chat.settings_idle(Page::Root) {
+                            if chat.settings_idle(Page::Tab(Tab::Widgets)) {
                                 chat.settings_page(Page::Widget(widget, None), cx);
                             }
                         }))
@@ -74,7 +74,7 @@ impl Chat {
                     .child(icon("pin", 14., if placement.pinned { BLUE } else { QUIET })),
             )
             .on_click(cx.listener(move |chat, _, _, cx| {
-                if chat.settings_idle(Page::Root) {
+                if chat.settings_idle(Page::Tab(Tab::Widgets)) {
                     let p = chat.look.widgets.entry_mut(widget);
                     p.pinned = !p.pinned;
                     chat.persist();
@@ -91,7 +91,7 @@ impl Chat {
             .justify_end()
             .child(toggle(placement.visible, self.radii(), cx))
             .on_click(cx.listener(move |chat, _, _, cx| {
-                if chat.settings_idle(Page::Root) {
+                if chat.settings_idle(Page::Tab(Tab::Widgets)) {
                     let p = chat.look.widgets.entry_mut(widget);
                     p.visible = !p.visible;
                     chat.persist();
@@ -114,7 +114,7 @@ impl Chat {
                 row()
                     .min_h(height)
                     .justify_between()
-                    .child(heading("Виджеты").min_w_0())
+                    .child(heading(Tab::Widgets.title()).min_w_0())
                     .when(changed, |d| {
                         d.child(self.reset_mark(
                             "reset-layout",

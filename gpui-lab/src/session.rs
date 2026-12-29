@@ -1547,6 +1547,29 @@ impl Thread {
             .and_then(|offset| self.rows.get(self.start + offset))
             .filter(|m| m.streaming && !m.text.is_empty() && matches!(m.role, Role::Assistant))
     }
+    // No actions for archive rows or legacy servers. Never infer a right to
+    // mutate the queue from display text, a row index, or a localized label.
+    pub(crate) fn queue_entry(&self, index: usize) -> Option<(uuid::Uuid, crate::wire::QueueControl, &str)> {
+        if index < self.start { return None; }
+        let row = self.rows.get(index)?;
+        let id = uuid::Uuid::parse_str(row.id.strip_prefix("queued-")?).ok()?;
+        let control = *self.tail.queue_controls.get(&id)?;
+        let (_, text) = queued_text(row)?;
+        Some((id, control, text))
+    }
+
+    /// Only the live suffix is authoritative; never walk archived pages on a tap.
+    pub(crate) fn queue_command(&self, id: uuid::Uuid, op: crate::wire::QueueOp) -> Option<&str> {
+        use crate::wire::QueueOp;
+        let (_, control, text) = (self.start..self.rows.len()).rev()
+            .filter_map(|i| self.queue_entry(i)).find(|entry| entry.0 == id)?;
+        match op {
+            QueueOp::Edit { bytes } if !control.editable || text.len() != bytes => None,
+            QueueOp::Resend if !control.retained || self.tail.run_id.is_some() => None,
+            _ => Some(text),
+        }
+    }
+
     pub fn thinking(&self) -> bool {
         self.busy() && self.tail.requests.is_empty() && self.live_answer().is_none()
     }
@@ -3637,6 +3660,37 @@ mod tests {
         assert_eq!(s.previous(), Some(first));
         assert_eq!(s.answer(0), "new");
     }
+    #[test]
+    fn queue_controls_belong_only_to_the_current_live_message() {
+        let id = uuid::Uuid::from_u128(9);
+        let mut thread = Thread::default();
+        let mut state = State::default();
+        state.messages.push(text(&format!("queued-{id}"), Role::User, "В очереди · Черновик · ✦"));
+        thread.replace(state.clone());
+        assert!(thread.queue_entry(0).is_none());
+        let control = crate::wire::QueueControl { retained: false, editable: true };
+        state.queue_controls.insert(id, control);
+        thread.replace(state);
+        assert_eq!(thread.queue_entry(0), Some((id, control, "Черновик · ✦")));
+        use crate::wire::QueueOp::*;
+        let text = "Черновик · ✦";
+        let edit = Edit { bytes: text.len() };
+        assert_eq!(thread.queue_command(id, edit), Some(text));
+        assert_eq!(thread.queue_command(id, Edit { bytes: 1 }), None);
+        assert_eq!(thread.queue_command(id, Resend), None);
+        assert_eq!(thread.queue_command(id, Discard), Some(text));
+        let control = thread.tail.queue_controls.get_mut(&id).unwrap();
+        control.editable = false;
+        control.retained = true;
+        assert_eq!(thread.queue_command(id, edit), None);
+        assert_eq!(thread.queue_command(id, Resend), Some(text));
+        thread.tail.run_id = Some("new".into());
+        assert_eq!(thread.queue_command(id, Resend), None);
+        assert_eq!(thread.queue_command(uuid::Uuid::from_u128(10), Discard), None);
+        thread.start = 1;
+        assert!(thread.queue_entry(0).is_none());
+    }
+
     #[test]
     fn thinking_is_between_the_active_row_and_queue_not_on_top_of_a_stream_or_prompt() {
         let mut s = Thread::default();

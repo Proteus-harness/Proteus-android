@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 // Also exercised by host tests, without linking the Android GPUI backend.
 #[path = "ui/settings/choices.rs"]
 pub(crate) mod choices;
+#[path = "ui/settings/nav.rs"]
+pub(crate) mod settings_nav;
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "snake_case")]

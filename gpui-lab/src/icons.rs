@@ -63,6 +63,7 @@ icons!("proteus-android/icons/";
     "pin",
     "search",
     "palette",
+    "pencil",
     "blocks",
     "brain",
 );

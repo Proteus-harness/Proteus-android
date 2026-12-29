@@ -42,6 +42,7 @@ impl Original {
 #[derive(Default)]
 pub(crate) struct Submissions {
     pending: Option<Original>,
+    pending_edit: Option<String>,
     retained: Vec<(Uuid, Original)>,
 }
 impl Submissions {
@@ -69,7 +70,35 @@ impl Submissions {
     pub fn acknowledge(&mut self) {
         self.pending = None;
     }
+    /// Keep the exact text across a racing snapshot or lost acknowledgement.
+    /// Do not touch the field (or automatically submit anything) before ACK.
+    pub fn begin_edit(&mut self, text: &str) {
+        debug_assert!(self.pending_edit.is_none() && self.pending.is_none());
+        self.pending_edit = Some(text.to_owned());
+    }
+
+    pub fn reject_edit(&mut self) {
+        self.pending_edit = None;
+    }
+
+    pub fn finish_edit(&mut self, show: bool, editor: &mut Draft, file: &mut Attachment) {
+        let Some(text) = self.pending_edit.take() else { return; };
+        let mut input = Draft::default();
+        input.paste(text);
+        let id = Uuid::new_v4();
+        self.retained.push((id, Original { input, file: None, sending: None }));
+        if show {
+            self.restore(id, editor, file);
+        }
+    }
+
     pub fn interrupted(&mut self, editor: &mut Draft, file: &mut Attachment) -> bool {
+        if self.pending_edit.is_some() {
+            // A lost response can't prove whether Core removed the message.
+            // Offer a separate recovery draft instead of overwriting the field.
+            self.finish_edit(false, editor, file);
+            return true;
+        }
         let Some(old) = self.pending.take() else {
             return false;
         };
@@ -148,6 +177,42 @@ fn caption_prefix(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_queue_row_waits_for_ack_and_keeps_the_current_input_and_attachment() {
+        let mut drafts = Submissions::default();
+        let mut editor = Draft::default();
+        let mut file = Some(Arc::new(Upload { name: "local.txt".into(), bytes: vec![42] }));
+        editor.paste("мой текст".into());
+        drafts.begin_edit("✦ новый\nтекст");
+        assert_eq!(editor.text, "мой текст");
+        drafts.finish_edit(true, &mut editor, &mut file);
+        assert!(file.is_none());
+        assert_eq!(editor.text, "✦ новый\nтекст");
+        assert_eq!(editor.selection, editor.text.len()..editor.text.len());
+        let (key, label) = drafts.drafts().next().unwrap();
+        assert_eq!(label, "мой текст");
+        drafts.restore(key, &mut editor, &mut file);
+        assert_eq!(file.unwrap().bytes, [42]);
+        assert_eq!(editor.text, "мой текст");
+    }
+
+    #[test]
+    fn consumed_queue_row_is_not_restored_but_a_lost_ack_is_recoverable_once() {
+        let mut drafts = Submissions::default();
+        let mut editor = Draft::default();
+        let mut file = None;
+        editor.paste("draft".into());
+        drafts.begin_edit("already sent");
+        drafts.reject_edit();
+        assert!(!drafts.interrupted(&mut editor, &mut file));
+        assert!(!drafts.has_retained());
+        drafts.begin_edit("check first");
+        assert!(drafts.interrupted(&mut editor, &mut file));
+        assert!(!drafts.interrupted(&mut editor, &mut file));
+        assert_eq!(drafts.drafts().map(|d| d.1).collect::<Vec<_>>(), ["check first"]);
+        assert_eq!(editor.text, "draft");
+    }
 
     #[test]
     fn draft_caption_keeps_the_trim_line_and_scalar_order() {

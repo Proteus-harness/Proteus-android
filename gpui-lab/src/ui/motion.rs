@@ -180,3 +180,64 @@ impl Render for SpinnerView {
         }.into_any_element()
     }
 }
+
+use crate::animation::jump::{self, Glyph};
+
+pub(super) fn jump_icon(chat: &Chat, frame: Frame<()>) -> AnyElement {
+    // A saved child is a read-only snapshot, not its parent's live run.
+    let live = chat.ready && chat.document.is_none();
+    let shown = chat.show_jump && chat.selected.is_none() && chat.panel.is_none();
+    match jump::glyph(&chat.thread, live, shown, &chat.panel_layer, frame) {
+        Glyph::Arrow => icon("arrow-down", 16., INK).into_any_element(),
+        Glyph::Still => dots(None).into_any_element(),
+        Glyph::Wave => JumpWave.into_any_element(),
+    }
+}
+
+fn dots(phase: Option<f32>) -> Div {
+    row().size(px(16.)).justify_center().gap(px(2.)).children((0..3).map(|index| {
+        let lift = jump::lift(phase, index);
+        div().relative().top(px(-2. * lift)).size(px(3.)).rounded_full()
+            .bg(Hsla::from(rgb(QUIET)).opacity(0.65 + 0.35 * lift))
+    }))
+}
+
+#[derive(IntoElement)]
+struct JumpWave;
+
+impl RenderOnce for JumpWave {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Unlike use_keyed_state, this does not observe the leaf from Chat.
+        // Unmounting drops both the view and its paint-time subscription.
+        w.with_global_id("jump-wave".into(), |id, w| {
+            w.with_element_state(id, |old: Option<Entity<JumpDots>>, w| {
+                let view = old.unwrap_or_else(|| cx.new(|cx| JumpDots {
+                    _visibility: cx.observe_window_visibility(w, |_, _, w, cx| {
+                        if w.is_visible() && w.is_window_active() {
+                            cx.notify();
+                        } else {
+                            pause(cx);
+                        }
+                    }),
+                }));
+                (view.clone(), view)
+            })
+        })
+    }
+}
+
+struct JumpDots {
+    _visibility: Subscription,
+}
+
+impl Render for JumpDots {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let phase = phase(w, cx);
+        let child = dots(phase);
+        if phase.is_some() {
+            Ticking { child, second: None }.into_any_element()
+        } else {
+            child.into_any_element()
+        }
+    }
+}

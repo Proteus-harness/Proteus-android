@@ -767,6 +767,17 @@ impl Chat {
             {
                 return;
             }
+            if let Query::Do(Action::Queue(id, command)) = &q {
+                use crate::wire::QueueOp;
+                if self.picking || self.panel.is_some() || self.child.is_some()
+                    || self.active.as_deref() != Some(self.thread.tail.chat.as_str()) { return; }
+                // Revalidate the UUID in this visit. Prepending history may
+                // have changed the row ordinal since the tap target was drawn.
+                let Some(text) = self.thread.queue_command(*id, *command) else { return; };
+                if matches!(command, QueueOp::Edit { .. }) {
+                    self.submissions.begin_edit(text);
+                }
+            }
             self.pending = true;
             if matches!(q, Query::Do(Action::Send(..))) {
                 w.notify_text_input_changed(&self.focus);
@@ -872,6 +883,18 @@ impl Chat {
                     }
                     Ok(Reply::Ok) => match q {
                         Query::Do(Action::Forget) => chat.forget_local(w, cx),
+                        Query::Do(Action::Queue(_, wire::QueueOp::Edit { .. })) => {
+                            let show = chat.panel.is_none() && chat.child.is_none() && !chat.picking;
+                            chat.submissions.finish_edit(show, &mut chat.editor, &mut chat.attachment);
+                            if show {
+                                chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
+                                chat.focus.focus(w, cx);
+                                chat.changed(w, cx);
+                            }
+                        }
+                        Query::Do(Action::Queue(_, wire::QueueOp::Resend)) => {
+                            if chat.scroll_revision.get() == scroll_revision { chat.return_to_live(); }
+                        }
                         Query::Do(Action::Answer(..)) => {
                             if let Some(revision) = input_revision {
                                 chat.thread.acknowledge_input_answer(revision);
@@ -896,6 +919,13 @@ impl Chat {
                     // notice. Link and access failures still go to lost().
                     Err(e) if stale_detail_error && !matches!(e, Failure::Link | Failure::Denied) => {}
                     Err(e) => {
+                        if matches!(q, Query::Do(Action::Queue(_, wire::QueueOp::Edit { .. }))) {
+                            if e.send_delivery_uncertain() || e == Failure::Denied {
+                                chat.unconfirmed |= chat.submissions.interrupted(&mut chat.editor, &mut chat.attachment);
+                            } else {
+                                chat.submissions.reject_edit();
+                            }
+                        }
                         let sending = matches!(q, Query::Do(Action::Send(..)));
                         let tool_detail = matches!(q, Query::Detail(..));
                         // The request is finished. Release its text handle

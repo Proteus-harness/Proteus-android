@@ -10,7 +10,7 @@ mod settings;
 mod transcript;
 mod widgets;
 use crate::animation::{Frame, Glide, Layer, Step};
-use crate::appearance::Appearance;
+use crate::appearance::{Appearance, settings_nav::Navigation};
 use crate::history::Pager;
 use crate::layout::{Lane, Widget};
 use crate::{
@@ -23,7 +23,6 @@ use crate::{
 };
 use components::*;
 use gpui::{prelude::*, *};
-use settings::Page;
 use std::{
     cell::{Cell, OnceCell},
     collections::HashMap,
@@ -149,8 +148,7 @@ pub struct Chat {
     menu_layer: Layer<Bounds<Pixels>>,
     mono: Option<SharedString>,
     look: Appearance,
-    page: Page,
-    settings_scroll: [ScrollHandle; 2],
+    settings_nav: Navigation<ScrollHandle>,
     motion_menu: Option<Bounds<Pixels>>,
     motion_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     effort_thumb: std::rc::Rc<std::cell::Cell<Option<f32>>>,
@@ -271,8 +269,7 @@ impl Chat {
                 .find(|name| matches!(name.as_str(), "Droid Sans Mono" | "Roboto Mono"))
                 .map(Into::into),
             look,
-            page: Page::Root,
-            settings_scroll: Default::default(),
+            settings_nav: Navigation::default(),
             motion_menu: None,
             motion_anchor: Default::default(),
             effort_thumb: Default::default(),
@@ -368,8 +365,9 @@ impl Chat {
                 && matches!(self.panel, Some(Panel::Models | Panel::ModelList))
                 && matches!(panel, Panel::Models | Panel::ModelList)
         });
-        if panel == Panel::Appearance && self.panel != Some(Panel::Forget) {
-            self.page = Page::Root;
+        if panel == Panel::Appearance {
+            self.settings_nav.open(self.panel == Some(Panel::Forget), self.paired);
+            self.menu_layer = Layer::default();
         }
         let keep = composer_overlay(Some(panel)) && composer_overlay(self.panel) && !self.show_search;
         self.reset_panel(keep, window, cx);
@@ -673,6 +671,9 @@ impl Render for Chat {
             self.context_chart.clear();
         }
         let settings = panel.filter(|f| f.value == Panel::Appearance);
+        if settings.is_some() {
+            self.settings_nav.sync_pairing(self.paired);
+        }
         let menu = motion::frame(&mut self.menu_layer, self.motion_menu, w, cx);
         let jump = motion::frame(
             &mut self.jump_layer,
@@ -785,7 +786,8 @@ impl Render for Chat {
             })
             .when_some(panel, |root, frame| {
                 if frame.value == Panel::Appearance {
-                    let page = self.settings(cx).bg(rgb(RAIL)).occlude();
+                    let width = w.viewport_size().width - safe.left - safe.right;
+                    let page = self.settings(width, w.rem_size(), cx).bg(rgb(RAIL)).occlude();
                     root.child(
                         col()
                             .absolute()
@@ -847,8 +849,10 @@ impl Chat {
             cx.notify();
             return;
         }
-        if self.panel == Some(Panel::Appearance) && self.page != Page::Root {
-            self.settings_page(Page::Root, cx);
+        if self.panel == Some(Panel::Appearance)
+            && let Some(parent) = self.settings_nav.page.parent()
+        {
+            self.settings_page(parent, cx);
             return;
         }
         if self.panel == Some(Panel::Sessions) && self.show_search {

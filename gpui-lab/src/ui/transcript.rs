@@ -987,7 +987,7 @@ impl Chat {
                             .rounded_full()
                             .bg(rgb(FIELD))
                             .justify_center()
-                            .child(icon("arrow-down", 16., INK)),
+                            .child(motion::jump_icon(self, frame)),
                     )
                     .on_click(cx.listener(move |chat, _, _, cx| {
                         chat.jump_from_rendered_visit(visit, cx);
@@ -1088,7 +1088,7 @@ impl Chat {
                                     ).child(self.selectable(k, text, vec![], cx)));
                                 }
                                 if let Some((label, _)) = queue {
-                                    user = user.child(small().line_height(px(20.)).child(label));
+                                    user = user.child(self.queue_footer(*n, k, label, cx));
                                 } else if history::source(&m.id) == m.id {
                                     // Prefix pages are separate virtual rows, not separate prompts.
                                     user = user.children(self.user_footer(*n, m, k, cx));
@@ -1147,6 +1147,34 @@ impl Chat {
     fn copy_button(&self, id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
         button(id, label).min_h(px(self.look.rows().picker))
             .rounded(self.control_radius())
+    }
+
+    fn queue_footer(&self, index: usize, k: usize, label: &'static str, cx: &Context<Self>) -> Div {
+        use crate::wire::QueueOp;
+        let mut footer = row().justify_end().child(small().line_height(px(20.)).child(label));
+        let Some((id, control, text)) = self.thread.queue_entry(index) else { return footer; };
+        let visit = self.visit;
+        let enabled = !self.pending && !self.picking && self.ready && self.link.is_some();
+        let action = |key: &'static str, name: &'static str, glyph: &'static str, op: QueueOp, available: bool| {
+            self.copy_button((key, k), name).min_w(px(self.look.rows().picker))
+                .child(icon(glyph, 15., DIM))
+                .when(!enabled || !available, |b| b.opacity(0.42))
+                .when(enabled && available, |b| b.on_click(cx.listener(move |chat, _, w, cx| {
+                    cx.stop_propagation();
+                    if chat.visit == visit && chat.panel.is_none() {
+                        chat.query(Query::Do(Action::Queue(id, op)), w, cx);
+                    }
+                })))
+        };
+        if control.retained {
+            footer = footer.child(action("resend-queue", "Отправить черновик", "arrow-up",
+                QueueOp::Resend, self.thread.tail.run_id.is_none()));
+        }
+        let edit = if control.editable { "Вернуть в поле для редактирования" }
+            else { "Редактирование доступно на компьютере" };
+        let discard = if control.retained { "Удалить черновик" } else { "Убрать из очереди" };
+        footer.child(action("edit-queue", edit, "pencil", QueueOp::Edit { bytes: text.len() }, control.editable))
+            .child(action("discard-queue", discard, "x", QueueOp::Discard, true))
     }
 
     fn user_footer(&self, index: usize, m: &Message, k: usize, cx: &Context<Self>) -> Option<Div> {
