@@ -104,22 +104,20 @@ impl Chat {
             .flex_none()
             .child(
                 row()
-                    .h(px(32.))
+                    .min_h(px(44.))
                     .justify_between()
                     .child(heading("Виджеты"))
                     .when(changed, |d| {
-                        d.child(
-                            button("reset-layout", "Сбросить расположение виджетов")
-                                .min_h(px(32.))
-                                .child(icon("rotate-cw", 15., QUIET))
-                                .on_click(cx.listener(|chat, _, _, cx| {
-                                    if chat.on_settings_page(Page::Root) {
-                                        chat.look.widgets = Layout::default();
-                                        chat.persist();
-                                        cx.notify();
-                                    }
-                                })),
-                        )
+                        d.child(self.reset_mark(
+                            "reset-layout",
+                            "Расположение виджетов",
+                            cx,
+                            |chat, cx| {
+                                chat.look.widgets = Layout::default();
+                                chat.persist();
+                                cx.notify();
+                            },
+                        ))
                     }),
             )
             .child(rows)
@@ -178,26 +176,17 @@ impl Chat {
             Widget::Quota => page
                 .child(empty(|p| &mut p.hide_empty_quota))
                 .child(ring(|p| &mut p.quota))
-                .child(
-                    self.card().child(
-                        setting("Скрывать нулевой баланс кредитов")
-                            .id("zero-credits")
-                            .active(|d| d.bg(rgb(HOVER)))
-                            .child(toggle(
-                                self.look.indicators.hide_zero_credits,
-                                self.corners(),
-                                cx,
-                            ))
-                            .on_click(cx.listener(|chat, _, _, cx| {
-                                if chat.on_settings_page(Page::Widget(Widget::Quota)) {
-                                    let hide = &mut chat.look.indicators.hide_zero_credits;
-                                    *hide = !*hide;
-                                    chat.persist();
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-                ),
+                .child(self.card().child({
+                    let name = "Скрывать нулевой баланс кредитов";
+                    self.switch_row(
+                        setting(name).id("zero-credits"),
+                        name,
+                        self.look.indicators.hide_zero_credits,
+                        Preferences::default().hide_zero_credits,
+                        cx,
+                        |chat, value| chat.look.indicators.hide_zero_credits = value,
+                    )
+                })),
             Widget::Speed => page
                 .child(self.widget_choice(
                     "Точность",
@@ -254,15 +243,14 @@ impl Chat {
             }
         };
         let header = row()
-            .min_h(px(32.))
+            .min_h(px(44.))
             .justify_between()
-            .child(heading(title))
+            .child(heading(title).min_w_0())
             .when(current != default, |d| {
                 d.child(
-                    button((title, choices.len()), "Сбросить")
-                        .min_h(px(32.))
-                        .child(icon("rotate-cw", 15., QUIET))
-                        .on_click(cx.listener(move |chat, _, _, cx| choose(chat, default, cx))),
+                    self.reset_mark((title, choices.len()), title, cx, move |chat, cx| {
+                        choose(chat, default, cx)
+                    }),
                 )
             });
         let rows = choices.iter().enumerate().map(|(i, &(value, label))| {

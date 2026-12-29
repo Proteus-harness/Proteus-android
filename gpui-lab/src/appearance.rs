@@ -218,8 +218,8 @@ impl Appearance {
             self.order[to..=from].rotate_right(1);
         }
     }
-    pub fn caption(&self, timestamp: Option<i64>, turn: &TurnInfo) -> String {
-        let time = timestamp
+    pub fn local_time(&self, timestamp: Option<i64>) -> Option<String> {
+        timestamp
             .filter(|_| self.show_time)
             .and_then(DateTime::from_timestamp_millis)
             .map(|t| {
@@ -234,9 +234,11 @@ impl Appearance {
                 let mut text = String::with_capacity(capacity);
                 local.format(pattern).write_to(&mut text).expect("fixed turn time format");
                 text
-            });
+            })
+    }
+    pub fn caption(&self, timestamp: Option<i64>, turn: &TurnInfo) -> String {
         Caption {
-            time,
+            time: self.local_time(timestamp),
             input: turn.input_tokens,
             output: turn.output_tokens,
             cached: turn.cached_input_tokens,

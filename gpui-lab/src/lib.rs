@@ -46,6 +46,10 @@ mod remote;
 mod session;
 #[cfg(any(test, target_os = "android"))]
 mod session_catalog;
+#[cfg(any(test, target_os = "android"))]
+mod slider;
+#[cfg(any(test, target_os = "android"))]
+mod transcript_actions;
 #[cfg(target_os = "android")]
 #[path = "../../branding/shared.rs"]
 mod shared;

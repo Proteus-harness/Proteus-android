@@ -3,8 +3,10 @@
 use super::{link::HistoryLoad, *};
 use crate::{
     draft::words,
+    history,
     markup::{self, Block},
-    session::{ToolGroup, ToolStatus, tool_chain},
+    session::{ToolGroup, ToolStatus},
+    transcript_actions::{ToolDisclosure, tool_header, user_copy},
     spacing,
     tool_preview::{self, ToolText},
 };
@@ -483,36 +485,6 @@ pub(super) struct SavedAnchor {
 }
 type Anchor = Option<SavedAnchor>;
 
-#[derive(Clone, Copy)]
-enum ToolDisclosure<'a> {
-    Group { key: &'a str, member: &'a str },
-    Block { key: &'a str, member: &'a str },
-    Row(&'a str),
-}
-
-impl<'a> ToolDisclosure<'a> {
-    fn key(self) -> &'a str {
-        match self {
-            Self::Group { key, .. } | Self::Block { key, .. } | Self::Row(key) => key,
-        }
-    }
-
-    fn matches(self, row: &Row, thread: &Thread) -> bool {
-        let Row::Tools(range, _) = row else { return false };
-        let member = match self {
-            Self::Group { key, member } => {
-                if key.strip_prefix("chain:") != Some(tool_chain(&thread.rows[range.start])) {
-                    return false;
-                }
-                member
-            }
-            Self::Block { member, .. } => member,
-            Self::Row(id) => id,
-        };
-        range.clone().any(|i| thread.rows[i].id == member)
-    }
-}
-
 // Neither the movable load-more control nor the transient Activity row
 // is a stable reading anchor. Prefer the next content, or the preceding
 // content when Activity is the final item.
@@ -846,8 +818,10 @@ impl Chat {
         // Only the receiving row (or its compact group) can change height.
         // A late result must not move the reader to a different tool.
         let Some(index) = self.thread.find_live_tool_row(&self.items, row) else { return };
-        if self.look.compact_tools && let Row::Tools(range, _) = &self.items[index] {
-            let group = format!("chain:{}", tool_chain(&self.thread.rows[range.start]));
+        if let Row::Tools(range, _) = &self.items[index]
+            && let Some(chain) = tool_header(&self.thread, range)
+        {
+            let group = format!("chain:{chain}");
             if !self.thread.open.contains(&group)
                 && self.disclosures.progress(&group, false, Instant::now()).is_none()
             {
@@ -1199,6 +1173,9 @@ impl Chat {
                                 }
                                 if let Some((label, _)) = queue {
                                     user = user.child(small().line_height(px(20.)).child(label));
+                                } else if history::source(&m.id) == m.id {
+                                    // Prefix pages are separate virtual rows, not separate prompts.
+                                    user = user.children(self.user_footer(*n, m, k, cx));
                                 }
                                 body.child(user)
                             }
@@ -1249,6 +1226,41 @@ impl Chat {
         }
         body.into_any_element()
     }
+    fn user_footer(&self, index: usize, m: &Message, k: usize, cx: &Context<Self>) -> Option<Div> {
+        let copyable = !m.text.trim_start().is_empty();
+        let caption = if self.copied == Some((k, true)) {
+            "Скопирована часть сообщения".to_owned()
+        } else {
+            self.look.local_time(m.timestamp_ms).unwrap_or_default()
+        };
+        if !copyable && caption.is_empty() {
+            return None;
+        }
+        let visit = self.visit;
+        Some(row().w_full().min_w_0().justify_end()
+            .when(copyable, |footer| {
+                let id = m.id.clone();
+                footer.child(
+                    button(("copy-user", k), "Копировать сообщение")
+                        .child(if self.copied.is_some_and(|(id, _)| id == k) {
+                            icon("check", 16., GREEN)
+                        } else {
+                            icon("copy", 16., DIM)
+                        })
+                        .on_click(cx.listener(move |chat, _, _, cx| {
+                            if chat.visit == visit && chat.panel.is_none()
+                                && let Some((text, partial)) = user_copy(&chat.thread, index, &id)
+                            {
+                                chat.copy(text, k, partial, cx);
+                            }
+                        })),
+                )
+            })
+            .when(!caption.is_empty(), |footer| {
+                footer.child(small().min_w_0().truncate().child(caption))
+            }))
+    }
+
     fn toggle_tool(
         &mut self,
         target: ToolDisclosure<'_>,
@@ -1270,10 +1282,7 @@ impl Chat {
             return false;
         };
         let id = target.key();
-        let open = !self.thread.open.remove(id);
-        if open {
-            self.thread.open.insert(id.to_owned());
-        }
+        let open = target.toggle(&mut self.thread, &self.items[index], self.look.compact_tools);
         self.list.pause_following_tail();
         if motion::moves(cx) {
             // One tool/block ID belongs to one virtual row. A chain key
@@ -1306,10 +1315,9 @@ impl Chat {
         let visit = self.visit;
         let now = Instant::now();
         let rows = self.thread.rows.range(r.clone());
-        let compact = if self.look.compact_tools && !(r.len() == 1 && self.thread.rows[r.start].child.is_some()) {
-            let first = &self.thread.rows[r.start];
-            let id = format!("chain:{}", tool_chain(first));
-            let member = first.id.clone();
+        let compact = if let Some(chain) = tool_header(&self.thread, &r) {
+            let id = format!("chain:{chain}");
+            let member = self.thread.rows[r.start].id.clone();
             let open = self.thread.open.contains(&id);
             let group = key(&id, 0);
             let progress = self.disclosures.progress(&id, open, now);
@@ -1370,8 +1378,9 @@ impl Chat {
                 .when(grouped, |d| d.pl_4())
                 .when(layout.is_some_and(|l| l.parent.is_some()), |d| d.ml_4());
             let heading = Self::tool_line(("tool", k), name.clone(), grouped)
+                .when(!grouped && expandable, |d| d.min_h(px(42.)))
                 .child(status_glyph(glyph, color))
-                .child(div().text_size(px(14.)).truncate().child(name))
+                .child(div().min_w_0().text_size(px(14.)).truncate().child(name))
                 .when_some(layout.and_then(|l| l.patch), |d, (a, b)| {
                     d.child(small().text_color(rgb(GREEN)).child(format!("+{a}")))
                         .child(small().text_color(rgb(RED)).child(format!("−{b}")))

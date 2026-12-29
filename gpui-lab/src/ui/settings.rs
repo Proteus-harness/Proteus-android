@@ -2,6 +2,9 @@
 mod widgets;
 use super::*;
 use crate::appearance::{Motion, tick};
+pub(super) use crate::slider::Control;
+use crate::slider::write_size;
+use crate::turn_caption::TurnField;
 use std::{cell::Cell, rc::Rc};
 #[path = "../../../branding/contrast.rs"]
 mod contrast;
@@ -37,14 +40,6 @@ pub(super) enum Page {
     Caption,
     Widget(Widget),
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Control {
-    Radius,
-    Scale,
-    Font,
-    Effort,
-}
-
 #[derive(Clone, Copy)]
 enum TranscriptFlag {
     CompactTools,
@@ -118,6 +113,38 @@ fn setting(name: &str) -> Div {
         .gap_2()
         .child(div().flex_1().min_w_0().child(name.to_owned()))
 }
+// Like Desktop's SettingsRow::Fill, wrap the control as a unit instead of
+// squeezing its track. Reserve the reset slot even at the default so a drag
+// never moves the track out from under the finger.
+fn adjustable_row(
+    title: &'static str,
+    reset: Option<Stateful<Div>>,
+    control_width: f32,
+    control: impl IntoElement,
+) -> Div {
+    shared::setting_row()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap_x_2()
+        .child(
+            row()
+                .min_w_0()
+                .max_w_full()
+                .child(div().min_w_0().child(title))
+                .child(div().flex_none().size(px(44.)).children(reset)),
+        )
+        .child(
+            row()
+                .flex_1()
+                .flex_basis(px(control_width))
+                .min_w_0()
+                .min_h(px(44.))
+                .justify_end()
+                .child(control),
+        )
+}
+
 fn toggle(on: bool, radius: Pixels, cx: &App) -> Div {
     // Desktop Switch: 36×20 track, 16px thumb, 2px total inset on both sides.
     let radius = (radius * 0.5).min(px(10.));
@@ -143,39 +170,95 @@ impl Chat {
     fn card(&self) -> Div {
         shared::card(self.corners()).bg(rgb(GROUP)).flex_none()
     }
-    fn toggle_transcript_flag(&mut self, flag: TranscriptFlag, cx: &mut Context<Self>) {
-        match flag {
-            TranscriptFlag::CompactTools => self.look.compact_tools = !self.look.compact_tools,
-            TranscriptFlag::AutoScroll => {
-                self.look.autoscroll = !self.look.autoscroll;
-                self.list.set_follow_mode(if self.look.autoscroll {
-                    FollowMode::Tail
-                } else {
-                    FollowMode::Normal
-                });
+    // The reset is a separate touch target, even inside a tappable switch row.
+    fn reset_mark(
+        &self,
+        id: impl Into<ElementId>,
+        title: &'static str,
+        cx: &Context<Self>,
+        reset: impl Fn(&mut Chat, &mut Context<Chat>) + 'static,
+    ) -> Stateful<Div> {
+        let owner = self.page;
+        button(id, format!("Сбросить: {title}"))
+            .size(px(44.))
+            .child(icon("rotate-cw", 16., QUIET))
+            .on_click(cx.listener(move |chat, _, _, cx| {
+                cx.stop_propagation();
+                if chat.on_settings_page(owner)
+                    && chat.slider.is_none()
+                    && chat.reorder.is_none()
+                    && chat.motion_menu.is_none()
+                {
+                    reset(chat, cx);
+                }
+            }))
+    }
+
+    fn switch_row(
+        &self,
+        line: Stateful<Div>,
+        name: &'static str,
+        current: bool,
+        default: bool,
+        cx: &Context<Self>,
+        set: impl Fn(&mut Chat, bool) + Copy + 'static,
+    ) -> Stateful<Div> {
+        let owner = self.page;
+        let apply = move |chat: &mut Chat, value, cx: &mut Context<Chat>| {
+            if chat.on_settings_page(owner) && chat.reorder.is_none() {
+                set(chat, value);
+                chat.persist();
+                cx.notify();
             }
-        }
-        self.persist();
-        if matches!(flag, TranscriptFlag::CompactTools) {
-            self.reproject_tool_rows();
-        }
-        cx.notify();
+        };
+        line.aria_label(name)
+            .active(|d| d.bg(rgb(HOVER)))
+            .when(current != default, |d| {
+                d.child(
+                    self.reset_mark(format!("reset-{name}"), name, cx, move |chat, cx| {
+                        apply(chat, default, cx);
+                    }),
+                )
+            })
+            .child(toggle(current, self.corners(), cx))
+            .on_click(cx.listener(move |chat, _, _, cx| apply(chat, !current, cx)))
     }
 
     fn flag(&self, flag: TranscriptFlag, cx: &Context<Self>) -> Stateful<Div> {
-        let (name, on) = match flag {
-            TranscriptFlag::CompactTools => ("Группировать вызовы", self.look.compact_tools),
-            TranscriptFlag::AutoScroll => ("Автопрокрутка", self.look.autoscroll),
+        let defaults = Appearance::default();
+        let (name, on, default) = match flag {
+            TranscriptFlag::CompactTools => (
+                "Группировать вызовы",
+                self.look.compact_tools,
+                defaults.compact_tools,
+            ),
+            TranscriptFlag::AutoScroll => {
+                ("Автопрокрутка", self.look.autoscroll, defaults.autoscroll)
+            }
         };
-        setting(name)
-            .id(name)
-            .aria_label(name)
-            .active(|d| d.bg(rgb(HOVER)))
-            .child(toggle(on, self.corners(), cx))
-            .on_click(cx.listener(move |chat, _, _, cx| {
-                chat.toggle_transcript_flag(flag, cx);
-            }))
+        self.switch_row(
+            setting(name).id(name),
+            name,
+            on,
+            default,
+            cx,
+            move |chat, value| match flag {
+                TranscriptFlag::CompactTools => {
+                    chat.look.compact_tools = value;
+                    chat.reproject_tool_rows();
+                }
+                TranscriptFlag::AutoScroll => {
+                    chat.look.autoscroll = value;
+                    chat.list.set_follow_mode(if value {
+                        FollowMode::Tail
+                    } else {
+                        FollowMode::Normal
+                    });
+                }
+            },
+        )
     }
+
     fn update_caption_reorder(
         &mut self,
         phase: TouchPhase,
@@ -219,42 +302,41 @@ impl Chat {
 
     fn caption_options(&self, cx: &Context<Self>) -> Div {
         let mut fields = self.card().relative();
+        let defaults = Appearance::default();
         let mut order = self.look.clone();
         if let Some((from, to)) = self.reorder {
             order.move_field(from, to);
         }
         for (i, field) in order.order.iter().copied().enumerate() {
             let name = field.title();
+            let line = shared::setting_row()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .id(("stamp", field as usize))
+                .child(
+                    col()
+                        .flex_none()
+                        .gap(px(3.))
+                        .children((0..3).map(|_| div().h(px(1.)).w(px(12.)).bg(rgb(DIM)))),
+                )
+                .child(div().flex_1().min_w_0().line_clamp(2).child(name))
+                .h(px(44.))
+                .when(self.reorder.is_some_and(|(_, at)| at == i), |d| {
+                    d.bg(rgb(EDGE))
+                });
             fields = fields.child(cell(
-                shared::setting_row()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .id(("stamp", field as usize))
-                    .child(
-                        col()
-                            .flex_none()
-                            .gap(px(3.))
-                            .children((0..3).map(|_| div().h(px(1.)).w(px(12.)).bg(rgb(DIM)))),
-                    )
-                    .child(div().flex_1().min_w_0().child(name))
-                    .aria_label(name)
-                    .h(px(44.))
-                    .when(self.reorder.is_some_and(|(_, at)| at == i), |d| {
-                        d.bg(rgb(EDGE))
-                    })
-                    .active(|d| d.bg(rgb(HOVER)))
-                    .child(toggle(self.look.enabled(field), self.corners(), cx))
-                    .on_click(cx.listener(move |chat, _, _, cx| {
-                        if !chat.on_settings_page(Page::Caption) {
-                            return;
-                        }
-                        let v = chat.look.toggle(field);
-                        *v = !*v;
-                        chat.persist();
+                self.switch_row(
+                    line,
+                    name,
+                    self.look.enabled(field),
+                    defaults.enabled(field),
+                    cx,
+                    move |chat, value| {
+                        *chat.look.toggle(field) = value;
                         chat.list.remeasure();
-                        cx.notify();
-                    })),
+                    },
+                ),
                 i > 0,
             ));
         }
@@ -301,8 +383,45 @@ impl Chat {
             .absolute()
             .inset_0(),
         );
-        fields
+        // Only the fixed-height rows belong to the long-press hit map.
+        let hint = row()
+            .min_h(px(44.))
+            .gap_2()
+            .child(
+                small()
+                    .flex_1()
+                    .min_w_0()
+                    .child("Удерживайте строку и перетащите её, чтобы изменить порядок."),
+            )
+            .when(self.look.order != TurnField::DEFAULT, |d| {
+                d.child(self.reset_mark(
+                    "turn-order-reset",
+                    "Порядок полей подписи",
+                    cx,
+                    |chat, cx| {
+                        chat.look.order = TurnField::DEFAULT;
+                        chat.persist();
+                        chat.list.remeasure();
+                        cx.notify();
+                    },
+                ))
+            });
+        shared::section().flex_none().child(hint).child(fields)
     }
+
+    fn set_motion(&mut self, value: Motion, cx: &mut Context<Self>) {
+        self.motion_menu = None;
+        if self.look.motion != value {
+            self.look.motion = value;
+            cx.set_global(value);
+            if let Some(view) = &self.thinking {
+                view.update(cx, |_, cx| cx.notify());
+            }
+            self.persist();
+        }
+        cx.notify();
+    }
+
     fn motion_selector(&self, cx: &Context<Self>) -> Div {
         let label = MOTIONS
             .into_iter()
@@ -310,8 +429,18 @@ impl Chat {
             .unwrap()
             .1;
         let anchor = self.motion_anchor.clone();
-        setting("Анимации").child(
+        let default = Appearance::default().motion;
+        let reset = (self.look.motion != default).then(|| {
+            self.reset_mark("reset-motion", "Анимации", cx, move |chat, cx| {
+                chat.set_motion(default, cx)
+            })
+        });
+        adjustable_row(
+            "Анимации",
+            reset,
+            150.,
             button("pref-motion", label)
+                .max_w_full()
                 .child(
                     row()
                         .relative()
@@ -332,8 +461,10 @@ impl Chat {
                         .child(motion::selector_caret(self.motion_menu.is_some(), cx)),
                 )
                 .on_click(cx.listener(|chat, _, _, cx| {
-                    chat.motion_menu = Some(chat.motion_anchor.get());
-                    cx.notify();
+                    if chat.on_settings_page(Page::Root) {
+                        chat.motion_menu = Some(chat.motion_anchor.get());
+                        cx.notify();
+                    }
                 })),
         )
     }
@@ -377,14 +508,9 @@ impl Chat {
                     .child(div().flex_1().child(label))
                     .when(selected, |d| d.child(icon("check", 15., BLUE)))
                     .on_click(cx.listener(move |chat, _, _, cx| {
-                        chat.motion_menu = None;
-                        chat.look.motion = value;
-                        cx.set_global(value);
-                        if let Some(view) = &chat.thinking {
-                            view.update(cx, |_, cx| cx.notify());
+                        if chat.on_settings_page(Page::Root) && chat.motion_menu.is_some() {
+                            chat.set_motion(value, cx);
                         }
-                        chat.persist();
-                        cx.notify();
                     }))
             }));
         col()
@@ -553,22 +679,56 @@ impl Chat {
     }
 
     fn numeric(&self, title: &'static str, control: Control, cx: &Context<Self>) -> Div {
-        let (min, max, value, unit) = match control {
-            Control::Font => (12, 22, self.chat_size() as usize, "px"),
-            Control::Scale => (80, 125, (self.widget_scale() * 100.).round() as usize, "%"),
-            Control::Radius => (0, 32, (self.corners() / px(1.)) as usize, "px"),
+        let defaults = Appearance::default();
+        let (min, max, value, unit, changed) = match control {
+            Control::Font => (
+                12,
+                22,
+                self.chat_size() as usize,
+                "px",
+                self.look.text_size != defaults.text_size,
+            ),
+            Control::Scale => (
+                80,
+                125,
+                (self.widget_scale() * 100.).round() as usize,
+                "%",
+                self.look.scale != defaults.scale,
+            ),
+            Control::Radius => (
+                0,
+                32,
+                (self.corners() / px(1.)) as usize,
+                "px",
+                self.look.corners != defaults.corners,
+            ),
             Control::Effort => unreachable!("effort is a model setting"),
         };
-        setting(title).child(
+        let reset = changed.then(|| {
+            self.reset_mark(
+                ("reset-size", control as usize),
+                title,
+                cx,
+                move |chat, cx| {
+                    chat.commit_size(control, None);
+                    cx.notify();
+                },
+            )
+        });
+        adjustable_row(
+            title,
+            reset,
+            192.,
             row()
-                .w(relative(0.55))
-                .min_w(px(136.))
+                .w_full()
+                .max_w(px(280.))
+                .min_w_0()
                 .gap_2()
                 .child(self.track(control, Some(value - min), max - min + 1, cx))
                 .child(
                     div()
                         .flex_none()
-                        .w(px(56.))
+                        .w(px(64.))
                         .text_right()
                         .text_color(rgb(QUIET))
                         .when(control == Control::Font, |d| {
@@ -578,6 +738,16 @@ impl Chat {
                 ),
         )
     }
+
+    fn commit_size(&mut self, key: Control, position: Option<usize>) {
+        if write_size(&mut self.look, key, position) {
+            self.persist();
+            if key == Control::Font {
+                self.list.remeasure();
+            }
+        }
+    }
+
     pub(super) fn scrub(&self, control: Control) -> Option<usize> {
         self.slider
             .filter(|(key, _, view)| {
@@ -619,7 +789,9 @@ impl Chat {
         match phase {
             TouchPhase::Cancelled => self.slider = None,
             TouchPhase::Moved
-                if self.slider.is_some_and(|(_, old, started)| old == n && started == view) =>
+                if self
+                    .slider
+                    .is_some_and(|(_, old, started)| old == n && started == view) =>
             {
                 // This move already owns the slider. Keep it claimed
                 // without invalidating the unchanged preview.
@@ -628,34 +800,11 @@ impl Chat {
             TouchPhase::Moved | TouchPhase::Started => self.slider = Some((key, n, view)),
             TouchPhase::Ended => {
                 self.slider = None;
-                let changed = match key {
-                    Control::Radius => {
-                        let value = n as f32;
-                        std::mem::replace(&mut self.look.corners, value) != value
-                    }
-                    Control::Scale => {
-                        let value = (n + 80) as f32 / 100.;
-                        std::mem::replace(&mut self.look.scale, value) != value
-                    }
-                    Control::Font => {
-                        let value = (n + 12) as u8;
-                        std::mem::replace(&mut self.look.text_size, value) != value
-                    }
-                    Control::Effort => {
-                        self.choose_option(view, "reasoning_effort", n, w, cx);
-                        return true;
-                    }
-                };
-                // Tapping the current tick or dragging away and back still
-                // clears the preview, but does not change the transcript.
-                if changed {
-                    self.persist();
-                    // Radius changes paint/clip shape only. Keep measurements
-                    // for all archived rows; the regular notify repaints them.
-                    if key == Control::Font {
-                        self.list.remeasure();
-                    }
+                if key == Control::Effort {
+                    self.choose_option(view, "reasoning_effort", n, w, cx);
+                    return true;
                 }
+                self.commit_size(key, Some(n));
             }
         }
         cx.notify();
