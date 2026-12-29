@@ -50,13 +50,15 @@ impl Chat {
     fn select_from_sessions(
         &mut self,
         id: &str,
+        index: usize,
         visit: u64,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.visit == visit
             && self.panel == Some(Panel::Sessions)
-            && self.sessions.iter().any(|s| s.id.as_str() == id)
+            && (self.sessions.get(index).is_some_and(|s| s.id.as_str() == id)
+                || self.sessions.iter().any(|s| s.id.as_str() == id))
         {
             self.select(id.to_owned(), w, cx);
         }
@@ -120,7 +122,7 @@ impl Chat {
                         .when(s.running, |d| d.child(motion::spinner(16., GREEN)))
                         .on_click(
                             cx.listener(move |chat, _, w, cx| {
-                                chat.select_from_sessions(id.as_str(), visit, w, cx)
+                                chat.select_from_sessions(id.as_str(), i, visit, w, cx)
                             }),
                         ),
                 );

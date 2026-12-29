@@ -31,6 +31,7 @@ struct Pending {
     kind: i32,
     tx: async_channel::Sender<Pick>,
     bytes: Vec<u8>,
+    deferred_size_hint: usize,
 }
 impl Pending {
     fn matches(&self, kind: i32, token: i64) -> bool {
@@ -44,15 +45,19 @@ impl Pending {
         }
         let capacity = self.bytes.capacity();
         if needed > capacity {
+            let hinted = size_hint.min(MAX_UPLOAD_BYTES);
+            let defer_hint = capacity == 0 && needed < FILE_CHUNK && hinted > FILE_CHUNK;
             let target = if capacity == 0 {
-                size_hint.min(MAX_UPLOAD_BYTES).max(FILE_CHUNK)
+                if defer_hint { FILE_CHUNK } else { hinted.max(FILE_CHUNK) }
             } else {
-                capacity.saturating_mul(2).min(MAX_UPLOAD_BYTES)
+                capacity.saturating_mul(2).min(MAX_UPLOAD_BYTES).max(self.deferred_size_hint)
             }
             .max(needed);
             if self.bytes.try_reserve_exact(target - self.bytes.len()).is_err() {
                 return false;
             }
+            // Java reports the provider's hint on the first chunk only.
+            self.deferred_size_hint = if defer_hint { hinted } else { 0 };
         }
         self.bytes.extend(bytes.iter().map(|&byte| byte as u8));
         true
@@ -176,6 +181,7 @@ impl Platform {
             kind,
             tx,
             bytes: Vec::new(),
+            deferred_size_hint: 0,
         });
         drop(previous);
         if let Err(error) = self.access(|env, activity| {

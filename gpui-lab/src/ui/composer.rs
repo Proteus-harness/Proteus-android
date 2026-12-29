@@ -30,7 +30,27 @@ fn has_send_text(text: &str) -> bool {
     };
     !first.is_whitespace()
         || chars.next_back().is_some_and(|last| !last.is_whitespace())
-        || !text.trim().is_empty()
+        || {
+            let bytes = text.as_bytes();
+            let rest = if bytes.len() >= 4096
+                && bytes[0] == b' '
+                && bytes.starts_with(&DRAFT_SPACES)
+            {
+                skip_verified_draft_spaces(&text[DRAFT_SPACES.len()..])
+            } else {
+                text
+            };
+            !rest.trim().is_empty()
+        }
+}
+
+const DRAFT_SPACES: [u8; 256] = [b' '; 256];
+#[inline(never)]
+fn skip_verified_draft_spaces(text: &str) -> &str {
+    let (blocks, _) = text.as_bytes().as_chunks::<256>();
+    let skipped = blocks.iter().take_while(|block| *block == &DRAFT_SPACES).count() * DRAFT_SPACES.len();
+    // Every skipped byte is ASCII space, so the offset is UTF-8 aligned.
+    &text[skipped..]
 }
 
 // Android may drain input before painting the replacement handler. Never let
