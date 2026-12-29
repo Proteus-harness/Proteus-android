@@ -137,6 +137,39 @@ pub(crate) mod quota {
         Exhausted,
     }
 
+    #[inline(never)]
+    pub(crate) fn quota_heading_meta(plan: Option<&str>, time: Option<&str>) -> Option<String> {
+        const PREFIX: &str = "· ";
+        const SEP: &str = " · ";
+        let plan = plan.map(str::trim).filter(|s| !s.is_empty());
+        let (first, second) = match (plan, time) {
+            (Some(plan), Some(time)) => (plan, Some(time)),
+            (Some(value), None) | (None, Some(value)) if !value.is_empty() => (value, None),
+            _ => return None,
+        };
+        let extra = second.map_or(0, |text| SEP.len() + text.len());
+        let mut text = String::with_capacity(PREFIX.len() + first.len() + extra);
+        text.push_str(PREFIX);
+        text.push_str(first);
+        if let Some(second) = second {
+            text.push_str(SEP);
+            text.push_str(second);
+        }
+        Some(text)
+    }
+
+    #[cfg(test)]
+    mod heading_tests {
+        use super::quota_heading_meta;
+
+        #[test]
+        fn quota_heading_skips_blank_plan_without_an_extra_separator() {
+            assert_eq!(quota_heading_meta(Some(" "), None), None);
+            assert_eq!(quota_heading_meta(Some(" "), Some("09:41")).as_deref(), Some("· 09:41"));
+            assert_eq!(quota_heading_meta(Some(" Pro "), Some("09:41")).as_deref(), Some("· Pro · 09:41"));
+        }
+    }
+
     pub fn notice(bucket: &QuotaBucket) -> Option<Notice> {
         if bucket.limit_reached == Some(true) {
             Some(Notice::Exhausted)

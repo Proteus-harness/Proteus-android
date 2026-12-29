@@ -83,6 +83,18 @@ pub(super) fn draft_display(text: &str, empty: &'static str) -> SharedString {
     }
 }
 
+// Desktop Textarea: Medium input_px/input_py inside shared::input_body.
+// Allow extra leading for Android's larger chat fonts rather than clipping them.
+fn chat_field<T: Styled>(field: T, font: f32, single_line: bool) -> T {
+    let line = (font * 1.25).max(20.);
+    let field = field.px(px(10.)).py(px(8.)).line_height(px(line));
+    if single_line {
+        field.h(px(line + 16.))
+    } else {
+        field.min_h(px(line + 16.))
+    }
+}
+
 fn has_send_text(text: &str) -> bool {
     // A non-whitespace scalar at either edge is enough. Do not walk
     // a pasted prefix or suffix just to enable Send. Keep the existing
@@ -411,7 +423,7 @@ impl Chat {
         let editor = div()
             .relative()
             .w_full()
-            .min_h(px(24.))
+            .when(target != InputTarget::Chat, |d| d.min_h(px(24.)))
             .child(styled)
             .child(
                 canvas(
@@ -444,10 +456,10 @@ impl Chat {
             .id(("draft", target as usize))
             .track_focus(&self.focus)
             .aria_label(label)
-            .px(px(9.))
-            .pt(px(10.))
-            .pb(px(4.))
-            .min_h(px(42.))
+            .map(|d| match target {
+                InputTarget::Chat => chat_field(d, self.chat_size(), false),
+                _ => d.px(px(9.)).pt(px(10.)).pb(px(4.)).min_h(px(42.)),
+            })
             .when(empty, |d| {
                 let alpha = if target == InputTarget::Chat { 0.65 } else { 1. };
                 d.text_color(Hsla::from(rgb(QUIET)).opacity(alpha))
@@ -553,7 +565,7 @@ impl Chat {
         let visit = self.visit;
         let busy = self.thread.busy();
         let ready = self.can_send();
-        let scale = self.widget_scale();
+        let bar = self.bar_metrics();
         let question = self.thread.tail.requests.first();
         let action = if let Some(question) = question {
             let caption = match question {
@@ -573,36 +585,40 @@ impl Chat {
         } else {
             None
         };
-        let has_dock = self.dragging.is_some() || action.is_some() || self.has_widgets(Lane::Dock, turn);
+        let dock_start = self.badge_strip(Lane::Dock, false, turn, cx);
+        let dock_end = self.badge_strip(Lane::Dock, true, turn, cx);
+        let has_dock = self.dragging.is_some() || action.is_some()
+            || dock_start.is_some() || dock_end.is_some();
         let dock = shared::activity_strip()
             .relative()
-            .min_h(px(40.))
+            .min_h(px(bar.badge_slot + 8.))
             .child(self.lane_bounds(Lane::Dock))
-            // A new metric must not push the whole chat up a second line.
-            // Allow the model title to shrink; only an explicit action below
-            // the strip takes another row.
-            .child(
-                row().w_full().min_w_0().gap_1()
-                    .children(self.badges(Lane::Dock, false, turn, cx))
-                    .child(div().flex_1())
-                    .children(self.badges(Lane::Dock, true, turn, cx)),
-            )
+            .children(dock_start)
+            .children(dock_end.map(|d| d.ml_auto()))
             .when_some(action, |d, a| {
                 d.child(row().w_full().justify_end().child(a))
             });
-        let controls = row()
-            .relative()
-            .w_full()
+
+        let slot = |id: &'static str, label: &'static str| {
+            button(id, label)
+                .min_w(px(bar.button_width))
+                .min_h(px(bar.button_height))
+                .rounded(self.control_radius())
+        };
+        let face = || row().size(px(bar.button)).justify_center().rounded(self.control_radius());
+        let start = self.badge_strip(Lane::Controls, false, turn, cx);
+        let end = self.badge_strip(Lane::Controls, true, turn, cx);
+        let paired = start.is_some() && end.is_some();
+        // Wrap at the group boundary, never between Stop and Queue. With only
+        // one group, give its viewport the remaining width on the same line.
+        let leading = row()
             .min_w_0()
-            .min_h(px(36.))
-            .mx_0()
-            .gap(px(2.))
-            .child(self.lane_bounds(Lane::Controls))
+            .max_w_full()
+            .when(start.is_none(), |d| d.flex_none())
+            .gap_2()
             .child(
-                button("attach", "Вложения и буфер обмена")
-                    .min_w(px(30.))
-                    .min_h(px(36.))
-                    .child(icon("plus", 16. * scale, INK))
+                slot("attach", "Вложения и буфер обмена")
+                    .child(face().child(icon("plus", bar.icon, INK)))
                     .when(!self.demo, |d| {
                         d.on_click(cx.listener(move |chat, _, w, cx| {
                             if chat.visit == visit {
@@ -611,21 +627,17 @@ impl Chat {
                         }))
                     }),
             )
-            .children(self.badges(Lane::Controls, false, turn, cx))
-            .child(div().flex_1())
-            .children(self.badges(Lane::Controls, true, turn, cx))
+            .children(start);
+        let actions = row()
+            .flex_none()
+            .gap(px(2.))
             .when_some(self.thread.tail.run_id.clone(), |el, run| {
                 el.child(
-                    button("stop", "Остановить")
-                        .min_w(px(30.))
-                        .min_h(px(36.))
+                    slot("stop", "Остановить")
                         .child(
-                            row()
-                                .size(px(24. * scale))
-                                .rounded(self.corners() * 0.5)
-                                .justify_center()
+                            face()
                                 .bg(rgb(0x673a3a))
-                                .child(icon("square", 15. * scale, RED)),
+                                .child(icon("square", bar.icon, RED)),
                         )
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             // The visible Stop belongs to this run, not a queued successor.
@@ -635,31 +647,41 @@ impl Chat {
                         })),
                 )
             })
-            // A touch keyboard may offer only newline: keep submission next
-            // to Stop instead of adding an extra row when the draft changes.
+            // A touch keyboard may offer only newline: keep Queue next to Stop.
             .when(!busy || ready, |el| {
                 el.child(
-                    button("send", if busy { "В очередь" } else { "Отправить" })
-                        .min_w(px(30.))
-                        .min_h(px(36.))
+                    slot("send", if busy { "В очередь" } else { "Отправить" })
                         .child(
-                            row()
-                                .size(px(24. * scale))
-                                .rounded(self.corners() * 0.5)
-                                .justify_center()
+                            face()
                                 .bg(rgb(if ready { PRIMARY } else { EDGE }))
                                 .child(icon(
                                     "arrow-up",
-                                    15. * scale,
+                                    bar.icon,
                                     if ready { ON_PRIMARY } else { DIM },
                                 )),
                         )
                         .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx))),
                 )
             });
+        let trailing = row()
+            .ml_auto()
+            .min_w_0()
+            .max_w_full()
+            .when(end.is_none(), |d| d.flex_none())
+            .gap_2()
+            .children(end)
+            .child(actions);
+        let controls = row()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .when(paired, |d| d.flex_wrap())
+            .gap_x_2()
+            .gap_y_1()
+            .child(self.lane_bounds(Lane::Controls))
+            .child(leading)
+            .child(trailing);
         let input = shared::input_body()
-            .gap_0()
-            .py_1()
             .when_some(self.attachment.as_ref(), |d, file| {
                 // The old button must not remove a replacement with the same
                 // name, or keep the previous upload's bytes alive.
@@ -680,19 +702,13 @@ impl Chat {
             .map(|body| {
                 if self.demo {
                     body.child(
-                        div()
+                        chat_field(div(), self.chat_size(), false)
                             .text_color(Hsla::from(rgb(QUIET)).opacity(0.65))
-                            .px(px(9.))
-                            .pt(px(10.))
-                            .min_h(px(42.))
                             .child("Сообщение для Proteus"),
                     )
                 } else if self.panel == Some(Panel::Request) || self.show_search {
                     body.child(
-                        div()
-                            .h(px(42.))
-                            .px(px(9.))
-                            .pt(px(10.))
+                        chat_field(div(), self.chat_size(), true)
                             .truncate()
                             .child(draft_display(&self.editor.text, "")),
                     )

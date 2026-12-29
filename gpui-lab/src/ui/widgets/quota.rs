@@ -26,31 +26,10 @@ pub(super) fn face(chat: &Chat, scale: f32) -> Div {
     div().child(icon("gauge", 16. * scale, color))
 }
 
-#[inline(never)]
-fn quota_heading_meta(plan: Option<&str>, time: Option<&str>) -> Option<String> {
-    const PREFIX: &str = "· ";
-    const SEP: &str = " · ";
-    // Two present values retain the separator even if one is empty.
-    let (first, second) = match (plan, time) {
-        (Some(plan), Some(time)) => (plan, Some(time)),
-        (Some(value), None) | (None, Some(value)) if !value.is_empty() => (value, None),
-        _ => return None,
-    };
-    let extra = second.map_or(0, |text| SEP.len() + text.len());
-    let mut text = String::with_capacity(PREFIX.len() + first.len() + extra);
-    text.push_str(PREFIX);
-    text.push_str(first);
-    if let Some(second) = second {
-        text.push_str(SEP);
-        text.push_str(second);
-    }
-    Some(text)
-}
-
 pub(super) fn popup(chat: &Chat) -> Div {
-    let mut body = col().p_1().gap_2().min_w_0();
+    let mut body = col().p_1().gap(px(6.)).min_w_0();
     let Some(q) = &chat.thread.tail.quota else {
-        return body.child(small().child("Нет данных о лимитах"));
+        return body.child(metric::note().child("Нет данных о лимитах"));
     };
     let now = if chat.demo {
         q.observed_at
@@ -69,19 +48,20 @@ pub(super) fn popup(chat: &Chat) -> Div {
             };
             t.format(fmt).to_string()
         });
-    let mut meta = quota_heading_meta(q.plan.as_deref(), time.as_deref().filter(|_| !chat.demo));
+    let mut meta = quota::quota_heading_meta(q.plan.as_deref(), time.as_deref().filter(|_| !chat.demo));
     let mut heading = |title: String, first| {
         row()
             .flex_none()
-            .gap_2()
+            .flex_wrap()
+            .gap(px(6.))
             .child(
                 div()
                     .min_w_0()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(first, |d| d.text_size(px(18.)).font_weight(FontWeight::SEMIBOLD))
                     .child(title),
             )
             .when_some(if first { meta.take() } else { None }, |r, meta| {
-                r.child(small().child(meta))
+                r.child(metric::note().child(meta))
             })
     };
     if q.buckets.is_empty() {
@@ -94,26 +74,26 @@ pub(super) fn popup(chat: &Chat) -> Div {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&b.id);
         let mut section = col()
-            .gap_1()
+            .gap(px(6.))
             .flex_none()
             .child(heading(title.clone(), i == 0));
         if b.informational {
-            section = section.child(small().child(quota::INFORMATIONAL_SCOPE));
+            section = section.child(metric::note().child(quota::INFORMATIONAL_SCOPE));
         }
         if let Some(status) = quota::notice(b) {
             let (label, color) = match status {
                 Notice::Exhausted => ("Лимит исчерпан", RED),
                 Notice::Unavailable => ("Использование недоступно", 0xeab96a),
             };
-            section = section.child(small().text_color(rgb(color)).child(label));
+            section = section.child(metric::note().text_color(rgb(color)).child(label));
         } else if b.windows.is_empty() {
-            section = section.child(small().child("Провайдер не сообщил окна лимита"));
+            section = section.child(metric::note().child("Провайдер не сообщил окна лимита"));
         }
         for w in &b.windows {
             let (fraction, label) = quota::line(w, now);
-            section = section.child(small().child(label)).child(
+            section = section.child(metric::note().child(label)).child(
                 div()
-                    .h(px(4.))
+                    .h(px(6.))
                     .w_full()
                     .bg(rgb(TRACK))
                     .rounded_full()
@@ -122,7 +102,8 @@ pub(super) fn popup(chat: &Chat) -> Div {
                             .h_full()
                             .w(relative(fraction))
                             .rounded_full()
-                            .bg(rgb(BLUE)),
+                            // Graphite progress.bar.background and slider.background match.
+                            .bg(rgb(SLIDER)),
                     ),
             );
             if let Some(a) = &w.amount {
@@ -138,9 +119,11 @@ pub(super) fn popup(chat: &Chat) -> Div {
                     };
                     section = section.child(
                         row()
+                            .flex_wrap()
+                            .gap_1()
                             .justify_between()
-                            .child(small().child(name))
-                            .child(small().child(format!("{value} {}", a.unit))),
+                            .child(metric::note().child(name))
+                            .child(div().min_w_0().child(format!("{value} {}", a.unit))),
                     );
                 }
             }

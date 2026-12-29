@@ -74,12 +74,18 @@ impl Chat {
         button(id, label).rounded(self.control_radius()).min_h(px(44.)).min_w(px(44.))
     }
 
+    // Override both minima on the bare target, not the toolbar's button policy.
+    pub(super) fn sheet_control(&self, target: Stateful<Div>) -> Stateful<Div> {
+        let slot = px(self.look.rows().picker);
+        target.rounded(self.control_radius()).min_h(slot).min_w(slot)
+    }
+
     pub(super) fn action(&self, id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
-        action(id, label).rounded(self.control_radius()).min_h(px(44.))
+        self.sheet_control(action(id, label))
     }
 
     pub(super) fn primary(&self, id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
-        primary(id, label).rounded(self.control_radius()).min_h(px(44.))
+        self.sheet_control(primary(id, label))
     }
 
     pub(super) fn line(&self, id: impl Into<ElementId>, name: impl Into<SharedString>) -> Stateful<Div> {
@@ -90,7 +96,7 @@ impl Chat {
             .gap(px(8.))
             .flex_none()
             .min_w_0()
-            .min_h(px(44.))
+            .min_h(px(self.look.rows().picker))
             .rounded(self.control_radius())
             .px(px(10.))
             .active(|el| el.bg(rgba(0xffffff14)))

@@ -2,7 +2,7 @@
 //! tree. The previous positions stay in place until a long press is released.
 use super::*;
 use crate::control_metrics as metrics;
-use crate::layout::Placement;
+use crate::layout::{BarMetrics, Placement, wrapped_end};
 use crate::turn_caption;
 use settings::Control;
 use std::{cell::Cell, rc::Rc};
@@ -47,7 +47,12 @@ pub(super) struct Geometry {
 }
 fn measure(target: Rc<Cell<Option<Rect>>>) -> impl IntoElement {
     canvas(
-        move |bounds, _, _| target.set(Some(bounds)),
+        move |bounds, window, _| {
+            // Long presses use our own geometry, not GPUI's clipped hitboxes.
+            // Scrolled-out badges must not catch touches on Attach or Send.
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            target.set((!visible.is_empty()).then_some(visible));
+        },
         |_, _, _, _| {},
     )
     .absolute()
@@ -80,13 +85,25 @@ impl Geometry {
                 continue;
             }
             let mut end = drag.at.x > rect.center().x;
+            let mut rows = [None; 2];
             for p in look.widgets.0 {
-                if p.lane == lane
-                    && let Some(b) = self.badges[p.widget as usize].get()
-                    && b.contains(&drag.at)
-                {
-                    end = p.end;
+                if p.lane == lane && let Some(b) = self.badges[p.widget as usize].get() {
+                    rows[p.end as usize] = Some(b);
+                    if b.contains(&drag.at) {
+                        end = p.end;
+                    }
                 }
+            }
+            if let Some(side) = wrapped_end(
+                drag.at.y.into(),
+                rows[0].map(|b| b.bottom().into()),
+                rows[1].map(|b| b.top().into()),
+            ) {
+                end = side;
+            }
+            if let Some(row) = rows[end as usize] {
+                rect.origin.y = row.top();
+                rect.size.height = row.size.height;
             }
             let mut before = None;
             let mut x = if end {
@@ -198,25 +215,47 @@ impl Chat {
             Widget::Speed => !self.look.indicators.hide_empty_speed || self.speed().is_some(),
         }
     }
-    pub(super) fn has_widgets(&self, lane: Lane, turn: Option<&wire::TurnInfo>) -> bool {
-        self.look
-            .widgets
-            .0
-            .iter()
-            .any(|p| p.lane == lane && self.visible(p, turn))
+    pub(super) fn bar_metrics(&self) -> BarMetrics {
+        BarMetrics::new(self.look.rows(), self.widget_scale())
     }
+
+    // Match Desktop's two independent composer strips. Only the items pan;
+    // the lane drop surface, pending request and action buttons stay put.
+    pub(super) fn badge_strip(
+        &self,
+        lane: Lane,
+        end: bool,
+        turn: Option<&wire::TurnInfo>,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let badges = self.badges(lane, end, turn, cx);
+        (!badges.is_empty()).then(|| {
+            row()
+                .id((if end { "badges-end" } else { "badges-start" }, lane as usize))
+                .min_w_0()
+                .max_w_full()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .children(badges)
+        })
+    }
+
     fn speed(&self) -> Option<f64> {
         self.thread.tail.live_usage.as_ref().and_then(|t| t.tps)
             .or_else(|| self.thread.last_turn().and_then(|t| t.tps))
     }
 
     pub(super) fn badge_face(&self, id: Widget, turn: Option<&wire::TurnInfo>) -> Div {
+        self.badge_content(id, turn, false)
+    }
+
+    fn badge_content(&self, id: Widget, turn: Option<&wire::TurnInfo>, scrollable: bool) -> Div {
         let scale = self.widget_scale();
         let mut body = row()
             .min_w_0()
             .text_size(px(14. * scale))
             .line_height(px(20. * scale))
-            .gap(px(5.));
+            .gap(px(4. * scale));
         let label: SharedString = match id {
             Widget::Model => {
                 if self.thread.deferred.is_some() {
@@ -226,15 +265,18 @@ impl Chat {
             }
             Widget::Usage => {
                 if matches!(self.look.indicators.usage, Usage::Icon | Usage::Title) {
-                    body = body.child(icon("chart-column", 15. * scale, QUIET));
-                    if self.look.indicators.usage == Usage::Icon {return body;}
+                    body = body.child(icon("chart-column", 14. * scale, QUIET));
+                    if self.look.indicators.usage == Usage::Icon {
+                        return body.size(px(22. * scale)).justify_center();
+                    }
                 }
                 self.look.indicators.tokens(turn).into()
             }
-            Widget::Quota => return body.child(quota::face(self,scale)),
+            Widget::Quota => return body.child(quota::face(self, scale)),
             Widget::Context => {
                 let Some(usage) = self.thread.tail.context.as_ref() else {
-                    return body.child(icon("database", 15. * scale, QUIET));
+                    return body.size(px(22. * scale)).justify_center()
+                        .child(icon("database", 14. * scale, QUIET));
                 };
                 if let Some(max) = usage.max.filter(|&n| n > 0) {
                     let color = match usage.trigger.filter(|&limit| limit > 0) {
@@ -250,7 +292,14 @@ impl Chat {
             }
             Widget::Speed => self.look.indicators.speed(self.speed()).into(),
         };
-        body.child(div().min_w_0().truncate().child(label))
+        // Let the viewport clip a wide metric, not the text element. In
+        // particular All + exact counts must remain readable by panning.
+        let text = if scrollable && id != Widget::Model {
+            div().flex_none().whitespace_nowrap()
+        } else {
+            div().min_w_0().truncate()
+        };
+        body.child(text.child(label))
     }
     pub(super) fn badges(
         &self,
@@ -259,13 +308,8 @@ impl Chat {
         turn: Option<&wire::TurnInfo>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let count = self
-            .look
-            .widgets
-            .0
-            .iter()
-            .filter(|p| p.lane == lane && self.visible(p, turn))
-            .count();
+        let bar = self.bar_metrics();
+        let scale = self.widget_scale();
         self.look
             .widgets
             .0
@@ -280,32 +324,46 @@ impl Chat {
                     Widget::Usage => "Cache hit и токены",
                     Widget::Speed => "Скорость последнего ответа",
                 };
-                let compact = lane == Lane::Header || (lane == Lane::Controls && count >= 3);
                 let active = match self.panel {
                     Some(Panel::Models | Panel::ModelList) => id == Widget::Model,
                     Some(Panel::Metrics) => self.popup_widget == id,
                     _ => false,
                 };
+                let mut face = self.badge_content(id, turn, lane != Lane::Header);
+                if lane != Lane::Header {
+                    // Limit provider-supplied model names, not exact token totals.
+                    // Desktop item_box adds 2px per side outside the h_7 badge.
+                    face = row()
+                        .min_h(px(bar.badge))
+                        .px(px(4. * scale))
+                        .rounded(self.control_radius())
+                        .when(active, |d| d.bg(choice_fill()))
+                        .child(face.when(id == Widget::Model, |d| d.max_w(px(240. * scale))));
+                }
                 row()
                     .relative()
                     .id(("badge", id as usize))
                     .on_mouse_down(MouseButton::Left, preserve_editor)
                     .aria_label(title)
-                    .min_w_0()
-                    .min_h(px(34.))
                     .justify_center()
-                    .max_w(px(if compact { 148. } else { 260. }))
-                    .px(px(4.))
-                    .when(!matches!(id, Widget::Model | Widget::Usage), |d| d.flex_none())
+                    .map(|d| {
+                        if lane == Lane::Header {
+                            d.min_w_0().min_h(px(34.)).max_w(px(148.)).px(px(4.))
+                                .when(!matches!(id, Widget::Model | Widget::Usage), |d| d.flex_none())
+                                .when(active, |d| d.bg(choice_fill()))
+                        } else {
+                            d.flex_none().min_w(px(bar.badge_slot)).min_h(px(bar.badge_slot))
+                                .px(px(2. * scale))
+                        }
+                    })
                     .when(
                         self.dragging.as_ref().is_some_and(|drag| drag.widget == id),
                         |d| d.opacity(0.42),
                     )
                     .active(|d| d.bg(rgb(HOVER)))
                     .rounded(self.control_radius())
-                    .when(active, |d| d.bg(choice_fill()))
                     .child(measure(self.geometry.badges[id as usize].clone()))
-                    .child(self.badge_face(id, turn))
+                    .child(face)
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         chat.popup_widget = id;
                         chat.popup_anchor = chat.geometry.badges[id as usize].get();

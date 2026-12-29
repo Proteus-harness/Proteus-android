@@ -9,6 +9,11 @@ use std::cell::OnceCell;
 #[path = "../../branding/token_format.rs"]
 pub(crate) mod format;
 
+pub(crate) fn percent_of(tokens: f64, limit: f64) -> f64 {
+    // Match Desktop's order of operations at one-decimal rounding boundaries.
+    tokens / limit * 100.
+}
+
 fn breakdown(sample: &ContextUsage) -> Option<&ContextBreakdown> {
     sample.breakdown.as_ref().filter(|data| {
         data.categories.len() <= 128 && data.categories.iter().all(|c| c.name.len() <= 256)
@@ -298,4 +303,15 @@ mod tests {
         assert!(matches!(memo.0.get(), Some(None)));
     }
 
+}
+
+#[cfg(test)]
+mod percentage_tests {
+    use super::percent_of;
+
+    #[test]
+    fn context_percent_matches_desktop_rounding_and_preserves_overage() {
+        assert_eq!(format!("{:.1}", percent_of(7., 2000.)), "0.4");
+        assert_eq!(percent_of(125., 100.), 125.);
+    }
 }

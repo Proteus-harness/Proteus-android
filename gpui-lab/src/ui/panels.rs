@@ -1,10 +1,18 @@
 //! One native bottom sheet, one text input at a time. Never use a display
 //! title as a session, folder, setting, or request key.
 use super::*;
+use crate::control_metrics as metrics;
 use std::collections::HashSet;
 
 #[path = "session_list.rs"]
 mod session_list;
+
+// Keep authorization and irreversible device actions easy to hit even in compact mode.
+const CONFIRM_TARGET: f32 = 44.;
+
+fn sheet_gap(look: &Appearance) -> Pixels {
+    px(if look.large_rows { 8. } else { 4. })
+}
 
 #[derive(Clone)]
 pub(super) struct InputQuestionView {
@@ -69,7 +77,7 @@ impl Chat {
     }
 
     fn folders(&self, cx: &Context<Self>) -> Div {
-        let mut content = col().gap(px(6.));
+        let mut content = col().gap(px(metrics::COMPACT_ROW_GAP));
         if self.picking {
             return content
                 .child(small().child("Новый чат будет доступен после обработки вложения"));
@@ -171,7 +179,7 @@ impl Chat {
     }
 
     fn request(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let mut content = col().gap(px(9.));
+        let mut content = col().gap(sheet_gap(&self.look));
         if self.thread.input_answer_accepted() {
             return content.child(small().child("Ответ принят. Жду обновления чата…"));
         }
@@ -180,7 +188,7 @@ impl Chat {
                 .child(title.clone())
                 .child(small().child("Этот запрос можно завершить только на компьютере.")),
             Some(wire::Prompt::Approval { id, title, detail }) => {
-                content = content.child(title.clone()).child(
+                content = content.gap_2().child(title.clone()).child(
                     div()
                         .text_size(px(14.))
                         .bg(rgb(BG))
@@ -193,6 +201,7 @@ impl Chat {
                     let id = id.clone();
                     content = content.child(
                         self.action(label, label)
+                            .min_h(px(CONFIRM_TARGET))
                             .bg(rgb(FIELD))
                             .text_color(rgb(if decision { INK } else { RED }))
                             .on_click(cx.listener(move |chat, _, w, cx| {
@@ -244,6 +253,9 @@ impl Chat {
                 // large multi-choice form. Small forms need no allocation.
                 let selected_index = (q.options.len() >= 16 && selected.len() >= 16)
                     .then(|| selected.iter().map(String::as_str).collect::<HashSet<_>>());
+                // As in Desktop question_card.rs, the options have their own tight
+                // rhythm. Keep section spacing outside the choice list.
+                let mut choices = col().gap(px(metrics::COMPACT_ROW_GAP));
                 for (i, option) in q.options.iter().enumerate() {
                     let picked = selected_index.as_ref().map_or_else(
                         || selected.iter().any(|answer| answer == &option.label),
@@ -252,17 +264,21 @@ impl Chat {
                     let (entry, title) = self.labeled_line(("answer", i), &option.label);
                     let label = title.clone();
                     let view = view.clone();
-                    content = content.child(
-                        entry.aria_selected(picked).child(
+                    choices = choices.child(
+                        entry.aria_selected(picked)
+                            .px_2()
+                            .py_1p5()
+                            .child(
                                 col()
                                     .min_w_0()
                                     .flex_1()
                                     .child(title)
-                                    .when(!option.description.is_empty(), |d| {
-                                        d.child(small().child(SharedString::from(&option.description)))
+                                    .when(!option.description.trim().is_empty(), |d| {
+                                        d.child(small().text_xs().text_color(rgb(QUIET))
+                                            .child(SharedString::from(&option.description)))
                                     }),
                             )
-                            .when(picked, |d| d.bg(choice_fill()).child(icon("check", 16., BLUE)))
+                            .when(picked, |d| d.bg(choice_fill()).child(icon("check", metrics::CHECK, BLUE)))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 let Some(q) = chat.current_question(&view) else {
                                     return;
@@ -289,6 +305,9 @@ impl Chat {
                                 cx.notify();
                             })),
                     );
+                }
+                if !q.options.is_empty() {
+                    content = content.child(choices);
                 }
                 let free = q.is_other || q.options.is_empty();
                 if free {
@@ -378,7 +397,7 @@ impl Chat {
                     row()
                         .flex_wrap()
                         .justify_end()
-                        .gap(px(8.))
+                        .gap(sheet_gap(&self.look))
                         .when(index > 0, |d| d.child(previous))
                         .child(next),
                 )
@@ -431,13 +450,36 @@ impl Chat {
             return self.widget_popup(frame, window, turn, cx);
         }
         let visit = self.visit;
-        let (title,body)=match panel {
-            Panel::Appearance|Panel::Models|Panel::ModelList|Panel::Metrics=>unreachable!("separate surfaces"),Panel::Sessions=>("Сессии",self.sessions(cx)),Panel::Request=>("Запрос",self.request(window,cx)),Panel::New=>(if self.folders_supported && self.folders.as_ref().is_none_or(|p| p.current.is_none()) { "Проекты" } else { "Новый чат" },self.folders(cx)),
-            Panel::Attach=>("Добавить",col().gap(px(8.)).child(self.line("file","Прикрепить файл").child(icon("file",17.,INK)).child("Файл до 5 МБ").on_click(cx.listener(|chat,_,w,cx|chat.pick(51,w,cx))))
-                .child(self.line("paste","Вставить").child(icon("clipboard-paste",17.,INK)).child("Вставить из буфера").on_click(cx.listener(move |chat,_,w,cx|chat.paste_from_clipboard(visit,w,cx))))),
-            Panel::Forget=>("Отвязать устройство?",col().gap(px(12.)).child("Черновики и ключ этого устройства будут удалены с телефона. Переписка останется на компьютере.")
-                .when(self.link.is_some(),|d|d.child(self.primary("revoke","Отозвать доступ и отвязать").on_click(cx.listener(|chat,_,w,cx|chat.query(Query::Do(Action::Forget),w,cx)))))
-                .child(self.action("erase","Удалить только на телефоне").text_color(rgb(RED)).on_click(cx.listener(|chat,_,w,cx|chat.forget_local(w,cx)))))
+        let gap = sheet_gap(&self.look);
+        let (title, body) = match panel {
+            Panel::Appearance | Panel::Models | Panel::ModelList | Panel::Metrics => {
+                unreachable!("separate surfaces")
+            }
+            Panel::Sessions => ("Сессии", self.sessions(cx)),
+            Panel::Request => ("Запрос", self.request(window, cx)),
+            Panel::New => {
+                let projects = self.folders_supported
+                    && self.folders.as_ref().is_none_or(|p| p.current.is_none());
+                (if projects { "Проекты" } else { "Новый чат" }, self.folders(cx))
+            }
+            Panel::Attach => ("Добавить", col().gap(px(metrics::COMPACT_ROW_GAP))
+                .child(self.line("file", "Прикрепить файл")
+                    .child(icon("file", 17., INK)).child("Файл до 5 МБ")
+                    .on_click(cx.listener(|chat, _, w, cx| chat.pick(51, w, cx))))
+                .child(self.line("paste", "Вставить")
+                    .child(icon("clipboard-paste", 17., INK)).child("Вставить из буфера")
+                    .on_click(cx.listener(move |chat, _, w, cx| chat.paste_from_clipboard(visit, w, cx))))),
+            Panel::Forget => ("Отвязать устройство?", col().gap_3()
+                .child("Черновики и ключ этого устройства будут удалены с телефона. Переписка останется на компьютере.")
+                .when(self.link.is_some(), |d| d.child(
+                    self.primary("revoke", "Отозвать доступ и отвязать")
+                        .min_h(px(CONFIRM_TARGET))
+                        .on_click(cx.listener(|chat, _, w, cx| chat.query(Query::Do(Action::Forget), w, cx))),
+                ))
+                .child(self.action("erase", "Удалить только на телефоне")
+                    .min_h(px(CONFIRM_TARGET))
+                    .text_color(rgb(RED))
+                    .on_click(cx.listener(|chat, _, w, cx| chat.forget_local(w, cx))))),
         };
         let content = col()
             .id(("sheet-content", panel as usize))
@@ -446,7 +488,7 @@ impl Chat {
             .when(panel != Panel::Sessions, |d| d.overflow_y_scroll())
             .when(panel == Panel::Sessions, |d| d.overflow_hidden())
             .min_h_0()
-            .gap(px(6.))
+            .gap(gap)
             .when_some(self.notice, |d, n| {
                 d.child(small().text_color(rgb(RED)).child(n))
             })
@@ -464,10 +506,10 @@ impl Chat {
             // Only the virtual rows change; keep both header and search in place.
             .when(panel == Panel::Sessions, |d| d.h(sheet_height))
             .overflow_hidden()
-            .px(px(14.))
-            .pt(px(6.))
-            .pb(px(12.))
-            .gap(px(8.))
+            .px_3()
+            .pt_1()
+            .pb_2()
+            .gap(gap)
             .rounded_t(self.corners())
             .bg(rgb(if panel == Panel::Sessions {
                 RAIL
@@ -493,7 +535,7 @@ impl Chat {
                         d.child(motion::spinner(17., DIM))
                     })
                     .child(
-                        self.button("close", "Закрыть")
+                        self.sheet_control(button("close", "Закрыть"))
                             .child(icon("x", 19., DIM))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.panel == Some(panel) && chat.visit == visit {
@@ -542,6 +584,19 @@ fn fit_sheet(height: Pixels, safe_top: Pixels, inset: Pixels) -> (Pixels, Pixels
 #[cfg(test)]
 mod sheet_geometry_tests {
     use super::*;
+
+    #[test]
+    fn compact_sheet_controls_leave_room_for_the_body_above_the_ime() {
+        let mut look = Appearance::default();
+        let header = |look: &Appearance| px(look.rows().picker) + sheet_gap(look);
+        let (_, height) = fit_sheet(px(320.), px(24.), px(230.));
+        // Header, gap and the sheet's 4px top / 8px bottom padding.
+        assert!(height - header(&look) - px(12.) >= px(20.));
+        assert_eq!(header(&look), px(32.));
+        look.large_rows = true;
+        assert_eq!(header(&look), px(52.));
+        assert!(CONFIRM_TARGET >= look.rows().picker);
+    }
 
     #[test]
     fn sheet_above_landscape_keyboard_keeps_its_header_below_the_safe_top() {

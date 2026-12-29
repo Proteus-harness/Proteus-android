@@ -1122,7 +1122,7 @@ impl Chat {
                     row()
                         .mt(px(1.))
                         .when(copyable, |d| d.ml(px(-10.)).child(
-                            button(("copy", k), "Скопировать текст ответа")
+                            self.copy_button(("copy", k), "Скопировать текст ответа")
                                 .child(if self.copied.is_some_and(|(id, _)| id == k) {
                                     icon("check", 16., GREEN)
                                 } else {
@@ -1132,7 +1132,7 @@ impl Chat {
                                     chat.copy_visible_answer(visit, end, &id, cx);
                                 })),
                         ))
-                        .child(small().flex_1().min_w_0().child(if self.copied == Some((k, true)) {
+                        .child(small().text_xs().flex_1().min_w_0().child(if self.copied == Some((k, true)) {
                             "Скопирована часть ответа".to_owned()
                         } else {
                             caption
@@ -1142,6 +1142,13 @@ impl Chat {
         }
         body.into_any_element()
     }
+    // Keep the clipboard hitbox wide without forcing the whole footer
+    // to the height of a toolbar button.
+    fn copy_button(&self, id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+        button(id, label).min_h(px(self.look.rows().picker))
+            .rounded(self.control_radius())
+    }
+
     fn user_footer(&self, index: usize, m: &Message, k: usize, cx: &Context<Self>) -> Option<Div> {
         let copyable = !m.text.trim_start().is_empty();
         let caption = if self.copied == Some((k, true)) {
@@ -1157,7 +1164,7 @@ impl Chat {
             .when(copyable, |footer| {
                 let id = m.id.clone();
                 footer.child(
-                    button(("copy-user", k), "Копировать сообщение")
+                    self.copy_button(("copy-user", k), "Копировать сообщение")
                         .child(if self.copied.is_some_and(|(id, _)| id == k) {
                             icon("check", 16., GREEN)
                         } else {
@@ -1173,7 +1180,7 @@ impl Chat {
                 )
             })
             .when(!caption.is_empty(), |footer| {
-                footer.child(small().min_w_0().truncate().child(caption))
+                footer.child(small().text_xs().px_1().min_w_0().truncate().child(caption))
             }))
     }
 
@@ -1218,14 +1225,12 @@ impl Chat {
         cx.notify();
         open
     }
-    // Desktop: a compact text line plus the two TOOL_SPACING edges.
-    // A standalone row already gets those edges from the virtual list.
-    // Keep the full row tappable without a second menu-sized padding box.
-    fn tool_line(id: impl Into<ElementId>, title: SharedString, grouped: bool) -> Stateful<Div> {
-        let edges = spacing::TOOL_SPACING.top_px(false) + spacing::TOOL_SPACING.bottom_px();
+    // One caption for calls, children, summaries and collapsed chains.
+    // render_row owns the outside edges; only expanded siblings need a gap.
+    fn tool_line(&self, id: impl Into<ElementId>, title: SharedString) -> Stateful<Div> {
         row().id(id).aria_label(title).w_full().min_w_0().flex_none()
-            .min_h(px(24. + if grouped { edges } else { 0. }))
-            .gap_2().text_size(px(14.)).line_height(px(23.))
+            .min_h(px(self.look.rows().disclosure))
+            .gap_2().text_sm().line_height(px(crate::control_metrics::CAPTION_LINE))
             .text_color(rgb(DIM)).active(|d| d.text_color(rgb(INK)))
     }
 
@@ -1238,11 +1243,11 @@ impl Chat {
             icon("brain", 12., QUIET).into_any_element()
         };
         let wrap = col().w_full().min_w_0().text_color(rgb(DIM))
-            .when(grouped, |d| d.pl_4().py_1())
+            .when(grouped, |d| d.pl_4())
             .when(m.outside_context, |d| d.opacity(shared::OUTSIDE_CONTEXT_OPACITY));
         if let Some(label) = crate::transcript_actions::summary(&m.text, m.streaming) {
             return wrap.child(row().items_start().min_w_0().gap_2()
-                .text_size(px(14.)).line_height(px(20.))
+                .text_sm().line_height(px(crate::control_metrics::CAPTION_LINE))
                 .child(row().flex_none().h_5().child(glyph))
                 .child(self.selectable(k, label, vec![], cx).min_w_0().flex_1())
                 .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET))));
@@ -1252,8 +1257,8 @@ impl Chat {
         let visit = self.visit;
         let id = m.id.clone();
         let label = SharedString::new_static("Рассуждения");
-        let header = Self::tool_line(("reasoning", k), label.clone(), false)
-            .min_h(px(34.)).child(glyph).child(label)
+        let header = self.tool_line(("reasoning", k), label.clone())
+            .child(glyph).child(label)
             .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)))
             .child(motion::chevron(("summary-chevron", k), open, 14., cx))
             .on_click(cx.listener(move |chat, _, _, cx| {
@@ -1279,7 +1284,7 @@ impl Chat {
             let progress = self.disclosures.progress(&id, open, now);
             let status = *status.get_or_init(|| self.archived_tool_status.status(&self.thread, r.clone()));
             let (glyph, color) = status_icon(status.status);
-            let header = Self::tool_line(("chain", group), SharedString::new_static("Вызовы инструментов"), true)
+            let header = self.tool_line(("chain", group), SharedString::new_static("Вызовы инструментов"))
                 .child(status_glyph(glyph, color))
                 .children(activity.header.take())
                 .child(div().min_w_0().truncate().child(shared::tool_count(r.len() - status.reasoning, status.reasoning)))
@@ -1305,7 +1310,11 @@ impl Chat {
         } else {
             None
         };
-        let mut contents = col().w_full().min_w_0();
+        let mut contents = col().w_full().min_w_0().when(compact.is_some(), |d| {
+            let edges = spacing::TOOL_SPACING;
+            let top = edges.top_px(false);
+            d.pt(px(top)).gap(px(top + edges.bottom_px()))
+        });
         for m in rows {
             if matches!(m.role, Role::Reasoning) {
                 contents = contents.child(self.summary_row(index, m, compact.is_some(), cx));
@@ -1316,11 +1325,10 @@ impl Chat {
             if let Some(handle) = m.child.clone() {
                 let label = SharedString::from(handle.title.as_str());
                 // Same status / caption / chevron order as a Desktop child.
-                let entry = Self::tool_line(("child", key(&m.id, 0)), label.clone(), compact.is_some())
+                let entry = self.tool_line(("child", key(&m.id, 0)), label.clone())
                     .when(compact.is_some(), |d| d.pl_4())
-                    .when(compact.is_none(), |d| d.min_h(px(42.)))
                     .child(status_glyph(glyph, color))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(label))
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label))
                     .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)).opacity(shared::OUTSIDE_CONTEXT_OPACITY))
                     .child(icon("chevron-right", 14., DIM))
                     .on_click(cx.listener(move |chat, _, w, cx| {
@@ -1341,8 +1349,7 @@ impl Chat {
             let mut tool = col().min_w_0()
                 .when(grouped, |d| d.pl_4())
                 .when(layout.is_some_and(|l| l.parent.is_some()), |d| d.ml_4());
-            let heading = Self::tool_line(("tool", k), name.clone(), grouped)
-                .when(!grouped && expandable, |d| d.min_h(px(42.)))
+            let heading = self.tool_line(("tool", k), name.clone())
                 .child(status_glyph(glyph, color))
                 .child(activity.name(&m.id, name))
                 .when_some(layout.and_then(|l| l.patch), |d, (a, b)| {
@@ -1465,7 +1472,7 @@ impl Chat {
                         row()
                             .id(("more", k))
                             .aria_label(label.clone())
-                            .min_h(px(42.))
+                            .min_h(px(self.look.rows().picker))
                             .flex_1()
                             .min_w_0()
                             .gap_1()
@@ -1487,7 +1494,7 @@ impl Chat {
                             })),
                     )
                     .child(
-                        button(("copy-block", k), "Скопировать весь полученный блок")
+                        self.copy_button(("copy-block", k), "Скопировать весь полученный блок")
                             .child(if self.copied.is_some_and(|(id, _)| id == k) {
                                 icon("check", 16., GREEN)
                             } else {
@@ -1708,7 +1715,7 @@ impl Chat {
                     .justify_between()
                     .child(small().flex_1().truncate().child(language.to_owned()))
                     .child(
-                        button(("copy-block", k), "Скопировать блок")
+                        self.copy_button(("copy-block", k), "Скопировать блок")
                             .child(if self.copied.is_some_and(|(id, _)| id == k) {
                                 icon("check", 16., GREEN)
                             } else {

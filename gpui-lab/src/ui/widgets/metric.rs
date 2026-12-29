@@ -20,7 +20,12 @@ include!("../../../../branding/metric_count.rs");
 pub(super) fn ring(fraction: f32, scale: f32, color: u32, display: Ring) -> Div {
     let fraction = fraction.clamp(0., 1.);
     if display == Ring::Number {
-        return div().child(format!("{:.0}%", 100. * fraction));
+        return div()
+            .flex_none()
+            .whitespace_nowrap()
+            .line_height(relative(1.))
+            .font_features(TABULAR.clone())
+            .child(format!("{:.0}%", 100. * fraction));
     }
     let diameter = px(STRIP_DIAMETER * scale);
     let percent = fraction.clamp(0., 1.) * 100.;
@@ -129,12 +134,21 @@ fn grid(
         }))
 }
 
+// Desktop declarative notes use small muted text, not chat secondary text.
+pub(super) fn note() -> Div {
+    small().min_w_0().text_xs().text_color(rgb(QUIET))
+}
+
+use crate::context::percent_of;
+
 pub(super) fn popup(chat: &Chat, cx: &Context<Chat>) -> Div {
     let value = chat.thread.tail.context.as_ref();
     use crate::context::format::{exact, tokens};
-    let mut body = col().gap(px(6.)).p_1().min_w_0();
+    let mut body = col().gap_3().p_1().min_w_0();
     let Some(value) = value else {
-        return body.child(small().child("Нет данных о контексте"));
+        return body
+            .child(div().flex_none().child("Занято — / —"))
+            .child(note().flex_none().child("Нет данных о расходе окна контекста."));
     };
     let max = value.max.filter(|&n| n > 0);
     let used = exact(Some(value.used.into()));
@@ -142,16 +156,11 @@ pub(super) fn popup(chat: &Chat, cx: &Context<Chat>) -> Div {
         Some(n) => format!(
             "Занято {used} / {} · {:.1}%",
             exact(Some(n.into())),
-            f64::from(value.used) * 100. / f64::from(n)
+            percent_of(f64::from(value.used), f64::from(n))
         ),
         None => format!("Занято {used}"),
     };
-    body = body.child(
-        div()
-            .flex_none()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(headline),
-    );
+    body = body.child(div().flex_none().child(headline));
     let chart = chat.context_chart.get(value);
     let detail = chart.and_then(|(segments, basis)| {
         let mut at = chat.context_cell?;
@@ -162,48 +171,48 @@ pub(super) fn popup(chat: &Chat, cx: &Context<Chat>) -> Div {
                 return Some(format!(
                     "{} · {prefix}{amount} · {prefix}{:.1}%",
                     part.label,
-                    part.value * 100. / basis
+                    percent_of(part.value, *basis)
                 ));
             }
             at -= usize::from(part.cells);
         }
         None
     });
-    if let Some(label) = detail {
-        body = body.child(small().flex_none().child(label));
-    } else {
-        if max.is_none() {
-            let note = if chart.is_some() {
-                "Размер окна контекста неизвестен. Карта показывает только занятые токены."
-            } else {
-                "Размер окна контекста неизвестен."
-            };
-            body = body.child(small().flex_none().child(note));
-        }
-        let free = max.map(|n| {
-            format!(
-                "Свободно {}",
-                exact(Some(n.saturating_sub(value.used).into()))
-            )
-        });
-        let trigger = value
-            .trigger
-            .filter(|&at| at > 0)
-            .map(|at| format!("Автокомпакт {}", exact(Some(at.into()))));
-        let headroom = [free, trigger]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if !headroom.is_empty() {
-            body = body.child(small().flex_none().child(headroom));
-        }
+    if max.is_none() {
+        let message = if chart.is_some() {
+            "Размер окна контекста неизвестен. Карта показывает только занятые токены."
+        } else {
+            "Размер окна контекста неизвестен."
+        };
+        body = body.child(note().flex_none().child(message));
+    }
+    let free = max.map(|n| {
+        format!(
+            "Свободно {}",
+            exact(Some(n.saturating_sub(value.used).into()))
+        )
+    });
+    let trigger = value
+        .trigger
+        .filter(|&at| at > 0)
+        .map(|at| format!("Автокомпакт {}", exact(Some(at.into()))));
+    let headroom = [free, trigger]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !headroom.is_empty() {
+        body = body.child(note().flex_none().child(headroom));
     }
     if value.breakdown.as_ref().is_some_and(|b| b.estimated) {
-        body = body.child(small().flex_none().child("Локальная оценка"));
+        body = body.child(note().flex_none().child("Локальная оценка"));
     }
     if let Some((segments, _)) = chart {
         body = body.child(grid(segments, chat.corners(), cx));
+    }
+    // A tap is the mobile equivalent of a tooltip, not a replacement for headroom.
+    if let Some(label) = detail {
+        body = body.child(note().flex_none().child(label));
     }
     body
 }

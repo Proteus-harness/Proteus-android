@@ -431,7 +431,7 @@ impl Chat {
             .child(div().flex_1().font_weight(FontWeight::SEMIBOLD)
                 .when(sessions, |d| d.text_size(px(18.))).child(title))
             .when(sessions, |d| d.child(
-                button("new-session", "Новый чат")
+                self.sheet_control(button("new-session", "Новый чат"))
                     .child(icon("plus", 18., INK))
                     .on_click(cx.listener(|chat, _, w, cx| {
                         if chat.panel == Some(Panel::Sessions) && !chat.show_search {
@@ -439,7 +439,7 @@ impl Chat {
                         }
                     })),
             ))
-            .child(button("filter", if sessions { "Поиск чатов" } else { "Поиск модели" })
+            .child(self.sheet_control(button("filter", if sessions { "Поиск чатов" } else { "Поиск модели" }))
                 .child(icon("search", if sessions { 18. } else { 16. }, QUIET))
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search {

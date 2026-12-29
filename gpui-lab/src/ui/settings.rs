@@ -674,7 +674,10 @@ impl Chat {
                     self.look.large_rows,
                     Appearance::default().large_rows,
                     cx,
-                    |chat, value| chat.look.large_rows = value,
+                    |chat, value| {
+                        chat.look.large_rows = value;
+                        chat.list.remeasure();
+                    },
                 ),
                 true,
             ));

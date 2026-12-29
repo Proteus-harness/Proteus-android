@@ -1730,8 +1730,8 @@ impl Thread {
         if compact_tools
             && let Some(Row::Tools(range, _)) = prefix.last()
             && self.rows[added - 1].turn.is_none()
-            && let Some(chain) = self.rows[range.start].tool_layout.as_ref().and_then(|l| l.chain.as_deref())
-            && self.rows[added].tool_layout.as_ref().and_then(|l| l.chain.as_deref()) == Some(chain)
+            && let Some(chain) = run_key(&self.rows[range.start])
+            && run_key(&self.rows[added]) == Some(chain)
         {
             return false;
         }
@@ -1778,16 +1778,14 @@ impl Thread {
             }
             if matches!(row.role, Role::Tool | Role::Reasoning) {
                 if compact_tools
-                    && let Some(id) = row.tool_layout.as_ref().and_then(|l| l.chain.as_deref())
+                    && let Some(id) = run_key(row)
                 {
                     // The preceding projection certified these first members
                     // inside the unchanged archive. Test the live seam anew.
                     let certified = tool_end.unwrap_or(at).clamp(at, end);
                     let last = if certified == at { row } else { &self.rows[certified - 1] };
                     at = certified;
-                    let same_chain =
-                        |next: &Message| matches!(next.role, Role::Tool | Role::Reasoning)
-                            && next.tool_layout.as_ref().and_then(|l| l.chain.as_deref()) == Some(id);
+                    let same_chain = |next: &Message| run_key(next).as_ref() == Some(&id);
                     if at < end && last.turn.is_none() {
                         let next = &self.rows[at];
                         if same_chain(next) {
@@ -1903,6 +1901,27 @@ pub(crate) fn inline_tool_body(m: &Message) -> bool {
     m.text != name && !m.text.split_once(" · ").is_some_and(|(label, status)| {
         name == label && m.tool_status.as_deref() == Some(status)
     })
+}
+
+/// Desktop before 2187869 exposed standalone child links but skipped these
+/// cards when assigning a tool layout. Only infer adjacency for those typed
+/// links, never for a role name, an ordinary tool, or across different watches.
+#[derive(PartialEq, Eq)]
+enum RunKey<'a> {
+    Desktop(&'a str),
+    LinkedChildren(uuid::Uuid),
+}
+
+fn run_key(row: &Message) -> Option<RunKey<'_>> {
+    if !matches!(row.role, Role::Tool | Role::Reasoning) {
+        return None;
+    }
+    if let Some(layout) = &row.tool_layout {
+        return layout.chain.as_deref().map(RunKey::Desktop);
+    }
+    let link = row.child.as_ref()?;
+    (matches!(row.role, Role::Tool) && row.tool_name.is_none() && !link.watch.is_nil())
+        .then_some(RunKey::LinkedChildren(link.watch))
 }
 
 pub(crate) fn tool_chain(first: &Message) -> &str {
@@ -3817,6 +3836,53 @@ mod tests {
         t.open.insert(t.rows[2].id.clone());
         t.retain_visible_tool_disclosures();
         assert!(t.open.contains(&t.rows[2].id));
+    }
+
+    fn linked_child(n: u128) -> Message {
+        let mut card = text(&format!("row-{n}"), Role::Tool, "editor · completed");
+        card.child = Some(crate::wire::ChildLink {
+            id: Uuid::from_u128(n),
+            watch: Uuid::from_u128(90),
+            title: if n % 2 == 0 { "editor" } else { "explore" }.into(),
+        });
+        card
+    }
+
+    #[test]
+    fn linked_children_without_layout_keep_one_disclosure_across_live_and_prepend() {
+        let mut t = Thread::default();
+        t.rows.extend((2..=11).map(linked_child));
+        let mut old = t.display_rows();
+        t.rows.push_front(linked_child(1));
+        assert!(!t.prepend_projected_rows(&mut old, 1, true));
+        assert_eq!(t.display_rows(), [Row::tools(0..11)]);
+        let mut live = Vec::new();
+        t.for_each_display_row_from(0, true, true, Some(9), |r| live.push(r));
+        assert_eq!(live, [Row::tools(0..11), Row::Activity]);
+        assert_eq!(crate::transcript_actions::tool_header(&t, &(0..11)), Some("row-1"));
+        let mut singles = Vec::new();
+        t.for_each_display_row_from(0, false, false, None, |r| singles.push(r));
+        assert_eq!(singles, (0..11).map(|i| Row::tools(i..i+1)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn inferred_children_never_swallow_turns_unlinked_tools_or_explicit_groups() {
+        let mut t = Thread::default();
+        t.rows.extend((1..=11).map(linked_child));
+        mark_footer(&mut t.rows[1], "boundary");
+        t.rows[3].child.as_mut().unwrap().watch = Uuid::from_u128(999);
+        t.rows[4].child = None;
+        t.rows[5].tool_name = Some("editor".into());
+        for i in 6..=7 {
+            t.rows[i].tool_layout = Some(crate::wire::ToolLayout {
+                chain: Some("explicit".into()), ..Default::default()
+            });
+        }
+        t.rows[8].tool_layout = Some(Default::default());
+        assert_eq!(t.display_rows(), [
+            Row::tools(0..2), Row::tools(2..3), Row::tools(3..4), Row::tools(4..5),
+            Row::tools(5..6), Row::tools(6..8), Row::tools(8..9), Row::tools(9..11),
+        ]);
     }
 
     #[test]

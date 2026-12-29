@@ -101,9 +101,77 @@ impl Layout {
         }
     }
 }
+
+/// Desktop h_7 badges and Small buttons, inside independent Android hit slots.
+/// Use the live widget scale (including a slider scrub), not the chat font.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BarMetrics {
+    pub badge: f32,
+    pub badge_slot: f32,
+    pub button: f32,
+    pub button_width: f32,
+    pub button_height: f32,
+    pub icon: f32,
+}
+
+impl BarMetrics {
+    pub fn new(rows: crate::appearance::Rows, scale: f32) -> Self {
+        use crate::control_metrics as m;
+        let badge = m::COMPACT_ROW_HEIGHT * scale;
+        let button = m::FACE_HEIGHT * scale;
+        Self {
+            badge,
+            badge_slot: rows.picker.max(badge),
+            button,
+            // Keep the existing compact Attach/Stop/Send targets even at 80%.
+            button_width: rows.picker.max(30.).max(button),
+            button_height: rows.picker.max(36.).max(button),
+            icon: 14. * scale,
+        }
+    }
+}
+
+/// A wrapped pair of strips has a vertical split, even when both rows
+/// extend across the horizontal midpoint. Otherwise keep the usual x hit test.
+pub(crate) fn wrapped_end(y: f32, start_bottom: Option<f32>, end_top: Option<f32>) -> Option<bool> {
+    let (bottom, top) = (start_bottom?, end_top?);
+    (bottom <= top).then_some(y >= (bottom + top) * 0.5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Lane::*, Widget::*, *};
+    #[test]
+    fn composer_faces_scale_independently_of_touch_slots_and_chat_font() {
+        let mut look = crate::appearance::Appearance::default();
+        let compact = BarMetrics::new(look.rows(), look.scale);
+        assert_eq!(compact, BarMetrics {
+            badge: 28., badge_slot: 28., button: 24., button_width: 30.,
+            button_height: 36., icon: 14.,
+        });
+        look.text_size = 22;
+        assert_eq!(BarMetrics::new(look.rows(), look.scale), compact);
+        let small = BarMetrics::new(look.rows(), 0.8);
+        assert_eq!((small.badge_slot, small.button_width, small.button_height), (28., 30., 36.));
+        let zoomed = BarMetrics::new(look.rows(), 1.25);
+        assert_eq!((zoomed.badge_slot, zoomed.button, zoomed.icon), (35., 30., 17.5));
+        look.large_rows = true;
+        assert_eq!(BarMetrics::new(look.rows(), 1.25), BarMetrics {
+            badge_slot: 44., button_width: 44., button_height: 44., ..zoomed
+        });
+    }
+
+    #[test]
+    fn wrapped_drop_uses_the_nearest_row_only_when_groups_are_stacked() {
+        for height in [28., 44.] {
+            let bottom = 100. + height;
+            assert_eq!(wrapped_end(110., Some(bottom), Some(100.)), None);
+            assert_eq!(wrapped_end(110., None, Some(100.)), None);
+            assert_eq!(wrapped_end(bottom + 1., Some(bottom), Some(bottom + 4.)), Some(false));
+            assert_eq!(wrapped_end(bottom + 3., Some(bottom), Some(bottom + 4.)), Some(true));
+        }
+    }
+
     #[test]
     fn a_pin_blocks_drags_without_changing_visibility_or_order() {
         let mut layout = Layout::default();
