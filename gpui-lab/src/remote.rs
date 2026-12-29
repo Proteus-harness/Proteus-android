@@ -220,25 +220,31 @@ fn valid(s: &str) -> bool {
 }
 const MAX_REPLY_ROWS: usize = 100;
 
+fn valid_row(row: &Message) -> bool {
+    valid(&row.id)
+        && !row.child.as_ref().is_some_and(|c| {
+            c.watch.is_nil() || c.id.is_nil() || !valid(&c.title)
+        })
+        && !row
+            .turn
+            .as_ref()
+            .and_then(|t| t.tps)
+            .is_some_and(|tps| !tps.is_finite() || tps < 0.)
+}
+
 fn valid_rows(rows: &[Message]) -> bool {
     if rows.len() > MAX_REPLY_ROWS {
         return false;
+    }
+    if rows.len() <= 1 {
+        return rows.iter().all(valid_row);
     }
     // Each slot stores a 1-based index into the current frame. The fixed
     // table can never be more than 100/256 full, and a hit still compares IDs.
     let mut ids = [0u8; 256];
     let hash = RandomState::new();
     for (index, row) in rows.iter().enumerate() {
-        if !valid(&row.id)
-            || row.child.as_ref().is_some_and(|c| {
-                c.watch.is_nil() || c.id.is_nil() || !valid(&c.title)
-            })
-            || row
-                .turn
-                .as_ref()
-                .and_then(|t| t.tps)
-                .is_some_and(|tps| !tps.is_finite() || tps < 0.)
-        {
+        if !valid_row(row) {
             return false;
         }
         let mut slot = hash.hash_one(&row.id) as u8;

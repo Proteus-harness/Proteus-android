@@ -109,16 +109,26 @@ const CAPTION_SCALARS: usize = 200;
 
 fn draft_caption<'a>(text: &'a str, attachment: impl FnOnce() -> &'a str) -> &'a str {
     let text = text.trim_start();
-    // A scalar occupies at most four UTF-8 bytes. Leave likely multiline
-    // captions on the usual short-first-line path without decoding twice.
-    if text.len() >= 4096
-        && !text.as_bytes()[..4 * CAPTION_SCALARS].contains(&b'\n')
-        && let Some(prefix) = caption_prefix(text)
-    {
-        return prefix;
+    let mut first_line = None;
+    // Four bytes per scalar cover the entire possible displayed prefix.
+    if text.len() >= 4096 {
+        match memchr::memchr(b'\n', &text.as_bytes()[..4 * CAPTION_SCALARS]) {
+            Some(lf) if text[lf + 1..].chars().take(16).any(|c| !c.is_whitespace()) => {
+                // Later content proves that trim_end cannot change this line.
+                let line = &text[..lf];
+                first_line = Some(line.strip_suffix('\r').unwrap_or(line));
+            }
+            None => {
+                if let Some(prefix) = caption_prefix(text) {
+                    return prefix;
+                }
+            }
+            _ => {}
+        }
     }
 
-    let caption = text.trim_end().lines().next().unwrap_or_else(attachment);
+    let caption =
+        first_line.unwrap_or_else(|| text.trim_end().lines().next().unwrap_or_else(attachment));
     let end = caption.char_indices().nth(CAPTION_SCALARS).map_or(caption.len(), |(i, _)| i);
     &caption[..end]
 }

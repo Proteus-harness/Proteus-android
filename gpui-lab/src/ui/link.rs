@@ -267,13 +267,13 @@ impl Chat {
         }
         self.stop_link();
         self.session_summary_hint.clear();
-        self.sessions.clear();
+        self.sessions = Vec::new();
         self.session_groups.take();
         self.active = None;
         self.reset_transcript();
         self.request_draft = Draft::default();
         self.question = 0;
-        self.saved.clear();
+        self.saved = Default::default();
         self.submissions = Submissions::default();
         self.editor = Draft::default();
         self.attachment = None;

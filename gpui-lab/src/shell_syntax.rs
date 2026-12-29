@@ -4,7 +4,7 @@ use std::{cell::OnceCell, ops::Range, sync::LazyLock};
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
 // The Android build emits a fixed Graphite palette. Resolve its
-// syntax color once during capture rather than matching names on paint.
+// syntax color once per query rather than matching names on each capture.
 use crate::palette;
 
 type WideSpan = (Range<usize>, u32);
@@ -41,28 +41,47 @@ impl Cache {
     }
 }
 
-fn ignored_capture(name: &str) -> bool {
-    matches!(name, "embedded" | "operator")
+#[derive(Clone, Copy)]
+enum CaptureStyle {
+    Ignore,
+    Claim(Option<u32>),
 }
 
-static QUERY: LazyLock<Query> = LazyLock::new(|| {
+struct ShellQuery {
+    query: Query,
+    styles: Vec<CaptureStyle>,
+}
+
+static QUERY: LazyLock<ShellQuery> = LazyLock::new(|| {
     let mut query = Query::new(
         &tree_sitter_bash::LANGUAGE.into(),
         tree_sitter_bash::HIGHLIGHT_QUERY,
     )
     .expect("pinned tree-sitter Bash highlights");
+    let styles: Vec<_> = query
+        .capture_names()
+        .iter()
+        .map(|&name| match name {
+            "embedded" | "operator" => CaptureStyle::Ignore,
+            _ => CaptureStyle::Claim(palette::syntax_color(name)),
+        })
+        .collect();
 
     for pattern in 0..query.pattern_count() {
-        let ignored = query.capture_names().iter().zip(query.capture_quantifiers(pattern))
-            .all(|(name, quantifier)| *quantifier == tree_sitter::CaptureQuantifier::Zero
-                || ignored_capture(name));
+        let ignored = styles
+            .iter()
+            .zip(query.capture_quantifiers(pattern))
+            .all(|(style, quantifier)| {
+                *quantifier == tree_sitter::CaptureQuantifier::Zero
+                    || matches!(style, CaptureStyle::Ignore)
+            });
         if ignored {
             // These matches never reached the visible/nonoverlapping span
             // builder. Leave mixed patterns and every other capture intact.
             query.disable_pattern(pattern);
         }
     }
-    query
+    ShellQuery { query, styles }
 });
 
 fn parse(text: &str, preview: bool) -> Spans {
@@ -104,23 +123,24 @@ fn captures<const COMPACT: bool>(text: &str, mut emit: impl FnMut(Range<usize>, 
     };
 
     let mut cursor = QueryCursor::new();
-    let mut captures = cursor.captures(&QUERY, tree.root_node(), text.as_bytes());
+    let mut captures = cursor.captures(&QUERY.query, tree.root_node(), text.as_bytes());
     let mut previous_end = 0;
     while let Some((matched, i)) = captures.next() {
         let capture = matched.captures[*i];
+        let CaptureStyle::Claim(color) = QUERY.styles[capture.index as usize] else {
+            continue;
+        };
         let range = capture.node.byte_range();
-        let name = QUERY.capture_names()[capture.index as usize];
         // StyledText requires disjoint UTF-8 byte ranges. Keep enclosing
         // strings intact and let command substitutions show their children.
-        if ignored_capture(name)
-            || range.is_empty()
+        if range.is_empty()
             || previous_end > range.start
             || text.get(range.clone()).is_none()
         {
             continue;
         }
         previous_end = range.end;
-        if let Some(color) = palette::syntax_color(name) {
+        if let Some(color) = color {
             emit(range, color);
         }
     }

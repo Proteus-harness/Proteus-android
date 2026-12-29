@@ -76,26 +76,28 @@ impl Layout {
             return;
         }
         let in_destination = |p: &Placement| p.lane == lane && p.end == end;
-        let before =
-            before.filter(|&next| self.0.iter().any(|p| p.widget == next && in_destination(p)));
-        let following = self.0[from + 1..]
-            .iter()
-            .find(|p| in_destination(p))
-            .map(|p| p.widget);
-        if in_destination(&self.0[from]) && before == following {
-            // Crossing entries for another lane is not a placement change.
-            return;
+        let before_index = before.and_then(|next| {
+            self.0.iter().position(|p| p.widget == next && in_destination(p))
+        });
+        if in_destination(&self.0[from]) {
+            let following = self.0[from + 1..]
+                .iter()
+                .find(|p| in_destination(p))
+                .map(|p| p.widget);
+            if before.filter(|_| before_index.is_some()) == following {
+                // Crossing an unrelated lane is not a placement change.
+                return;
+            }
         }
         self.0[from].lane = lane;
         self.0[from].end = end;
-        // Use identities, not indices among currently visible widgets.
-        self.0[from..].rotate_left(1);
-        if let Some(index) = self
-            .0
-            .iter()
-            .position(|p| Some(p.widget) == before && in_destination(p))
-        {
-            self.0[index..].rotate_right(1);
+        // The target's rank in the remaining entries drops by one only
+        // when the dragged item preceded it. Rotate that interval directly.
+        let to = before_index.map_or(Self::COUNT - 1, |index| index - usize::from(index > from));
+        if to < from {
+            self.0[to..=from].rotate_right(1);
+        } else if to > from {
+            self.0[from..=to].rotate_left(1);
         }
     }
 }

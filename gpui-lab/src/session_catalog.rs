@@ -63,6 +63,12 @@ where
             {
                 return SessionEntry::with_workspace(chat, |_| workspace.clone());
             }
+            // One uninterrupted run can reuse its first caption without a table.
+            if workspaces.is_empty()
+                && let Some((last, workspace)) = &previous
+            {
+                workspaces.insert(*last, workspace.clone());
+            }
             let entry = SessionEntry::with_workspace(chat, |label| {
                 if let Some(current) = workspaces.get(&project) {
                     if current.as_ref() == label {
@@ -71,7 +77,7 @@ where
                     return T::from(label);
                 }
                 let label = T::from(label);
-                if workspaces.len() < PROJECTS {
+                if previous.is_some() && workspaces.len() < PROJECTS {
                     workspaces.insert(project, label.clone());
                 }
                 label

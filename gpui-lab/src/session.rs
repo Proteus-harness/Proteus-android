@@ -1130,9 +1130,35 @@ impl Thread {
         }
         let mut tools = HashSet::new();
         let mut groups = HashSet::new();
-        for row in self.rows.iter().filter(|row| matches!(row.role, Role::Tool)) {
-            tools.insert(row.id.as_str());
-            groups.insert(tool_chain(row));
+        let rows = self.rows.iter().filter(|row| matches!(row.role, Role::Tool));
+        if self.open.len() <= self.rows.len() / 16 {
+            // A long history with few open disclosures does not need an
+            // index of every tool and group. Record only requested matches.
+            let wanted_tools: HashSet<_> =
+                self.open.iter().map(|key| disclosure_owner(key)).collect();
+            let wanted_groups: HashSet<_> = self.open.iter()
+                .filter_map(|key| key.strip_prefix("chain:"))
+                .collect();
+            for row in rows {
+                let id = row.id.as_str();
+                if wanted_tools.contains(id) {
+                    tools.insert(id);
+                }
+                if !wanted_groups.is_empty() {
+                    let chain = tool_chain(row);
+                    if wanted_groups.contains(chain) {
+                        groups.insert(chain);
+                    }
+                }
+                if tools.len() == wanted_tools.len() && groups.len() == wanted_groups.len() {
+                    break;
+                }
+            }
+        } else {
+            for row in rows {
+                tools.insert(row.id.as_str());
+                groups.insert(tool_chain(row));
+            }
         }
         let before = self.open.len();
         self.open.retain(|key| {

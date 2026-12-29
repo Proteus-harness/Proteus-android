@@ -389,20 +389,28 @@ impl Chat {
                     };
                     let free = q.is_other || q.options.is_empty();
                     let multi = q.multi_select;
-                    let field = view.field.to_string();
-                    let mut answer = chat.thread.answers.get(&field).cloned().unwrap_or_default();
+                    let field: &str = view.field.as_ref();
+                    let selected = chat.thread.answers.get(field).map_or(&[][..], Vec::as_slice);
                     let text = chat.request_draft.text.trim();
-                    if free && !text.is_empty() && !answer.iter().any(|a| a == text) {
-                        if !multi {
-                            answer.clear();
-                        }
-                        answer.push(text.to_string());
-                    }
-                    if answer.is_empty() {
+                    let add_free = free && !text.is_empty() && !selected.iter().any(|a| a == text);
+                    if selected.is_empty() && !add_free {
                         chat.notice = Some("Выберите или введите ответ");
                         cx.notify();
                         return;
                     }
+                    if !last && !add_free {
+                        chat.move_question(index + 1, w, cx);
+                        return;
+                    }
+                    let mut answer = if add_free && !multi {
+                        Vec::with_capacity(1)
+                    } else {
+                        selected.to_vec()
+                    };
+                    if add_free {
+                        answer.push(text.to_owned());
+                    }
+                    let field = field.to_owned();
                     if last {
                         // Leave the editor and selected options intact on a
                         // failed send. The current answer is already prepared;

@@ -20,7 +20,8 @@ fn folded_contains(text: &str, needle: &str, ascii: &mut [u8]) -> bool {
     {
         return single_ascii_match(text.as_bytes(), *byte);
     }
-    if text.len() <= ascii.len() && text.is_ascii() {
+    let fits = text.len() <= ascii.len();
+    if fits && text.is_ascii() {
         if !needle.is_ascii() {
             return false;
         }
@@ -38,6 +39,9 @@ fn folded_contains(text: &str, needle: &str, ascii: &mut [u8]) -> bool {
         }
         buf.windows(needle.len())
             .any(|candidate| candidate == needle)
+    } else if !fits && !needle.is_ascii() && text.is_ascii() {
+        // Lowercasing an ASCII label cannot produce the Unicode needle.
+        false
     } else {
         text.to_lowercase().contains(needle)
     }
