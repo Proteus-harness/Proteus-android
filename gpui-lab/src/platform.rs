@@ -8,7 +8,7 @@ use jni::{
     objects::{JByteArray, JClass, JObject, JString, JValue, Reference},
     refs::Global,
 };
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak, atomic::AtomicBool};
 use zeroize::Zeroizing;
 
 pub struct Platform {
@@ -99,6 +99,48 @@ pub fn background_changes() -> async_channel::Receiver<bool> {
     BACKGROUND.1.clone()
 }
 
+// Only the current root reader owns this target. A PendingIntent cannot
+// keep the transport alive or supply a chat ID or a run ID of its choice.
+pub(crate) struct RunWatch {
+    chat: String,
+    link: Weak<crate::remote::Link>,
+    live: Arc<AtomicBool>,
+    progress: Mutex<crate::progress::Progress>,
+}
+
+static READER: Mutex<Weak<RunWatch>> = Mutex::new(Weak::new());
+
+impl RunWatch {
+    pub fn attach(chat: &str, link: &Arc<crate::remote::Link>, live: &Arc<AtomicBool>) -> Arc<Self> {
+        let target = Arc::new(Self {
+            chat: chat.into(), link: Arc::downgrade(link), live: live.clone(),
+            progress: Mutex::default(),
+        });
+        *READER.lock().unwrap() = Arc::downgrade(&target);
+        target
+    }
+
+    pub fn observe(&self, state: &crate::wire::State, os: &Platform, visit: u64) {
+        let changed = self.progress.lock().unwrap().observe(state);
+        if let Some(reading) = changed {
+            os.desktop_progress(visit, reading);
+        }
+    }
+}
+
+// Called on a service worker, never the main looper or the watch reader.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_cancelRun(
+    _: EnvUnowned, _: JClass, ticket: i64,
+) -> bool {
+    use crate::remote::{Query, Reply};
+    let Some(reader) = READER.lock().ok().and_then(|weak| weak.upgrade()) else { return false; };
+    let Some(link) = reader.link.upgrade() else { return false; };
+    let Some(action) = reader.progress.lock().ok().and_then(|mut p| p.claim(ticket)) else { return false; };
+    reader.live.load(Ordering::Acquire)
+        && matches!(link.query(&reader.chat, &Query::Do(action)), Ok(Reply::Ok))
+}
+
 static PICK: Mutex<Option<Pending>> = Mutex::new(None);
 
 fn take_pick(kind: i32, token: i64) -> Option<Pending> {
@@ -175,6 +217,18 @@ impl Platform {
     }
     pub fn desktop_watching(&self, owner: u64) {
         self.desktop_event(jni_str!("desktopWatching"), owner);
+    }
+    pub fn desktop_progress(&self, owner: u64, reading: crate::progress::Reading) {
+        let _ = self.access(|env, activity| {
+            let output = reading.output.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1);
+            env.call_method(activity, jni_str!("desktopProgress"), jni_sig!("(JJIIIIJ)V"), &[
+                JValue::Long(owner as i64), JValue::Long(reading.ticket),
+                JValue::Int(reading.phase as i32), JValue::Int(reading.tools),
+                JValue::Int(reading.queued), JValue::Int(reading.context.unwrap_or(-1)),
+                JValue::Long(output),
+            ])?;
+            Ok(())
+        });
     }
     pub fn desktop_lost(&self, owner: u64) {
         self.desktop_event(jni_str!("desktopLost"), owner);

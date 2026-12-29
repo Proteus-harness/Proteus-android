@@ -40,6 +40,7 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     private static final int REQUEST_NOTIFICATIONS = 0x6000;
     private static final int REQUEST_BACKGROUND = 0x6001;
     static native void backgroundChanged(boolean enabled);
+    static native boolean cancelRun(long ticket);
     // Process-wide: the watch can outlive the Activity. A permission dialog
     // or a visible split-screen window may pause us without hiding the chat.
     private static volatile boolean visible;
@@ -60,6 +61,10 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     }
     public void desktopWatching(long owner) {
         runOnUiThread(() -> DesktopService.watching(owner));
+    }
+    public void desktopProgress(long owner, long ticket, int phase, int tools, int queued,
+                                int context, long output) {
+        runOnUiThread(() -> DesktopService.progress(owner, ticket, phase, tools, queued, context, output));
     }
     public void desktopLost(long owner) {
         runOnUiThread(() -> DesktopService.lost(getApplicationContext(), owner));

@@ -481,6 +481,7 @@ impl Chat {
         let os = self.os.clone();
         let visit = self.visit;
         let summaries = self.watch_summaries;
+        let progress = crate::platform::RunWatch::attach(&id, &link, &current_root);
         // Blocking Iroh calls are cancellable and never occupy the GPUI executor
         // for the lifetime of a watch. A bounded mailbox limits slow renders.
         std::thread::spawn(move || {
@@ -494,6 +495,9 @@ impl Chat {
                     frames.feed(&chunk[..count], &id, |state| {
                         // Frames validates the selected chat. Observe every edge
                         // before the paused window's single inbox slot coalesces it.
+                        if current_root.load(Ordering::Acquire) {
+                            progress.observe(&state, &os, visit);
+                        }
                         let notify = completion.observe(&state, !crate::host::is_resumed());
                         inbox.publish(Ok(state))?;
                         if notify && current_root.load(Ordering::Acquire) {
@@ -503,10 +507,14 @@ impl Chat {
                     })?;
                 }
             };
-            if let Err(e) = run() {
+            let result = run();
+            drop(progress);
+            if let Err(e) = result {
                 // GPUI can be suspended until the next activation. Retire the
                 // notification now; Android ignores owners of cancelled watches.
-                if !e.keeps_link() {
+                if e.keeps_link() {
+                    os.desktop_progress(visit, Default::default());
+                } else {
                     os.desktop_lost(visit);
                 }
                 let _ = inbox.publish(Err(e));

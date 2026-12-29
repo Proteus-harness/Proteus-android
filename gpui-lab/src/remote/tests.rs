@@ -550,7 +550,12 @@ fn desktop_interop() {
     assert_eq!(parts[1].value, 6000.);
     assert_eq!(parts[2].value, 800.);
     assert_eq!(active.live_usage.as_ref().unwrap().output_tokens, Some(80));
-    act(Cancel(active.run_id.unwrap()));
+    // Exercise the same run-specific action as the background notification.
+    let mut progress = crate::progress::Progress::default();
+    let status = progress.observe(&active).unwrap();
+    assert_eq!((status.output, status.queued), (Some(80), 1));
+    assert!(matches!(act(progress.claim(status.ticket).unwrap()), Reply::Ok));
+    assert!(progress.claim(status.ticket).is_none());
     let done = until(|s| s.run_id.is_none());
     let row = Uuid::from_u128(3);
     assert!(!active.queue_controls[&row].retained);
