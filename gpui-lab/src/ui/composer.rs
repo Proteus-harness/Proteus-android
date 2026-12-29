@@ -74,7 +74,8 @@ impl PaintedInput {
     ) -> Option<R> {
         self.chat.update(cx, |chat, cx| {
             if chat.editor_epoch == self.epoch
-                && chat.panel == self.panel
+                && (chat.panel == self.panel || (self.target == InputTarget::Chat
+                    && composer_overlay(self.panel) && composer_overlay(chat.panel)))
                 && chat.child.is_none()
                 && chat.owns_editor(self.visit, self.target, self.question.as_ref())
                 && chat.focus.is_focused(w)
@@ -216,7 +217,11 @@ impl Chat {
             return;
         }
         if self.panel.is_some() {
-            self.root.focus(w, cx);
+            if composer_overlay(self.panel) {
+                self.dismiss_popup(w, cx);
+            } else {
+                self.root.focus(w, cx);
+            }
             return;
         }
         if !self.can_send() {

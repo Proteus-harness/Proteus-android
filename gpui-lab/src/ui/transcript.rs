@@ -19,73 +19,9 @@ fn key(id: &str, block: usize) -> usize {
     (id, block).hash(&mut h);
     h.finish() as usize
 }
-mod shimmer {
-    include!("../../../branding/strength.rs");
-}
-use shimmer as Shimmer;
-include!("../../../branding/caption_runs.rs");
-
-// Only the caption is invalidated on a timer; never rebuild the chat or
-// reparse its Markdown on every frame of the highlight.
-pub(super) struct Activity {
-    since: Instant,
-    tick: Option<Task<()>>,
-}
-impl Activity {
-    pub(super) fn window_activation_changed(&mut self, active: bool, cx: &mut Context<Self>) {
-        if !active {
-            // A hidden window has nothing to repaint. Dropping the task
-            // cancels the in-flight timer, even if this row isn't rendered.
-            self.tick = None;
-        }
-        cx.notify();
-    }
-}
-
-fn activity_tick_delay(active: bool, moving: bool, elapsed: Duration) -> Option<Duration> {
-    active.then(|| {
-        if moving {
-            Duration::from_secs_f32(1. / 24.)
-        } else {
-            Duration::from_secs(elapsed.as_secs() + 1) - elapsed
-        }
-    })
-}
-
-impl Render for Activity {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let elapsed = self.since.elapsed();
-        let active = w.is_window_active();
-        let moving = active && motion::moves(cx);
-        if self.tick.is_none()
-            && let Some(wait) = activity_tick_delay(active, moving, elapsed)
-        {
-            self.tick = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(wait).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.tick = None;
-                    cx.notify();
-                });
-            }));
-        }
-        let phase = moving.then(|| (elapsed.as_millis() % 1200) as f32 / 1200.);
-        let runs = caption_runs(
-            "Думаю",
-            &w.text_style(),
-            rgb(DIM).into(),
-            rgb(INK).into(),
-            phase,
-        );
-        row()
-            .gap(px(8.))
-            .child(
-                small()
-                    .text_size(px(14.))
-                    .child(StyledText::new("Думаю").with_runs(runs)),
-            )
-            .child(small().child(format!("{} с", elapsed.as_secs())))
-    }
-}
+#[path = "activity.rs"]
+mod activity;
+pub(super) use activity::Activity;
 
 fn replace_virtual_rows(
     thread: &Thread, items: &mut Vec<Row>, stable: usize, had_activity: bool, compact_tools: bool,
@@ -780,7 +716,7 @@ impl Chat {
             .flatten();
         self.context_chart
             .update(self.thread.tail.context.as_ref(), state.context.as_ref());
-        let new_run = reset || self.thread.tail.run_id != state.run_id;
+        self.sync_activity(&state, reset, cx);
         if reset {
             self.glide = None;
             self.jump_layer = Layer::default();
@@ -799,14 +735,6 @@ impl Chat {
         self.markdown.get_mut().retain_live_answer(
             self.thread.live_answer().map(|row| row.text.as_str()),
         );
-        if !self.thread.thinking() {
-            self.thinking = None;
-        } else if new_run || self.thinking.is_none() {
-            self.thinking = Some(cx.new(|_| Activity {
-                since: Instant::now(),
-                tick: None,
-            }));
-        }
         let stable = if reset { 0 } else { change.stable_rows };
         self.archived_tool_status.retain_prefix(stable);
         self.refresh_rows_from(anchor, false, stable, had_activity);
@@ -1145,7 +1073,7 @@ impl Chat {
                     return body.child(top).into_any_element();
                 }
                 Row::Activity => {
-                    return body.children(self.thinking.clone()).into_any_element();
+                    return body.child(self.activity_footer(i, cx)).into_any_element();
                 }
                 Row::Tools(range, status) => {
                     body = body.child(self.tools(i, range.clone(), status, cx));
@@ -1315,6 +1243,7 @@ impl Chat {
         let visit = self.visit;
         let now = Instant::now();
         let rows = self.thread.rows.range(r.clone());
+        let mut activity = self.tool_activity(index, cx);
         let compact = if let Some(chain) = tool_header(&self.thread, &r) {
             let id = format!("chain:{chain}");
             let member = self.thread.rows[r.start].id.clone();
@@ -1325,11 +1254,13 @@ impl Chat {
             let (glyph, color) = status_icon(status.status);
             let header = Self::tool_line(("chain", group), SharedString::new_static("Вызовы инструментов"), true)
                 .child(status_glyph(glyph, color))
+                .children(activity.header.take())
                 .child(div().min_w_0().truncate().child(shared::tool_count(r.len(), 0)))
                 .when(!open && status.has_excluded(), |header| {
                     header.child(icon("archive", 13., QUIET))
                         .when(status.all_excluded(), |h| h.opacity(shared::OUTSIDE_CONTEXT_OPACITY))
                 })
+                .children(activity.clock.take())
                 .child(motion::chevron("group-chevron", open, 14., cx))
                 .on_click(cx.listener(move |chat, _, _, cx| {
                     chat.toggle_tool(
@@ -1353,11 +1284,12 @@ impl Chat {
             let layout = m.tool_layout.as_ref();
             if let Some(handle) = m.child.clone() {
                 let label = SharedString::from(handle.title.as_str());
-                let entry = Self::tool_line(("child", key(&m.id, 0)), label.clone(), true)
+                // Same status / caption / chevron order as a Desktop child.
+                let entry = Self::tool_line(("child", key(&m.id, 0)), label.clone(), compact.is_some())
                     .when(compact.is_some(), |d| d.pl_4())
-                    .child(icon("messages-square", 15., DIM))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(compact.is_none(), |d| d.min_h(px(42.)))
                     .child(status_glyph(glyph, color))
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(label))
                     .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)).opacity(shared::OUTSIDE_CONTEXT_OPACITY))
                     .child(icon("chevron-right", 14., DIM))
                     .on_click(cx.listener(move |chat, _, w, cx| {
@@ -1380,7 +1312,7 @@ impl Chat {
             let heading = Self::tool_line(("tool", k), name.clone(), grouped)
                 .when(!grouped && expandable, |d| d.min_h(px(42.)))
                 .child(status_glyph(glyph, color))
-                .child(div().min_w_0().text_size(px(14.)).truncate().child(name))
+                .child(activity.name(&m.id, name))
                 .when_some(layout.and_then(|l| l.patch), |d, (a, b)| {
                     d.child(small().text_color(rgb(GREEN)).child(format!("+{a}")))
                         .child(small().text_color(rgb(RED)).child(format!("−{b}")))
@@ -1954,7 +1886,9 @@ fn selection_highlights(
 
 fn status_icon(status: ToolStatus) -> (&'static str, u32) {
     match status {
-        ToolStatus::Failed => ("x", RED),
+        ToolStatus::Failed => ("circle-x", RED),
+        ToolStatus::Interrupted => ("circle-stop", DIM),
+        ToolStatus::WaitingApproval => ("circle-alert", 0xe5b35d),
         ToolStatus::Running => ("loader-circle", BLUE),
         ToolStatus::Done => ("check", GREEN),
     }

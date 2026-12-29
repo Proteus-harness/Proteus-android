@@ -106,7 +106,8 @@ impl Chat {
                     s.title.clone()
                 };
                 content = content.child(
-                    line(("session", i), &title)
+                    self.line(("session", i), &title)
+                        .aria_selected(self.active.as_deref() == Some(id.as_str()))
                         .when(self.active.as_deref() == Some(id.as_str()), |d| d.bg(choice_fill()))
                         .child(div().min_w_0().flex_1().truncate().child(title))
                         .when(self.saved.contains_key(id.as_str()), |d| {
@@ -137,7 +138,7 @@ impl Chat {
                 .child(small().child("Новый чат будет доступен после обработки вложения"));
         }
         if !self.folders_supported {
-            return content.child(primary("start", "Создать чат").on_click(
+            return content.child(self.primary("start", "Создать чат").on_click(
                 cx.listener(|chat, _, w, cx| chat.query(Query::Do(Action::New(None)), w, cx)),
             ));
         }
@@ -149,7 +150,7 @@ impl Chat {
             let parent = self.folder_parent;
             return content
                 .child(
-                    action(
+                    self.action(
                         "reload-folders",
                         if parent.is_some() { "Повторить" } else { "Открыть папки" },
                     )
@@ -158,7 +159,7 @@ impl Chat {
                     })),
                 )
                 .when(parent.is_some(), |d| {
-                    d.child(action("folders-root", "К списку проектов").on_click(cx.listener(
+                    d.child(self.action("folders-root", "К списку проектов").on_click(cx.listener(
                         move |chat, _, w, cx| {
                             chat.recover_folder_navigation(revision, None, w, cx)
                         },
@@ -170,7 +171,7 @@ impl Chat {
             let id = here.id;
             content = content
                 .child(
-                    line("root", "Проекты")
+                    self.line("root", "Проекты")
                         .child(icon("chevron-left", 16., INK))
                         .child("Проекты")
                         .on_click(cx.listener(move |chat, _, w, cx| {
@@ -178,13 +179,13 @@ impl Chat {
                         })),
                 )
                 .child(div().pl(px(10.)).child(here.name.clone()))
-                .child(primary("start", "Создать чат здесь").on_click(cx.listener(
+                .child(self.primary("start", "Создать чат здесь").on_click(cx.listener(
                     move |chat, _, w, cx| chat.create_in_folder(id, revision, w, cx),
                 )));
         }
         for (i, f) in page.folders.iter().enumerate() {
             let id = f.id;
-            let (entry, name) = labeled_line(("folder", i), &f.name);
+            let (entry, name) = self.labeled_line(("folder", i), &f.name);
             content = content.child(
                 entry.child(icon("folder", 16., QUIET))
                     .child(
@@ -247,14 +248,14 @@ impl Chat {
                         .text_size(px(14.))
                         .bg(rgb(BG))
                         .p(px(12.))
-                        .rounded(self.corners() * 0.5)
+                        .rounded(self.control_radius())
                         .child(detail.clone()),
                 );
                 for (decision, label) in [(true, "Разрешить"), (false, "Отклонить")]
                 {
                     let id = id.clone();
                     content = content.child(
-                        action(label, label)
+                        self.action(label, label)
                             .bg(rgb(FIELD))
                             .text_color(rgb(if decision { INK } else { RED }))
                             .on_click(cx.listener(move |chat, _, w, cx| {
@@ -311,12 +312,13 @@ impl Chat {
                         || selected.iter().any(|answer| answer == &option.label),
                         |index| index.contains(option.label.as_str()),
                     );
-                    let (entry, title) = labeled_line(("answer", i), &option.label);
+                    let (entry, title) = self.labeled_line(("answer", i), &option.label);
                     let label = title.clone();
                     let view = view.clone();
                     content = content.child(
-                        entry.child(
+                        entry.aria_selected(picked).child(
                                 col()
+                                    .min_w_0()
                                     .flex_1()
                                     .child(title)
                                     .when(!option.description.is_empty(), |d| {
@@ -369,12 +371,12 @@ impl Chat {
                 let last = index + 1 == questions.len();
                 let back_view = view.clone();
                 let previous =
-                    action("prev", "Назад").on_click(cx.listener(move |chat, _, w, cx| {
+                    self.action("prev", "Назад").on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.current_question(&back_view).is_some() {
                             chat.move_question(index.saturating_sub(1), w, cx);
                         }
                     }));
-                let next = primary(
+                let next = self.primary(
                     "next",
                     if last {
                         "Отправить"
@@ -437,6 +439,7 @@ impl Chat {
                 }));
                 content.child(
                     row()
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(8.))
                         .when(index > 0, |d| d.child(previous))
@@ -493,11 +496,11 @@ impl Chat {
         let visit = self.visit;
         let (title,body)=match panel {
             Panel::Appearance|Panel::Models|Panel::ModelList|Panel::Metrics=>unreachable!("separate surfaces"),Panel::Sessions=>("Сессии",self.sessions(cx)),Panel::Request=>("Запрос",self.request(window,cx)),Panel::New=>(if self.folders_supported && self.folders.as_ref().is_none_or(|p| p.current.is_none()) { "Проекты" } else { "Новый чат" },self.folders(cx)),
-            Panel::Attach=>("Добавить",col().gap(px(8.)).child(line("file","Прикрепить файл").child(icon("file",17.,INK)).child("Файл до 5 МБ").on_click(cx.listener(|chat,_,w,cx|chat.pick(51,w,cx))))
-                .child(line("paste","Вставить").child(icon("clipboard-paste",17.,INK)).child("Вставить из буфера").on_click(cx.listener(move |chat,_,w,cx|chat.paste_from_clipboard(visit,w,cx))))),
+            Panel::Attach=>("Добавить",col().gap(px(8.)).child(self.line("file","Прикрепить файл").child(icon("file",17.,INK)).child("Файл до 5 МБ").on_click(cx.listener(|chat,_,w,cx|chat.pick(51,w,cx))))
+                .child(self.line("paste","Вставить").child(icon("clipboard-paste",17.,INK)).child("Вставить из буфера").on_click(cx.listener(move |chat,_,w,cx|chat.paste_from_clipboard(visit,w,cx))))),
             Panel::Forget=>("Отвязать устройство?",col().gap(px(12.)).child("Черновики и ключ этого устройства будут удалены с телефона. Переписка останется на компьютере.")
-                .when(self.link.is_some(),|d|d.child(primary("revoke","Отозвать доступ и отвязать").on_click(cx.listener(|chat,_,w,cx|chat.query(Query::Do(Action::Forget),w,cx)))))
-                .child(action("erase","Удалить только на телефоне").text_color(rgb(RED)).on_click(cx.listener(|chat,_,w,cx|chat.forget_local(w,cx)))))
+                .when(self.link.is_some(),|d|d.child(self.primary("revoke","Отозвать доступ и отвязать").on_click(cx.listener(|chat,_,w,cx|chat.query(Query::Do(Action::Forget),w,cx)))))
+                .child(self.action("erase","Удалить только на телефоне").text_color(rgb(RED)).on_click(cx.listener(|chat,_,w,cx|chat.forget_local(w,cx)))))
         };
         let content = col()
             .id(("sheet-content", panel as usize))
@@ -549,7 +552,7 @@ impl Chat {
                         d.child(motion::spinner(17., DIM))
                     })
                     .child(
-                        button("close", "Закрыть")
+                        self.button("close", "Закрыть")
                             .child(icon("x", 19., DIM))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.panel == Some(panel) && chat.visit == visit {

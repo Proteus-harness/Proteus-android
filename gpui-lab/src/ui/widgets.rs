@@ -17,7 +17,7 @@ pub(super) struct ModelViewport {
 }
 
 impl ModelViewport {
-    const HEIGHT_HINT: f32 = 37.;
+    const HEIGHT_HINT: f32 = 45.;
 
     fn rows(
         &mut self,
@@ -155,6 +155,12 @@ fn fit_popup_height(
     (top, bottom, (height - top - bottom).max(px(0.)))
 }
 
+// The surrounding chat tracks root focus on mouse-down. Keep taps on the
+// anchored menu from blurring the current editor before on_click runs.
+fn preserve_editor(_: &MouseDownEvent, w: &mut Window, _: &mut App) {
+    w.prevent_default();
+}
+
 impl Chat {
     pub(super) fn lane_bounds(&self, lane: Lane) -> impl IntoElement + use<> {
         measure(self.geometry.lanes[lane as usize].clone())
@@ -283,6 +289,7 @@ impl Chat {
                 row()
                     .relative()
                     .id(("badge", id as usize))
+                    .on_mouse_down(MouseButton::Left, preserve_editor)
                     .aria_label(title)
                     .min_w_0()
                     .min_h(px(34.))
@@ -295,7 +302,7 @@ impl Chat {
                         |d| d.opacity(0.42),
                     )
                     .active(|d| d.bg(rgb(HOVER)))
-                    .rounded(self.corners() * 0.5)
+                    .rounded(self.control_radius())
                     .when(active, |d| d.bg(choice_fill()))
                     .child(measure(self.geometry.badges[id as usize].clone()))
                     .child(self.badge_face(id, turn))
@@ -408,7 +415,7 @@ impl Chat {
                     .max_w(px(166.))
                     .px_2()
                     .py_1p5()
-                    .rounded(self.corners() * 0.5)
+                    .rounded(self.control_radius())
                     .bg(rgb(HOVER))
                     .border_1()
                     .border_color(rgb(if target.is_some() { BLUE } else { EDGE }))
@@ -479,12 +486,14 @@ impl Chat {
                     .find(|item| item.value == selected)
                     .map_or("Модель", |v| v.name.as_str())
             };
-            let (entry, title) = labeled_line("choose-model", name);
+            let (entry, title) = self.labeled_line("choose-model", name);
             body = body.child(
-                entry.min_h(px(36.))
-                    .px_1()
-                    .child(icon("chevron-right", 14., INK))
-                    .child(div().flex_1().truncate().child(title))
+                entry.px_1p5()
+                    .bg(rgb(INPUT))
+                    .border_1()
+                    .border_color(selector_border())
+                    .child(div().flex_1().min_w_0().child(title))
+                    .child(icon("chevron-right", 14., QUIET))
                     .when(self.pending || self.loading, |d| {
                         d.child(motion::spinner(14., QUIET))
                     })
@@ -533,14 +542,13 @@ impl Chat {
     fn model_choice(&self, f: &wire::Setting, i: usize, view: OptionsView, cx: &Context<Self>) -> Stateful<Div> {
         let option = &f.options[i];
         let selected = option.value == self.thread.selected(f);
-        let (entry, title) = labeled_line(("choice", i), &option.name);
+        let (entry, title) = self.labeled_line(("choice", i), &option.name);
         entry
-            .min_h(px(36.))
-            .px_1()
-            .rounded(self.corners() * 0.5)
+            .px_1p5()
+            .aria_selected(selected)
             .when(selected, |d| d.bg(choice_fill()))
-            .child(div().min_w_0().flex_1().truncate().child(title))
-            .when(selected, |d| d.child(icon("check", 15., BLUE)))
+            .child(div().min_w_0().flex_1().child(title))
+            .child(div().size(px(14.)).flex_none().children(selected.then(|| icon("check", 14., BLUE))))
             .on_click(cx.listener(move |chat, _, w, cx| chat.choose_option(view, "model", i, w, cx)))
     }
 
@@ -567,8 +575,7 @@ impl Chat {
         let header = row()
             .flex_none()
             .child(
-                button("back-model", "Назад")
-                    .min_w(px(32.))
+                self.button("back-model", "Назад")
                     .child(icon("chevron-left", 16., INK))
                     .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
             )
@@ -706,10 +713,13 @@ impl Chat {
         };
         let popup = col()
             .id("widget-popup")
+            .on_mouse_down(MouseButton::Left, preserve_editor)
             .min_h_0()
             .max_h(limit)
             .w(width)
-            .p_2()
+            .p(px(7.))
+            .border_1()
+            .border_color(selector_border())
             .bg(rgb(POPOVER))
             .rounded(self.corners())
             .text_size(px(14.))
@@ -744,8 +754,9 @@ impl Chat {
                     .absolute()
                     .inset_0()
                     .id("close-popup")
+                    .on_mouse_down(MouseButton::Left, preserve_editor)
                     .occlude()
-                    .on_click(cx.listener(|chat, _, w, cx| chat.dismiss(w, cx))),
+                    .on_click(cx.listener(|chat, _, w, cx| chat.dismiss_popup(w, cx))),
             ))
             .child(motion::surface(popup, frame, 0., cx))
             .into_any_element()

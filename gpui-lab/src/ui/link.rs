@@ -1,10 +1,11 @@
 //! One connection per device, one cancellable watch per selected chat. Ignore
 //! replies from a previous visit even if the user reopens the same chat.
 use super::*;
+use crate::completion::Completion;
 use crate::platform::Pick;
 use crate::session_catalog::{prepare_catalog, refresh_session_cards};
 use crate::remote::{Action, Failure, Frames, Identity, Link, Query, Reply, Ticket};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,9 +14,15 @@ pub(super) enum HistoryLoad {
     Tap,
 }
 
-pub(super) struct Watch(Arc<proteus_phone::Stream>, pub(super) crate::watch::Inbox);
+pub(super) struct Watch(
+    Arc<proteus_phone::Stream>,
+    pub(super) crate::watch::Inbox,
+    Arc<AtomicBool>,
+);
 impl Drop for Watch {
     fn drop(&mut self) {
+        // A cancelled reader may still be decoding bytes from its last read.
+        self.2.store(false, Ordering::Release);
         self.0.cancel()
     }
 }
@@ -421,7 +428,9 @@ impl Chat {
             }
         };
         let (inbox, rx) = crate::watch::Inbox::new();
-        self.watch = Some(Watch(stream.clone(), inbox.clone()));
+        let current_root = Arc::new(AtomicBool::new(!self.demo && self.document.is_none()));
+        self.watch = Some(Watch(stream.clone(), inbox.clone(), current_root.clone()));
+        let os = self.os.clone();
         let visit = self.visit;
         // Blocking Iroh calls are cancellable and never occupy the GPUI executor
         // for the lifetime of a watch. A bounded mailbox limits slow renders.
@@ -429,10 +438,20 @@ impl Chat {
             let run = || -> std::result::Result<(), Failure> {
                 Link::start_watch(&stream, &id)?;
                 let mut frames = Frames::default();
+                let mut completion = Completion::default();
                 let mut chunk = vec![0; proteus_phone::READ_BUFFER_BYTES];
                 loop {
                     let count = stream.read_into(&mut chunk).map_err(|_| Failure::Link)?;
-                    frames.feed(&chunk[..count], &id, |s| inbox.publish(Ok(s)))?;
+                    frames.feed(&chunk[..count], &id, |state| {
+                        // Frames validates the selected chat. Observe every edge
+                        // before the paused window's single inbox slot coalesces it.
+                        let notify = completion.observe(&state, !crate::host::is_resumed());
+                        inbox.publish(Ok(state))?;
+                        if notify && current_root.load(Ordering::Acquire) {
+                            os.notify_completion();
+                        }
+                        Ok(())
+                    })?;
                 }
             };
             if let Err(e) = run() {
@@ -692,6 +711,9 @@ impl Chat {
         };
         if self.pending || !self.ready {
             return;
+        }
+        if !self.demo && self.document.is_none() && self.watch.is_some() {
+            self.os.request_completion_permission();
         }
         // Check the exact same write conditions before taking the draft.
         let (text, attachment) = self.submissions.begin(&mut self.editor, &mut self.attachment);

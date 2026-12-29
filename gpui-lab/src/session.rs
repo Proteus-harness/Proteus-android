@@ -1848,7 +1848,12 @@ pub(crate) fn tool_label(m: &Message) -> &str {
 /// still supply useful inline text instead of a detail handle.
 pub(crate) fn inline_tool_body(m: &Message) -> bool {
     if m.text.is_empty() { return false; }
-    let Some(name) = m.tool_name.as_deref() else { return true; };
+    let Some(name) = m.tool_name.as_deref() else {
+        // An unbound lifecycle card has a status but no details to fetch.
+        return !m.text.rsplit_once(" · ").is_some_and(|(_, status)| {
+            m.tool_status.as_deref() == Some(status)
+        });
+    };
     m.text != name && !m.text.split_once(" · ").is_some_and(|(label, status)| {
         name == label && m.tool_status.as_deref() == Some(status)
     })
@@ -1871,16 +1876,27 @@ pub fn prompt_id(p: &Prompt) -> &str {
 pub enum ToolStatus {
     #[default]
     Done,
-    Running,
+    Interrupted,
     Failed,
+    WaitingApproval,
+    Running,
 }
 impl ToolStatus {
     pub(crate) fn for_message(row: &Message) -> Self {
-        match row.tool_status.as_deref() {
-            Some("failed" | "denied" | "cancelled") => Self::Failed,
-            Some("running" | "pending") => Self::Running,
+        // Older hosts only gave child cards a lifecycle suffix. The suffix
+        // is a display hint, never an authority to open a document.
+        let status = row.tool_status.as_deref().or_else(|| {
+            row.child.as_ref()?;
+            row.text.rsplit_once(" · ").map(|(_, status)| status)
+        });
+        match status {
+            Some("failed" | "denied" | "errored") => Self::Failed,
+            Some("running" | "pending" | "approved") => Self::Running,
+            Some("waiting_approval" | "waiting_input") => Self::WaitingApproval,
+            Some("cancelled" | "canceled" | "interrupted") => Self::Interrupted,
             _ if row.streaming => Self::Running,
-            _ => Self::Done,
+            Some("done" | "completed" | "success") | None => Self::Done,
+            _ => Self::Interrupted,
         }
     }
 }
@@ -1908,41 +1924,23 @@ impl ToolGroup {
     }
 
     fn extend<'a>(mut self, mut rows: impl Iterator<Item = &'a Message>) -> Self {
-        if self.status == ToolStatus::Failed {
-            return self.finish_failed_coverage(rows);
+        // As on Desktop, a running call takes priority over an older
+        // failure. Keep counting context coverage even after that point.
+        if self.status == ToolStatus::Running {
+            return self.finish_running_coverage(rows);
         }
-        // These two bits are existence flags, not counts. They can be
-        // merged at failure without counting, revisiting or sizing rows.
-        let mut coverage = 0;
-        let mut running = self.status == ToolStatus::Running;
         while let Some(row) = rows.next() {
-            coverage |= 1 + u8::from(row.outside_context);
-            match ToolStatus::for_message(row) {
-                ToolStatus::Done => {}
-                ToolStatus::Running => running = true,
-                ToolStatus::Failed => {
-                    self.status = ToolStatus::Failed;
-                    self.included |= coverage & 1 != 0;
-                    self.excluded |= coverage & 2 != 0;
-                    return self.finish_failed_coverage(rows);
-                }
+            self.included |= !row.outside_context;
+            self.excluded |= row.outside_context;
+            self.status = self.status.max(ToolStatus::for_message(row));
+            if self.status == ToolStatus::Running {
+                return self.finish_running_coverage(rows);
             }
         }
-        self.status = if running { ToolStatus::Running } else { ToolStatus::Done };
-        self.included |= coverage & 1 != 0;
-        self.excluded |= coverage & 2 != 0;
         self
     }
 
-    #[cold]
-    #[inline(never)]
-    fn finish_failed_coverage<'a>(mut self, mut rows: impl Iterator<Item = &'a Message>) -> Self {
-        if !self.included && !self.excluded {
-            if let Some(first) = rows.next() {
-                self.included = !first.outside_context;
-                self.excluded = first.outside_context;
-            }
-        }
+    fn finish_running_coverage<'a>(mut self, mut rows: impl Iterator<Item = &'a Message>) -> Self {
         // The final status is already known. Look for the only fact the
         // group can still gain, then stop touching old tool payloads.
         if self.included && !self.excluded {
@@ -3594,7 +3592,7 @@ mod tests {
         live.messages[3].tool_status = Some("failed".into());
         thread.replace(live);
         memo.retain_prefix(300);
-        assert_eq!(badge(&thread, &memo), ToolStatus::Failed);
+        assert_eq!(badge(&thread, &memo), ToolStatus::Running); // archived pending call
         thread.replace(page(301));
         memo.retain_prefix(300);
         assert_eq!(badge(&thread, &memo), ToolStatus::Running);
@@ -3638,25 +3636,70 @@ mod tests {
     }
 
     #[test]
-    fn failed_tool_group_still_finds_the_last_missing_context_flag() {
+    fn preview_groups_child_and_unbound_status_has_no_duplicate_body() {
+        let mut t = Thread::default();
+        t.replace(serde_json::from_str(include_str!("preview.json")).unwrap());
+        let rows = t.display_rows();
+        assert!(matches!(&rows[1], Row::Tools(r, _) if r == &(1..4)));
+        assert!(t.rows[3].child.is_some());
+        let mut card = text("child", Role::Tool, "explore · running");
+        card.tool_status = Some("running".into());
+        assert!(!inline_tool_body(&card));
+        card.text = "old inline payload".into();
+        assert!(inline_tool_body(&card));
+    }
+
+    #[test]
+    fn child_in_the_middle_uses_one_chain_and_desktop_status_priority() {
+        let mut thread = Thread::default();
+        let mut live = page(201);
+        live.messages.truncate(3);
+        live.messages[0].tool_status = Some("failed".into());
+        let child = &mut live.messages[1];
+        child.tool_name = None;
+        child.child = Some(crate::wire::ChildLink {
+            id: uuid::Uuid::from_u128(1), watch: uuid::Uuid::from_u128(2), title: "explore".into(),
+        });
+        child.tool_status = None;
+        child.text = "explore · running".into();
+        assert_eq!(ToolStatus::for_message(child), ToolStatus::Running);
+        for (status, own, group) in [
+            ("waiting_approval", ToolStatus::WaitingApproval, ToolStatus::WaitingApproval),
+            ("running", ToolStatus::Running, ToolStatus::Running),
+            ("interrupted", ToolStatus::Interrupted, ToolStatus::Failed),
+            ("errored", ToolStatus::Failed, ToolStatus::Failed),
+            ("completed", ToolStatus::Done, ToolStatus::Failed),
+        ] {
+            live.messages[1].tool_status = Some(status.into());
+            thread.replace(live.clone());
+            assert_eq!(ToolStatus::for_message(&thread.rows[1]), own);
+            let rows = thread.display_rows();
+            let [Row::Earlier, Row::Tools(range, _)] = rows.as_slice() else { panic!("split chain") };
+            assert_eq!(*range, 0..3);
+            assert_eq!(ToolGroup::collect(thread.rows.iter()).status, group);
+        }
+    }
+
+    #[test]
+    fn running_tool_group_still_finds_the_last_missing_context_flag() {
         for excluded in [false, true] {
             let mut rows = (0..200).map(|i| {
                 let mut row = text(&format!("tool-{i}"), Role::Tool, "");
-                row.tool_status = Some(if i == 1 { "cancelled" } else { "completed" }.into());
+                row.tool_status = Some(if i == 1 { "approved" } else { "completed" }.into());
                 row.outside_context = excluded;
                 row
             }).collect::<VecDeque<_>>();
             let same = ToolGroup::collect(rows.iter());
-            assert_eq!(same.status, ToolStatus::Failed);
+            assert_eq!(same.status, ToolStatus::Running);
             assert_eq!(same.has_excluded(), excluded);
             assert_eq!(same.all_excluded(), excluded);
             rows.back_mut().unwrap().outside_context = !excluded;
             let mixed = ToolGroup::collect(rows.iter());
-            assert_eq!(mixed.status, ToolStatus::Failed);
+            assert_eq!(mixed.status, ToolStatus::Running);
             assert!(mixed.has_excluded());
             assert!(!mixed.all_excluded());
 
-            // The archived part's failure and coverage carry over through
+            // The archived part's running status and coverage carry over through
             // a later append, even when the appended rows all ran.
             let prior = ToolGroup::collect(rows.range(..199));
             assert_eq!(prior.extend(rows.range(199..)), mixed);
@@ -3678,9 +3721,9 @@ mod tests {
         assert_eq!(status.get(), None);
         assert_eq!(
             status.get_or_init(|| ToolGroup::collect(thread.rows.range(range.clone()))).status,
-            ToolStatus::Failed
+            ToolStatus::Running
         );
-        assert_eq!(status.get().map(|group| group.status), Some(ToolStatus::Failed));
+        assert_eq!(status.get().map(|group| group.status), Some(ToolStatus::Running));
 
         let mut next = page(100);
         next.messages[50].tool_status = Some("pending".into());

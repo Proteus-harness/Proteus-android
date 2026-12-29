@@ -11,6 +11,12 @@ use jni::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static SYSTEM_MOTION: AtomicBool = AtomicBool::new(true);
+// The watch reader runs even when GPUI isn't dispatching window updates.
+static RESUMED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_resumed() -> bool {
+    RESUMED.load(Ordering::Acquire)
+}
 
 pub fn system_motion() -> bool {
     SYSTEM_MOTION.load(Ordering::Acquire)
@@ -77,6 +83,7 @@ pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_active(
     resumed: bool,
     animations: bool,
 ) {
+    RESUMED.store(resumed, Ordering::Release);
     SYSTEM_MOTION.store(animations, Ordering::Release);
     if resumed {
         host::resumed()

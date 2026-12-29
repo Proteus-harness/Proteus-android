@@ -21,6 +21,8 @@ mod catalog;
 #[cfg(any(test, target_os = "android"))]
 mod watch;
 #[cfg(any(test, target_os = "android"))]
+mod completion;
+#[cfg(any(test, target_os = "android"))]
 mod layout;
 #[cfg(any(test, target_os = "android"))]
 #[path = "../../branding/spacing.rs"]

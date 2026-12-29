@@ -1,0 +1,167 @@
+//! The run survives streaming, prompts and virtual-list unmounts; its painted
+//! caption and stopwatch subscribe independently, only where actually shown.
+use super::*;
+use crate::animation::activity::{self as model, Placement};
+
+mod shimmer {
+    include!("../../../branding/strength.rs");
+}
+use shimmer as Shimmer;
+include!("../../../branding/caption_runs.rs");
+
+pub(in crate::ui) struct Activity {
+    text: SharedString,
+    inline: bool,
+    queued: usize,
+    elapsed: Entity<Elapsed>,
+}
+
+impl Activity {
+    pub(in crate::ui) fn window_activation_changed(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active {
+            cx.notify();
+        } else {
+            motion::pause(cx);
+        }
+    }
+}
+
+impl Render for Activity {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let phase = motion::phase(w, cx);
+        let runs = caption_runs(
+            &self.text, &w.text_style(), rgb(DIM).into(), rgb(INK).into(), phase,
+        );
+        let child = div()
+            .flex_initial().min_w_0().max_w_full().truncate()
+            .text_size(px(14.)).line_height(px(20.))
+            .child(StyledText::new(self.text.clone()).with_runs(runs));
+        if phase.is_some() {
+            motion::Ticking { child, second: None }.into_any_element()
+        } else {
+            child.into_any_element()
+        }
+    }
+}
+
+struct Elapsed(Instant);
+
+impl Render for Elapsed {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (age, next) = model::run_seconds(self.0, motion::frame_time(cx));
+        motion::Ticking {
+            child: div().flex_none().text_size(px(14.)).line_height(px(20.))
+                .text_color(rgb(DIM)).child(format!("{age} с")),
+            second: Some(next),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ToolActivity<'a> {
+    pub(super) header: Option<Entity<Activity>>,
+    pub(super) clock: Option<AnyElement>,
+    inline: Option<(&'a str, Entity<Activity>)>,
+}
+
+impl ToolActivity<'_> {
+    pub(super) fn name(&self, id: &str, name: SharedString) -> AnyElement {
+        if let Some((last, caption)) = &self.inline && *last == id {
+            return caption.clone().into_any_element();
+        }
+        div().min_w_0().text_size(px(14.)).truncate().child(name).into_any_element()
+    }
+}
+
+impl Chat {
+    pub(super) fn sync_activity(&mut self, state: &wire::State, reset: bool, cx: &mut Context<Self>) {
+        if state.run_id.is_none() {
+            self.thinking = None;
+            return;
+        }
+        let (text, inline) = model::caption(&state.messages);
+        let queued = state.messages.iter().rev().take_while(|m| m.id.starts_with("queued-")).count();
+        if !reset && self.thread.tail.run_id == state.run_id && let Some(view) = &self.thinking {
+            view.update(cx, |view, cx| {
+                view.queued = queued;
+                view.inline = inline;
+                if view.text.as_ref() != text {
+                    view.text = text.into();
+                    cx.notify();
+                }
+            });
+        } else {
+            // The wire has a run ID but no start timestamp. Anchor on first
+            // observation even if the first snapshot already streams text.
+            let elapsed = cx.new(|_| Elapsed(Instant::now()));
+            self.thinking = Some(cx.new(|_| Activity { text: text.into(), inline, queued, elapsed }));
+        }
+    }
+
+    // Re-evaluate placement from the projected neighbors, not a saved index:
+    // history prepends, chain toggles and compact mode can all move the head.
+    fn activity_placement(&self, index: usize, view: &Activity) -> (Placement, bool) {
+        let Some(Row::Tools(range, _)) = index.checked_sub(1).and_then(|i| self.items.get(i)) else {
+            return (Placement::Footer, false);
+        };
+        if range.end + view.queued != self.thread.rows.len() {
+            return (Placement::Footer, false);
+        }
+        let open = tool_header(&self.thread, range)
+            .map(|id| self.thread.open.contains(&format!("chain:{id}")));
+        model::placement(open, view.inline)
+    }
+
+    pub(super) fn tool_activity(&self, index: usize, cx: &App) -> ToolActivity<'_> {
+        if !matches!(self.items.get(index + 1), Some(Row::Activity)) {
+            return ToolActivity::default();
+        }
+        let Some(caption) = &self.thinking else { return ToolActivity::default() };
+        let view = caption.read(cx);
+        let (placement, chain) = self.activity_placement(index + 1, view);
+        ToolActivity {
+            header: (placement == Placement::Header).then(|| caption.clone()),
+            clock: chain.then(|| view.elapsed.clone().into_any_element()),
+            inline: (placement == Placement::LastTool).then(|| {
+                let last = &self.thread.rows[self.thread.rows.len() - view.queued - 1];
+                (last.id.as_str(), caption.clone())
+            }),
+        }
+    }
+
+    pub(super) fn activity_footer(&self, index: usize, cx: &App) -> Div {
+        // Reserve the same 24px timestamp line when the caption moves into a
+        // tool. No hidden view, no extra remeasurement on a chain toggle.
+        let line = row().h(px(24.)).min_w_0();
+        let Some(caption) = &self.thinking else { return line };
+        let (placement, chain) = self.activity_placement(index, caption.read(cx));
+        if placement != Placement::Footer {
+            return line;
+        }
+        line.when(chain, |line| line.pl_4()).child(caption.clone())
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn caption_paint_moves_the_highlight_without_splitting_cyrillic() {
+    let style = TextStyle::default();
+    let base = Hsla::from(rgb(DIM));
+    let bright = Hsla::from(rgb(INK));
+    let text = "Думаю";
+    let colors = |phase| {
+        let runs = caption_runs(text, &style, base, bright, phase);
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), text.len());
+        let mut colors = Vec::new();
+        for run in runs {
+            assert_eq!(run.len % 2, 0);
+            colors.extend(std::iter::repeat_n(run.color, run.len / 2));
+        }
+        colors
+    };
+    assert_eq!(colors(None), vec![base; 5]);
+    let first = colors(Some(1. / 7.));
+    let last = colors(Some(5. / 7.));
+    assert!(first[0].l > last[0].l);
+    assert!(first[4].l < last[4].l);
+}

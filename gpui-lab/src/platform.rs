@@ -147,6 +147,20 @@ impl Platform {
             Ok(bytes)
         })
     }
+    pub fn request_completion_permission(&self) {
+        self.notification_call(jni_str!("requestCompletionPermission"));
+    }
+    pub fn notify_completion(&self) {
+        self.notification_call(jni_str!("notifyCompletion"));
+    }
+    // Notifications are optional: a platform failure must never interrupt a
+    // send or disconnect the watch. No chat data crosses this boundary.
+    fn notification_call(&self, method: &jni::strings::JNIStr) {
+        let _ = self.access(|env, activity| {
+            env.call_method(activity, method, jni_sig!("()V"), &[])?;
+            Ok(())
+        });
+    }
     pub fn preferences(&self) -> String {
         self.access(|env, activity| {
             let value = env

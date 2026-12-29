@@ -1,7 +1,7 @@
 //! One feature list with details for the caption and individual widgets.
 mod widgets;
 use super::*;
-use crate::appearance::{Motion, tick};
+use crate::appearance::{CornersFor, choices, tick};
 pub(super) use crate::slider::Control;
 use crate::slider::write_size;
 use crate::turn_caption::TurnField;
@@ -28,17 +28,47 @@ fn effort_colors() -> Colors {
     }
 }
 
-const MOTIONS: [(Motion, &str); 3] = [
-    (Motion::Full, "Полные"),
-    (Motion::Reduced, "Уменьшенные"),
-    (Motion::Off, "Выключены"),
-];
+// The shared stepper has a 1px minimum thumb radius and fully rounded ticks.
+// For square/small themes reuse its geometry but remove those paint minima.
+fn paint_effort(
+    track: Bounds<Pixels>, count: usize, shown: Option<f32>, radius: Pixels, w: &mut Window,
+) {
+    let colors = effort_colors();
+    if radius >= px(INSET + 1.) {
+        return paint_pill(track, count, shown, colors, radius, w);
+    }
+    let thumb = shown.map(|at| {
+        let [rest, filled, thumb] = pill_quads(track, count, at, colors, radius);
+        w.paint_quad(rest);
+        w.paint_quad(filled);
+        thumb.corner_radii((radius - px(INSET)).max(px(0.)))
+    });
+    if thumb.is_none() {
+        w.paint_quad(fill(track, colors.rest).corner_radii(radius));
+    }
+    let center_x = thumb.as_ref().map(|q| q.bounds.center().x);
+    let tick = size(px(TICK.0), px(TICK.1));
+    for i in 0..count {
+        let x = center(track, count, i as f32);
+        if center_x.is_some_and(|at| (x - at).abs() < track.size.height / 2.) {
+            continue;
+        }
+        let color = if center_x.is_some_and(|at| x < at) { colors.tick_on } else { colors.tick_off };
+        w.paint_quad(centered(point(x, track.center().y), tick, color)
+            .corner_radii(radius.min(tick.width / 2.)));
+    }
+    if let Some(thumb) = thumb {
+        w.paint_quad(thumb);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Root,
     Caption,
-    Widget(Widget),
+    // Retain the last trigger for the inert closing frame. As for Motion,
+    // only motion_menu owns visibility and Back dismisses it before the page.
+    Widget(Widget, Option<usize>),
 }
 #[derive(Clone, Copy)]
 enum TranscriptFlag {
@@ -46,14 +76,15 @@ enum TranscriptFlag {
     AutoScroll,
 }
 
-fn fit_motion_menu(
+fn fit_menu(
+    preferred: Size<Pixels>,
     anchor: Bounds<Pixels>,
     size: Size<Pixels>,
     safe: Edges<Pixels>,
 ) -> (Pixels, Pixels, Pixels, Pixels, bool) {
     let left_edge = (safe.left + px(8.)).min(size.width);
     let right_edge = (size.width - safe.right - px(8.)).max(left_edge);
-    let width = (right_edge - left_edge).min(px(172.));
+    let width = (right_edge - left_edge).min(preferred.width);
     let left = (anchor.right() - width)
         .min(right_edge - width)
         .max(left_edge);
@@ -64,7 +95,7 @@ fn fit_motion_menu(
     let below_start = (anchor.bottom() + px(4.)).min(bottom).max(top);
     let above = above_end - top;
     let below = bottom - below_start;
-    let up = below < px(138.) && above > below;
+    let up = below < preferred.height && above > below;
 
     // Keep the anchor relationship where it fits. In a very short window
     // overlap the anchor if necessary, rather than hiding the menu offscreen.
@@ -90,19 +121,8 @@ fn section(title: &'static str) -> Div {
 }
 fn cell(content: impl IntoElement, divider: bool) -> Div {
     col()
-        .relative()
         .flex_none()
-        .when(divider, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .left_4()
-                    .right_4()
-                    .top_0()
-                    .h(px(1.))
-                    .bg(rgb(INK).opacity(0.065)),
-            )
-        })
+        .when(divider, |d| d.border_t_1().border_color(transparent_black()))
         .child(content)
 }
 fn setting(name: &str) -> Div {
@@ -112,6 +132,29 @@ fn setting(name: &str) -> Div {
         .min_h(px(44.))
         .gap_2()
         .child(div().flex_1().min_w_0().child(name.to_owned()))
+}
+// Keep the grip with its caption. On a narrow row the reset and switch move
+// together, right-aligned below it, without clipping either touch target.
+fn switch_line(name: &'static str, grip: bool) -> Div {
+    shared::setting_row()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap_x_2()
+        .min_h(px(44.))
+        .child(
+            row()
+                .flex_1()
+                .flex_basis(px(132.))
+                .min_w_0()
+                .gap_2()
+                .when(grip, |d| d.child(
+                    col().flex_none().gap(px(3.))
+                        .children((0..3).map(|_| div().h(px(1.)).w(px(12.)).bg(rgb(DIM)))),
+                ))
+                .child(div().flex_1().min_w_0().child(name)),
+        )
 }
 // Like Desktop's SettingsRow::Fill, wrap the control as a unit instead of
 // squeezing its track. Reserve the reset slot even at the default so a drag
@@ -145,22 +188,22 @@ fn adjustable_row(
         )
 }
 
-fn toggle(on: bool, radius: Pixels, cx: &App) -> Div {
+fn toggle(on: bool, radii: CornersFor, cx: &App) -> Div {
     // Desktop Switch: 36×20 track, 16px thumb, 2px total inset on both sides.
-    let radius = (radius * 0.5).min(px(10.));
+    let (track, thumb) = radii.switch();
     row()
         .flex_none()
         .w(px(36.))
         .h(px(20.))
         .p(px(1.))
         .border_1()
-        .border_color(rgb(if on { PRIMARY } else { QUIET }))
+        .border_color(if on { transparent_black() } else { rgb(QUIET).into() })
         .bg(rgb(if on { PRIMARY } else { TRACK }))
-        .rounded(radius)
+        .rounded(px(track))
         .child(motion::thumb(
             div()
                 .size(px(16.))
-                .rounded((radius - px(2.)).max(px(0.)))
+                .rounded(px(thumb))
                 .bg(rgb(if on { BG } else { QUIET })),
             on,
             cx,
@@ -179,16 +222,12 @@ impl Chat {
         reset: impl Fn(&mut Chat, &mut Context<Chat>) + 'static,
     ) -> Stateful<Div> {
         let owner = self.page;
-        button(id, format!("Сбросить: {title}"))
+        self.button(id, format!("Сбросить: {title}"))
             .size(px(44.))
             .child(icon("rotate-cw", 16., QUIET))
             .on_click(cx.listener(move |chat, _, _, cx| {
                 cx.stop_propagation();
-                if chat.on_settings_page(owner)
-                    && chat.slider.is_none()
-                    && chat.reorder.is_none()
-                    && chat.motion_menu.is_none()
-                {
+                if chat.settings_idle(owner) {
                     reset(chat, cx);
                 }
             }))
@@ -205,22 +244,24 @@ impl Chat {
     ) -> Stateful<Div> {
         let owner = self.page;
         let apply = move |chat: &mut Chat, value, cx: &mut Context<Chat>| {
-            if chat.on_settings_page(owner) && chat.reorder.is_none() {
+            if chat.settings_idle(owner) {
                 set(chat, value);
                 chat.persist();
                 cx.notify();
             }
         };
-        line.aria_label(name)
-            .active(|d| d.bg(rgb(HOVER)))
-            .when(current != default, |d| {
-                d.child(
-                    self.reset_mark(format!("reset-{name}"), name, cx, move |chat, cx| {
-                        apply(chat, default, cx);
-                    }),
-                )
+        let reset = (current != default).then(|| {
+            self.reset_mark(format!("reset-{name}"), name, cx, move |chat, cx| {
+                apply(chat, default, cx);
             })
-            .child(toggle(current, self.corners(), cx))
+        });
+        line.role(Role::Switch)
+            .aria_label(name)
+            .aria_toggled(current.into())
+            .rounded(self.control_radius())
+            .active(|d| d.bg(rgb(HOVER)))
+            .child(row().flex_none().min_h(px(44.)).gap_2()
+                .children(reset).child(toggle(current, self.radii(), cx)))
             .on_click(cx.listener(move |chat, _, _, cx| apply(chat, !current, cx)))
     }
 
@@ -237,7 +278,7 @@ impl Chat {
             }
         };
         self.switch_row(
-            setting(name).id(name),
+            switch_line(name, false).id(name),
             name,
             on,
             default,
@@ -301,7 +342,13 @@ impl Chat {
     }
 
     fn caption_options(&self, cx: &Context<Self>) -> Div {
-        let mut fields = self.card().relative();
+        // A caption can wrap to several lines on a narrow phone. Hit test the
+        // actual rows, including their transparent top rules, not y / 44.
+        let slots = Rc::new(Cell::new([px(0.); TurnField::DEFAULT.len()]));
+        let measured = slots.clone();
+        let mut fields = self.card().relative().on_children_prepainted(move |rows, _, _| {
+            measured.set(std::array::from_fn(|i| rows[i].bottom()));
+        });
         let defaults = Appearance::default();
         let mut order = self.look.clone();
         if let Some((from, to)) = self.reorder {
@@ -309,19 +356,8 @@ impl Chat {
         }
         for (i, field) in order.order.iter().copied().enumerate() {
             let name = field.title();
-            let line = shared::setting_row()
-                .flex_row()
-                .items_center()
-                .gap_2()
+            let line = switch_line(name, true)
                 .id(("stamp", field as usize))
-                .child(
-                    col()
-                        .flex_none()
-                        .gap(px(3.))
-                        .children((0..3).map(|_| div().h(px(1.)).w(px(12.)).bg(rgb(DIM)))),
-                )
-                .child(div().flex_1().min_w_0().line_clamp(2).child(name))
-                .h(px(44.))
                 .when(self.reorder.is_some_and(|(_, at)| at == i), |d| {
                     d.bg(rgb(EDGE))
                 });
@@ -346,6 +382,7 @@ impl Chat {
                 |_, _, _| (),
                 move |bounds, _, win, _| {
                     let clip = win.content_mask().bounds;
+                    let bottoms = slots.get();
                     win.on_mouse_event(move |event: &LongPressEvent, phase, win, cx| {
                         if !phase.bubble()
                             || (event.phase == TouchPhase::Started
@@ -359,7 +396,7 @@ impl Chat {
                             return;
                         }
                         let index = |p: Point<Pixels>| {
-                            ((p.y - bounds.top()) / px(44.)).floor().clamp(0., 5.) as usize
+                            bottoms.partition_point(|&end| end <= p.y).min(bottoms.len() - 1)
                         };
                         let claimed = entity.update(cx, |chat, cx| {
                             chat.update_caption_reorder(
@@ -383,7 +420,7 @@ impl Chat {
             .absolute()
             .inset_0(),
         );
-        // Only the fixed-height rows belong to the long-press hit map.
+        // Only the field rows belong to the long-press hit map.
         let hint = row()
             .min_h(px(44.))
             .gap_2()
@@ -409,107 +446,157 @@ impl Chat {
         shared::section().flex_none().child(hint).child(fields)
     }
 
-    fn set_motion(&mut self, value: Motion, cx: &mut Context<Self>) {
+    fn settings_idle(&self, page: Page) -> bool {
+        self.on_settings_page(page) && self.slider.is_none()
+            && self.reorder.is_none() && self.motion_menu.is_none()
+    }
+
+    fn apply_selection(&mut self, field: &dyn choices::Choice, index: usize, cx: &mut Context<Self>) {
         self.motion_menu = None;
-        if self.look.motion != value {
-            self.look.motion = value;
-            cx.set_global(value);
-            if let Some(view) = &self.thinking {
-                view.update(cx, |_, cx| cx.notify());
+        let motion = self.look.motion;
+        if field.set(&mut self.look, index) {
+            if self.look.motion != motion {
+                cx.set_global(self.look.motion);
+                if let Some(view) = &self.thinking {
+                    view.update(cx, |_, cx| cx.notify());
+                }
             }
             self.persist();
         }
         cx.notify();
     }
 
-    fn motion_selector(&self, cx: &Context<Self>) -> Div {
-        let label = MOTIONS
-            .into_iter()
-            .find(|&(m, _)| m == self.look.motion)
-            .unwrap()
-            .1;
-        let anchor = self.motion_anchor.clone();
-        let default = Appearance::default().motion;
-        let reset = (self.look.motion != default).then(|| {
-            self.reset_mark("reset-motion", "Анимации", cx, move |chat, cx| {
-                chat.set_motion(default, cx)
+    fn selector(&self, index: usize, field: &'static dyn choices::Choice, cx: &Context<Self>) -> Div {
+        let owner = self.page;
+        let target = match owner {
+            Page::Widget(widget, _) => Page::Widget(widget, Some(index)),
+            _ => Page::Root,
+        };
+        let open = owner == target && self.motion_menu.is_some();
+        let title = field.title();
+        let current = field.current(&self.look);
+        let label = field.label(current);
+        let default = field.current(&Appearance::default());
+        let reset = (current != default).then(|| {
+            self.reset_mark(("reset-choice", index), title, cx, move |chat, cx| {
+                chat.apply_selection(field, default, cx);
             })
         });
-        adjustable_row(
-            "Анимации",
-            reset,
-            150.,
-            button("pref-motion", label)
-                .max_w_full()
-                .child(
-                    row()
-                        .relative()
-                        .min_w_0()
-                        .gap_1p5()
-                        .px_2()
-                        .min_h(px(29.))
-                        .bg(rgb(INPUT))
-                        .rounded(self.corners() * 0.5)
-                        .border_1()
-                        .border_color(rgb(INK).opacity(0.14))
-                        .child(
-                            canvas(move |b, _, _| anchor.set(b), |_, _, _, _| {})
-                                .absolute()
-                                .inset_0(),
-                        )
-                        .child(div().truncate().child(label))
-                        .child(motion::selector_caret(self.motion_menu.is_some(), cx)),
-                )
-                .on_click(cx.listener(|chat, _, _, cx| {
-                    if chat.on_settings_page(Page::Root) {
-                        chat.motion_menu = Some(chat.motion_anchor.get());
-                        cx.notify();
-                    }
-                })),
-        )
+        // Each trigger measures its own visible face, not the larger touch target.
+        let anchor = if open { self.motion_anchor.clone() } else { Rc::default() };
+        let measured = anchor.clone();
+        let fill = Hsla::from(rgb(INPUT));
+        let pressed = fill.blend(rgba(0xffffff14).into());
+        let trigger = row()
+            .id(("settings-choice", index))
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_description(title)
+            .aria_expanded(open)
+            .min_h(px(44.))
+            .min_w_0()
+            .max_w_full()
+            .child(
+                row()
+                    .id("selector-face")
+                    .relative()
+                    .min_w_0()
+                    .max_w_full()
+                    .gap_1p5()
+                    .px_1p5()
+                    .py_1()
+                    .min_h(px(29.))
+                    .bg(if open { pressed } else { fill })
+                    .active(move |d| d.bg(pressed))
+                    .rounded(self.control_radius())
+                    .border_1()
+                    .border_color(selector_border())
+                    .child(canvas(move |b, _, _| measured.set(b), |_, _, _, _| {})
+                        .absolute().inset_0())
+                    .child(div().min_w_0().child(label))
+                    .child(motion::selector_caret(open, cx)),
+            )
+            .on_click(cx.listener(move |chat, _, _, cx| {
+                cx.stop_propagation();
+                if chat.settings_idle(owner) {
+                    chat.page = target;
+                    chat.motion_anchor = anchor.clone();
+                    chat.motion_menu = Some(anchor.get());
+                    cx.notify();
+                }
+            }));
+        adjustable_row(title, reset, 150., trigger)
     }
+
+    // The existing animated menu layer and Back handling serve every short
+    // selector. Its identity is the page + trigger, never a translated label.
     pub(super) fn motion_options(
         &self,
         frame: Frame<Bounds<Pixels>>,
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let anchor = frame.value;
+        let owner = self.page;
+        let (field, key) = match owner {
+            Page::Root => (choices::MOTION, 0),
+            Page::Widget(widget, Some(i)) => (choices::for_widget(widget)[i], i + 1),
+            _ => return div(),
+        };
+        let selected = field.current(&self.look);
+        let pad = px(self.radii().menu_padding());
+        let outer = (pad + px(1.)) * 2.;
+        // Desktop selection::menu_option reserves the check and gap even on
+        // unchecked rows. Include both in the intrinsic width before fitting.
+        let style = w.text_style();
+        let natural = (0..field.len()).map(|i| {
+            let label = field.label(i);
+            w.text_system().shape_line(label.into(), px(14.), &[style.to_run(label.len())], None)
+                .width().ceil()
+        }).max().unwrap_or_default();
+        let preferred = size(
+            (natural + px(16. + 14. + 8.) + outer).max(frame.value.size.width).max(px(128.)),
+            px(46. * field.len() as f32 - 2.) + outer,
+        );
         let safe = safe_area(w);
         let size = w.viewport_size();
-        let (width, left, height, offset, up) = fit_motion_menu(anchor, size, safe);
-        let travel = if size.height - safe.top - safe.bottom - height < px(12.) {
-            0.
-        } else if up {
-            -6.
-        } else {
-            6.
-        };
+        let anchor = if frame.closing { frame.value } else { self.motion_anchor.get() };
+        let (width, left, height, offset, up) = fit_menu(preferred, anchor, size, safe);
+        let inner = self.control_radius();
+        let hover = px(self.radii().menu_hover());
         let menu = col()
-            .id("motion-options")
+            .id(("settings-options", key))
+            .role(Role::Menu)
+            .aria_label(field.title())
             .w(width)
             .min_h_0()
             .min_w_0()
             .max_h(height)
             .overflow_y_scroll()
             .rounded(self.corners())
-            .p_1()
+            .p(pad)
+            .gap(px(2.))
             .border_1()
-            .border_color(rgb(EDGE))
+            .border_color(selector_border())
             .bg(rgb(POPOVER))
             .text_size(px(14.))
+            .line_height(px(20.))
             .occlude()
-            .children(MOTIONS.into_iter().map(|(value, label)| {
-                let selected = self.look.motion == value;
-                line(("motion", value as usize), label)
-                    .min_h(px(42.))
-                    .rounded(self.corners() * 0.5)
-                    .when(selected, |d| d.bg(choice_fill()))
-                    .child(div().flex_1().child(label))
-                    .when(selected, |d| d.child(icon("check", 15., BLUE)))
+            .children((0..field.len()).map(|i| {
+                let checked = i == selected;
+                let label = field.label(i);
+                self.line(("choice", i), label)
+                    .role(Role::MenuItemRadio)
+                    .aria_selected(checked)
+                    .aria_toggled(checked.into())
+                    .px(px(8.))
+                    .rounded(if checked { inner } else { hover })
+                    .when(checked, |d| d.bg(rgb(FIELD)))
+                    .child(div().flex_1().min_w_0().child(label))
+                    .child(div().size(px(14.)).flex_none().children(checked.then(|| icon("check", 14., INK))))
                     .on_click(cx.listener(move |chat, _, _, cx| {
-                        if chat.on_settings_page(Page::Root) && chat.motion_menu.is_some() {
-                            chat.set_motion(value, cx);
+                        cx.stop_propagation();
+                        if chat.on_settings_page(owner) && chat.motion_menu == Some(frame.value) {
+                            chat.apply_selection(field, i, cx);
                         }
                     }))
             }));
@@ -520,17 +607,17 @@ impl Chat {
             .when(up, |d| d.justify_end().pb(offset))
             .when(!up, |d| d.pt(offset))
             .when(!frame.closing, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .id("motion-dismiss")
-                        .occlude()
-                        .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
-                )
+                d.child(div().absolute().inset_0().id("motion-dismiss").occlude()
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        cx.stop_propagation();
+                        if chat.on_settings_page(owner) && chat.motion_menu == Some(frame.value) {
+                            chat.motion_menu = None;
+                            cx.notify();
+                        }
+                    })))
             })
             .when(width > px(0.) && height > px(0.), |d| {
-                d.child(motion::surface(menu, frame, travel, cx))
+                d.child(motion::surface(menu, frame, 0., cx))
             })
     }
     pub(super) fn on_settings_page(&self, page: Page) -> bool {
@@ -560,6 +647,8 @@ impl Chat {
             .child(cell(
                 setting("Подпись ответа")
                     .id("caption-settings")
+                    .role(Role::Button)
+                    .rounded(self.control_radius())
                     .aria_label("Подпись ответа")
                     .active(|d| d.bg(rgb(HOVER)))
                     .child(icon("chevron-right", 14., DIM))
@@ -569,7 +658,7 @@ impl Chat {
         let appearance = self
             .card()
             .child(self.numeric("Скругление", Control::Radius, cx))
-            .child(cell(self.motion_selector(cx), true));
+            .child(cell(self.selector(0, choices::MOTION, cx), true));
         col()
             .gap_5()
             .child(section("Чат").child(chat))
@@ -581,6 +670,8 @@ impl Chat {
                         self.card().child(
                             setting("Отвязать устройство")
                                 .id("unpair")
+                                .role(Role::Button)
+                                .rounded(self.control_radius())
                                 .aria_label("Отвязать устройство")
                                 .text_color(rgb(RED))
                                 .active(|d| d.bg(rgb(HOVER)))
@@ -598,7 +689,7 @@ impl Chat {
         let (title, body) = match self.page {
             Page::Root => ("Настройки", self.settings_home(cx)),
             Page::Caption => ("Подпись ответа", self.caption_options(cx)),
-            Page::Widget(widget) => (widgets::name(widget), self.widget_preferences(widget, cx)),
+            Page::Widget(widget, _) => (widgets::name(widget), self.widget_preferences(widget, cx)),
         };
         let scroll = &self.settings_scroll[usize::from(self.page != Page::Root)];
         let content = col()
@@ -614,15 +705,16 @@ impl Chat {
             .line_height(px(20.))
             .child(
                 row()
-                    .h(px(46.))
+                    .min_h(px(46.))
                     .flex_none()
                     .child(
-                        button("back", "Назад")
+                        self.button("back", "Назад")
                             .child(icon("chevron-left", 20., QUIET))
                             .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
@@ -715,6 +807,18 @@ impl Chat {
                 },
             )
         });
+        let step = |increase: bool| {
+            let entity = cx.entity();
+            move |_: Option<&accesskit::ActionData>, _: &mut Window, cx: &mut App| {
+                entity.update(cx, |chat, cx| {
+                    if chat.settings_idle(Page::Root) {
+                        let next = if increase { (value + 1).min(max) } else { value.saturating_sub(1).max(min) };
+                        chat.commit_size(control, Some(next - min));
+                        cx.notify();
+                    }
+                });
+            }
+        };
         adjustable_row(
             title,
             reset,
@@ -723,8 +827,20 @@ impl Chat {
                 .w_full()
                 .max_w(px(280.))
                 .min_w_0()
-                .gap_2()
-                .child(self.track(control, Some(value - min), max - min + 1, cx))
+                .flex_wrap()
+                .justify_end()
+                .gap_x_2()
+                .child(self.track(control, Some(value - min), max - min + 1, cx)
+                    .flex_basis(px(96.))
+                    .role(Role::Slider)
+                    .aria_label(title)
+                    .aria_numeric_value_step(1.)
+                    .on_a11y_action(AccessibleAction::Increment, step(true))
+                    .on_a11y_action(AccessibleAction::Decrement, step(false))
+                    .aria_min_numeric_value(min as f64)
+                    .aria_max_numeric_value(max as f64)
+                    .aria_numeric_value(value as f64)
+                    .aria_value(format!("{value} {unit}")))
                 .child(
                     div()
                         .flex_none()
@@ -758,7 +874,7 @@ impl Chat {
     fn slider_surface_is_open(&self, key: Control) -> bool {
         match key {
             Control::Effort => self.panel == Some(Panel::Models),
-            _ => self.on_settings_page(Page::Root),
+            _ => self.on_settings_page(Page::Root) && self.motion_menu.is_none(),
         }
     }
 
@@ -822,13 +938,14 @@ impl Chat {
         let entity = cx.entity();
         let pill = key == Control::Effort;
         let view = self.options_view();
-        let radius = self.corners() * 0.5;
+        let radius = self.control_radius();
+        let (rail, marker) = self.radii().slider();
         let thumb = self.effort_thumb.clone();
         div()
             .flex_1()
             .id(("track", key as usize))
             .min_w_0()
-            .h(px(42.))
+            .h(px(44.))
             .relative()
             .child(
                 canvas(
@@ -865,12 +982,12 @@ impl Chat {
                             if shown.is_none() {
                                 thumb.set(None);
                             }
-                            paint_pill(track, count, shown, effort_colors(), radius, w);
+                            paint_effort(track, count, shown, radius, w);
                         } else {
                             let x = at(pos.unwrap_or(0));
-                            bar(b.left(), middle, b.size.width, px(4.), px(2.), TRACK);
-                            bar(b.left(), middle, x - b.left(), px(4.), px(2.), DIM);
-                            bar(x - px(1.5), middle, px(3.), px(14.), px(1.5), THUMB);
+                            bar(b.left(), middle, b.size.width, px(4.), px(rail), TRACK);
+                            bar(b.left(), middle, x - b.left(), px(4.), px(rail), DIM);
+                            bar(x - px(1.5), middle, px(3.), px(14.), px(marker), THUMB);
                         }
                         let clip = w.content_mask().bounds;
                         w.on_mouse_event(move |e: &TouchDragEvent, phase, w, cx| {
@@ -915,7 +1032,8 @@ mod motion_geometry_tests {
         left: f32,
         anchor: Bounds<Pixels>,
     ) -> (Pixels, Pixels, Pixels, Pixels, bool) {
-        fit_motion_menu(
+        fit_menu(
+            size(px(172.), px(148.)),
             anchor,
             size(px(w), px(h)),
             Edges {
@@ -934,6 +1052,16 @@ mod motion_geometry_tests {
             fit(350., 700., 20., 0., 20., 0., anchor),
             (px(172.), px(68.), px(452.), px(224.), false)
         );
+    }
+
+    #[test]
+    fn long_widget_menu_flips_and_fits_where_a_short_menu_opens_below() {
+        let anchor = Bounds::new(point(px(80.), px(240.)), size(px(100.), px(32.)));
+        let fit = |height| fit_menu(
+            size(px(300.), px(height)), anchor, size(px(200.), px(440.)), Edges::default(),
+        );
+        assert!(!fit(104.).4);
+        assert_eq!(fit(286.), (px(184.), px(8.), px(232.), px(204.), true));
     }
 
     #[test]

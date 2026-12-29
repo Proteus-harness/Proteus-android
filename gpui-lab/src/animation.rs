@@ -5,6 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "activity.rs"]
+pub(crate) mod activity;
+
 include!("../../branding/timing.rs");
 include!("../../branding/presence.rs");
 

@@ -1,6 +1,13 @@
 package dev.proteus.gpuilab;
 
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Rect;
 import android.content.Intent;
 import android.os.Build;
@@ -27,6 +34,77 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     private static native boolean back();
     private static native void systemBars(int top, int right, int bottom, int left);
     private static native void imeHeight(int pixels);
+
+    private static final String COMPLETION_CHANNEL = "work_completion";
+    private static final int COMPLETION_ID = 1;
+    private static final int REQUEST_NOTIFICATIONS = 0x6000;
+    // Process-wide: the watch can outlive the Activity. A permission dialog
+    // or a visible split-screen window may pause us without hiding the chat.
+    private static volatile boolean visible;
+
+    @Override protected void onStart() {
+        super.onStart();
+        visible = true;
+    }
+    @Override protected void onStop() {
+        visible = false;
+        super.onStop();
+    }
+
+    // Only a real send can ask, never startup, reconnect or a watch frame.
+    public void requestCompletionPermission() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || !hasWindowFocus()) return;
+            SharedPreferences prefs = getSharedPreferences("notifications", MODE_PRIVATE);
+            if (prefs.getBoolean("asked", false)) return;
+            // Also remember an existing grant: don't re-prompt after revocation.
+            prefs.edit().putBoolean("asked", true).apply();
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                        REQUEST_NOTIFICATIONS);
+            }
+        });
+    }
+
+    // Called from the reader thread. Reject foreground edges immediately and
+    // check again on the main looper in case the user has already returned.
+    public void notifyCompletion() {
+        if (visible) return;
+        Context app = getApplicationContext();
+        runOnUiThread(() -> {
+            if (visible) return;
+            try {
+                if (Build.VERSION.SDK_INT >= 33 && app.checkSelfPermission(
+                        Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return;
+                NotificationManager manager = app.getSystemService(NotificationManager.class);
+                if (manager == null || !manager.areNotificationsEnabled()) return;
+                NotificationChannel channel = manager.getNotificationChannel(COMPLETION_CHANNEL);
+                if (channel == null) {
+                    manager.createNotificationChannel(new NotificationChannel(COMPLETION_CHANNEL,
+                            "Завершение работы", NotificationManager.IMPORTANCE_DEFAULT));
+                } else if (channel.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                    return;
+                }
+                Intent open = new Intent(app, LabActivity.class).setAction(Intent.ACTION_MAIN)
+                        .addCategory(Intent.CATEGORY_LAUNCHER)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                PendingIntent tap = PendingIntent.getActivity(app, 0, open, PendingIntent.FLAG_IMMUTABLE);
+                Notification notification = new Notification.Builder(app, COMPLETION_CHANNEL)
+                        .setSmallIcon(android.R.drawable.stat_notify_chat)
+                        .setContentTitle("Работа завершена")
+                        .setContentText("Откройте Proteus, чтобы посмотреть результат")
+                        .setVisibility(Notification.VISIBILITY_PRIVATE)
+                        .setContentIntent(tap)
+                        .setAutoCancel(true)
+                        .build();
+                manager.notify(COMPLETION_ID, notification);
+            } catch (SecurityException ignored) {
+                // The grant can be revoked between the check and notify().
+            }
+        });
+    }
 
     private final PickerRequests pickers = new PickerRequests();
     public void pick(int kind, long token) {

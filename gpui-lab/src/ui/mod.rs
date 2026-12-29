@@ -45,6 +45,12 @@ enum Panel {
     Metrics,
     Forget,
 }
+// These overlays leave the original field mounted. Search is a separate
+// editor even though it uses the same FocusHandle as the composer.
+fn composer_overlay(panel: Option<Panel>) -> bool {
+    matches!(panel, None | Some(Panel::Models | Panel::ModelList | Panel::Metrics))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CatalogRefresh {
     Sessions,
@@ -311,10 +317,18 @@ impl Chat {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Android discards the old IME composition on focus loss. Keep the
-        // visible text and caret, but don't let the next keyboard replace it.
-        self.input_mut().marked = None;
-        self.editor_epoch = self.editor_epoch.wrapping_add(1);
+        self.reset_panel(false, window, cx);
+    }
+    fn dismiss_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_panel(composer_overlay(self.panel) && !self.show_search, window, cx);
+    }
+    fn reset_panel(&mut self, keep_composer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !keep_composer {
+            // A new editor must not inherit an active IME composition.
+            self.input_mut().marked = None;
+            self.editor_epoch = self.editor_epoch.wrapping_add(1);
+            self.root.focus(window, cx);
+        }
         if self.panel == Some(Panel::New) {
             // Folder pages belong to this sheet. Reject its late reply
             // even if another New sheet opens without a folder request.
@@ -334,7 +348,6 @@ impl Chat {
         self.reorder = None;
         self.slider = None;
         self.selected = None;
-        self.root.focus(window, cx);
         cx.notify();
     }
     fn open(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
@@ -349,7 +362,8 @@ impl Chat {
         if panel == Panel::Appearance && self.panel != Some(Panel::Forget) {
             self.page = Page::Root;
         }
-        self.dismiss(window, cx);
+        let keep = composer_overlay(Some(panel)) && composer_overlay(self.panel) && !self.show_search;
+        self.reset_panel(keep, window, cx);
         self.panel = Some(panel);
         if panel == Panel::ModelList {
             *self.model_viewport.get_mut() = Default::default();
@@ -420,12 +434,21 @@ impl Chat {
                 .child(icon("search", if sessions { 18. } else { 16. }, QUIET))
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search {
+                        // Search takes over the IME, not the draft's marked range.
+                        chat.input_mut().marked = None;
                         chat.show_search = true;
                         chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
                         if sessions {
                             chat.sessions_scroll.set_offset(Point::default());
                         }
-                        chat.focus.focus(w, cx);
+                        if chat.focus.is_focused(w) {
+                            w.notify_text_input_changed(&chat.focus);
+                            if gpui_mobile::keyboard_height() == 0. {
+                                gpui_mobile::show_keyboard();
+                            }
+                        } else {
+                            chat.focus.focus(w, cx);
+                        }
                         cx.notify();
                     }
                 })))
@@ -795,7 +818,9 @@ impl Chat {
     fn system_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         // If Android delivered Back to GPUI while the IME is still visible,
         // hide only the keyboard. A later Back can close the sheet or search.
-        if self.motion_menu.is_none()
+        if self.panel.is_some() && composer_overlay(self.panel) && !self.show_search {
+            self.back(w, cx);
+        } else if self.motion_menu.is_none()
             && self.dragging.is_none()
             && self.focus.is_focused(w)
             && gpui_mobile::keyboard_height() > 0.
@@ -838,6 +863,9 @@ impl Chat {
         }
         if self.document.is_some() && self.selected.is_none() {
             return self.close_document(w, cx);
+        }
+        if self.panel.is_some() && composer_overlay(self.panel) {
+            return self.dismiss_popup(w, cx);
         }
         if self.panel.is_none() && self.selected.is_none() && self.demo {
             self.demo = false;
