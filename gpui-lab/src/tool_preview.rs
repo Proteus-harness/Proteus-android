@@ -128,39 +128,8 @@ pub(crate) fn expanded(source: &str) -> Cow<'_, str> {
             None => wide_lf_expansion(source),
         };
     }
-    // Look for a dense hidden tail before using bulk counting. A single
-    // huge line or a few wide rows keep the existing sparse formatter.
-    if source.len() >= 80 * 1024
-        && memchr::memchr_iter(b'\n', &source.as_bytes()[source.len() - 512..]).nth(5).is_some()
-    {
-        return Cow::Owned(format::clip_block_counting(source, FULL_LINES, FULL_CHARS, |lines| {
-            count_wide_hidden_lines(source, lines)
-        }));
-    }
+    // Desktop's formatter now counts the raw omitted suffix in bulk.
     standard_expansion(source)
-}
-
-#[inline(never)]
-fn count_wide_hidden_lines<'a>(source: &'a str, mut lines: std::iter::Skip<std::str::Lines<'a>>) -> usize {
-    // The shared formatter already proved the normalized visible prefix
-    // and discarded any partial line. Find a nonempty borrowed line so
-    // its end has an unambiguous position within the original text.
-    const EMPTY_LIMIT: usize = 32;
-    for counted in 1..=EMPTY_LIMIT {
-        let Some(line) = lines.next() else { return counted - 1 };
-        if line.is_empty() {
-            continue;
-        }
-        let rest = line.as_ptr().addr().checked_sub(source.as_ptr().addr())
-            .and_then(|offset| offset.checked_add(line.len()))
-            .and_then(|end| source.get(end..))
-            .and_then(|rest| rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')));
-        return counted + match rest {
-            Some(rest) if rest.len() >= 16 * 1024 => line_count(rest),
-            _ => lines.count(),
-        };
-    }
-    EMPTY_LIMIT + lines.count()
 }
 
 #[inline(never)]

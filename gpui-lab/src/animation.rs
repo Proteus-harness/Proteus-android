@@ -1,7 +1,8 @@
 //! Transition clocks independent of Android's frame scheduler. The same
 //! presence curve drives a disclosure in either direction, including retaps.
+use crate::session::{Row, Thread};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -135,6 +136,9 @@ impl Glide {
 #[derive(Default)]
 pub(crate) struct Disclosures {
     active: HashMap<String, Disclosure>,
+    // An explicit tap may precede its body by an arbitrary RPC delay.
+    // Waiting owns no clock, list index or animation frame.
+    awaiting_body: HashSet<String>,
     settled: DirtyRows,
 }
 
@@ -227,6 +231,55 @@ impl Disclosures {
                 duration_secs: SLOW.mul_f32(1.).as_secs_f32(),
             },
         );
+    }
+
+    // Only a user tap can arm a deferred reveal. Closing before the reply
+    // also skips the normal clock: there is nothing to collapse yet.
+    pub(crate) fn defer_tool(&mut self, thread: &Thread, id: &str, play: bool) -> bool {
+        if !thread.missing_tool_body(id) {
+            return false;
+        }
+        if play && thread.open.contains(id) && thread.tool_detail(id).is_none() {
+            self.awaiting_body.insert(id.to_owned());
+        } else {
+            self.awaiting_body.remove(id);
+        }
+        true
+    }
+
+    pub(crate) fn sync_tool_details(&mut self, thread: &Thread) {
+        // A replacement can retire a tap or invalidate a body mid-reveal.
+        // Neither should run an empty clock or replay on a live refresh.
+        self.awaiting_body.retain(|id| thread.tool_detail_pending(id) && thread.missing_tool_body(id));
+        self.active.retain(|id, entry| {
+            if !thread.missing_tool_body(id) {
+                return true;
+            }
+            self.settled.record(entry.earliest_row, entry.exact);
+            false
+        });
+    }
+
+    pub(crate) fn tool_detail_arrived(
+        &mut self, thread: &Thread, items: &[Row], id: &str, play: bool, now: Instant,
+    ) -> Option<usize> {
+        // Consume even when folded or snapped. Resolve the current index
+        // after any history prepend or merge, never the one at tap time.
+        let first = self.awaiting_body.remove(id);
+        let row = thread.find_live_tool_row(items, id)?;
+        if let Row::Tools(range, _) = &items[row]
+            && let Some(chain) = crate::transcript_actions::tool_header(thread, range)
+        {
+            let group = format!("chain:{chain}");
+            if !thread.open.contains(&group) {
+                // While folding, only the outer reveal owns the height.
+                return self.progress(&group, false, now).map(|_| row);
+            }
+        }
+        if first && play && thread.tool_detail_body(id).is_some() {
+            self.toggle_at(id, true, now, row, true);
+        }
+        Some(row)
     }
 
     pub(crate) fn progress(&self, id: &str, open: bool, now: Instant) -> Option<f32> {

@@ -1,6 +1,9 @@
 use super::*;
 use crate::indicators::Ring;
 use std::sync::LazyLock;
+// GPUI Mobile still exposes the tuple constructor for font features.
+static TABULAR: LazyLock<FontFeatures> =
+    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
 include!("../../../../branding/ring_label.rs");
 
 #[derive(IntoElement)]

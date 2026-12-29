@@ -96,8 +96,11 @@ pub struct Chat {
     active: Option<String>,
     sessions: Vec<SessionCard>,
     session_summary_hint: crate::session_catalog::SessionSummaryHint,
+    watch_summaries: bool,
     session_groups: OnceCell<Vec<crate::catalog::SessionGroup>>,
-    session_search: std::cell::RefCell<crate::catalog::SessionSearch>,
+    session_search: std::cell::RefCell<crate::session_catalog::SessionDrawer>,
+    session_collapsed: std::collections::HashSet<uuid::Uuid>,
+    session_viewport: UniformListScrollHandle,
     sessions_scroll: ScrollHandle,
     model_viewport: std::cell::RefCell<widgets::ModelViewport>,
     folders_supported: bool,
@@ -200,6 +203,9 @@ impl Chat {
                 });
             }
         });
+        // The IME/search handlers reset the same scroll offset as the virtual list.
+        let session_viewport = UniformListScrollHandle::new();
+        let sessions_scroll = session_viewport.0.borrow().base_handle.clone();
         let chat = Self {
             child: None,
             document: None,
@@ -207,9 +213,12 @@ impl Chat {
             active: None,
             sessions: vec![],
             session_summary_hint: Default::default(),
+            watch_summaries: false,
             session_groups: OnceCell::new(),
             session_search: Default::default(),
-            sessions_scroll: ScrollHandle::default(),
+            session_collapsed: Default::default(),
+            session_viewport,
+            sessions_scroll,
             model_viewport: Default::default(),
             folders_supported: false,
             folders: None,

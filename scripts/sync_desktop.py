@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "branding"
 LOCK = OUTPUT / "desktop.json"
 SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
-           "src/ui/shared.rs", "src/turn_caption.rs", "crates/remote/src/wire.rs",
+           "src/ui/shared.rs", "src/ui/control_metrics.rs", "src/turn_caption.rs", "crates/remote/src/wire.rs",
            "src/ui/motion/reveal.rs", "src/ui/motion/transition.rs",
            "src/ui/chat/spacing.rs", "src/ui/wheel/fades/geometry.rs",
            "vendor/gpui-component/src/theme/contrast.rs")
@@ -22,8 +22,10 @@ SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
 # Desktop's window manager or gpui-component. Keep the original text and
 # record the exact revision and hash, just as for whole shared files.
 PARTS = {
+    "summary_text.rs": ("src/ui/chat/reasoning.rs", [
+        ("// Keep all headings of a public summary", "impl Chat {")]),
     "ring_label.rs": ("src/ui/extensions/declarative/badge/metric.rs", [
-        ("const STRIP_DIAMETER:", "/// Keep the narrow rail"),
+        ("const STRIP_DIAMETER:", "static TABULAR:"),
         ("// Shared GPUI label:", "#[cfg(test)]")]),
     "metric_count.rs": ("src/ui/extensions/declarative/badge/metric.rs", [
         ("/// Keep the narrow rail label", "#[derive(Clone, Copy, Debug,")]),
@@ -37,7 +39,7 @@ PARTS = {
         ("/// The first lines of `text`", "const PREVIEW_LINES:"),
         ("/// Russian noun form.", "pub(super) fn plural(")]),
     "tool_preview.rs": ("src/ui/chat/tool_row.rs", [
-        ("/// Lines of a long block", "/// Expanded output needs"),
+        ("/// Lines of a long block", "#[derive(Default)]"),
         ("fn more_label(hidden:", "pub(super) fn full_reveal_key")]),
     "grid_template.rs": ("vendor/gpui-fast/src/style.rs", [
         ("/// A simplified representation of the grid-template-* value", "/// The CSS styling")]),

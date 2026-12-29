@@ -78,12 +78,17 @@ impl Element for Reveal {
             return (self.settled().request_layout(window, cx), Flow::Settled);
         };
         let content = self.child.request_layout(window, cx);
+        // Bound the moving track, not the whole disclosure. A long result may
+        // span hundreds of screens, but its leading edge only needs to cross
+        // one viewport. The persistent preview contributes its own height.
+        let viewport = window.viewport_size().height;
+        let limit = (viewport > px(0.)).then_some(viewport);
         let mut rows = Vec::with_capacity(2);
         if let Some(preview) = &mut self.preview {
             let preview = preview.request_layout(window, cx);
-            rows.push(fractional_row(preview, 1. - progress, window, cx));
+            rows.push(fractional_row(preview, 1. - progress, None, window, cx));
         }
-        rows.push(fractional_row(content, progress, window, cx));
+        rows.push(fractional_row(content, progress, limit, window, cx));
         let mut style = Style::default();
         style.display = Display::Flex;
         style.flex_direction = FlexDirection::Column;
@@ -149,12 +154,23 @@ impl Element for Reveal {
 
 /// The zero minimum allows the track to shrink; the block inside retains
 /// its natural content layout and is clipped by the outer Reveal at paint.
-fn fractional_row(content: LayoutId, fraction: f32, window: &mut Window, cx: &mut App) -> LayoutId {
+fn fractional_row(
+    content: LayoutId,
+    fraction: f32,
+    limit: Option<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> LayoutId {
     let mut holder = Style::default();
     holder.display = Display::Block;
     holder.min_size.width = px(0.).into();
     holder.min_size.height = px(0.).into();
     holder.overflow.y = Overflow::Hidden;
+    // Limit the intrinsic contribution *before* the fractional track is
+    // resolved. Capping the grid itself makes it switch sizing modes mid-tween.
+    if let Some(limit) = limit {
+        holder.max_size.height = limit.into();
+    }
     let holder = window.request_layout(holder, [content], cx);
     let mut grid = Style::default();
     grid.display = Display::Grid;

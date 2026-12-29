@@ -36,8 +36,8 @@ pub(crate) fn run_seconds(start: Instant, frame: Instant) -> (u64, Instant) {
     (seconds, start + Duration::from_secs(seconds + 1))
 }
 
-/// Called on a snapshot, never on animation frames. The wire omits reasoning
-/// and preparation events; do not guess a phase from ordinary message text.
+/// Called on a snapshot, never on animation frames. Summary prose is not
+/// a tool name or an authoritative phase of a run.
 pub(crate) fn caption(live: &[Message]) -> (&str, bool) {
     let mut last = true;
     for row in live.iter().rev().filter(|m| !m.id.starts_with("queued-")) {

@@ -6,6 +6,20 @@ use crate::{
 };
 use std::ops::Range;
 
+// Heading-only summaries use the exact same heuristic and streaming
+// delimiter handling as Desktop. Richer summaries get a disclosure.
+include!("../../branding/summary_text.rs");
+
+pub(crate) fn summary(text: &str, streaming: bool) -> Option<String> {
+    summary_text(text, streaming)
+}
+
+#[test]
+fn public_heading_deltas_stay_inline_but_long_markdown_is_disclosed() {
+    assert_eq!(summary("**Сверяю ветку*", true).as_deref(), Some("Сверяю ветку"));
+    assert!(summary("**Проверка**\n\n- Получен ответ", false).is_none());
+}
+
 // Projection already splits non-compact runs into singletons. Like Desktop,
 // only two or more visible calls need another disclosure above the call.
 pub(crate) fn tool_header<'a>(thread: &'a Thread, range: &Range<usize>) -> Option<&'a str> {

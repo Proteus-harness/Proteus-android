@@ -19,31 +19,17 @@ pub enum Motion {
     Off,
 }
 
-/// Desktop prefs::apply, context::menu_inset and PopupMenu's native p_1.
-/// Keep the physical corner clearance separate from the row's paint radius.
-#[derive(Clone, Copy)]
-pub(crate) struct CornersFor(pub f32);
+pub(crate) use crate::control_metrics::CornersFor;
 
+// Desktop gets hover and switch paint from the native GPUI components.
 impl CornersFor {
-    pub fn control(self) -> f32 {
-        self.0 / 2.
-    }
-
-    pub fn menu_padding(self) -> f32 {
-        (self.0 * 0.3).ceil().max(4.)
-    }
-
     pub fn menu_hover(self) -> f32 {
-        (self.control() - 4.).max(0.)
+        (self.control() - crate::control_metrics::MENU_PAD).max(0.)
     }
 
     pub fn switch(self) -> (f32, f32) {
         let track = self.control().clamp(0., 10.);
         (track, (track - 2.).max(0.))
-    }
-
-    pub fn slider(self) -> (f32, f32) {
-        (self.control().min(2.), self.control().min(1.5))
     }
 }
 
@@ -62,8 +48,6 @@ fn desktop_control_and_menu_corners_follow_even_odd_and_zero_surfaces() {
         assert_eq!(corners.menu_hover(), hover);
         assert_eq!(corners.switch(), switch);
     }
-    assert_eq!(CornersFor(0.).slider(), (0., 0.));
-    assert_eq!(CornersFor(16.).slider(), (2., 1.5));
 }
 
 // One list backs the tolerant legacy type and the complete snapshot

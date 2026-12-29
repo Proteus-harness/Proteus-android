@@ -1,7 +1,12 @@
 //! Presentation-owned catalog strings. Prepare them once when the catalog
 //! changes, then share IDs, text and accessible names with the painted rows.
+use crate::catalog::{SessionGroup, SessionSearch};
 use crate::wire::{Chat, State};
-use std::{collections::HashMap, num::NonZeroUsize};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroUsize,
+    rc::Rc,
+};
 use uuid::Uuid;
 
 pub(crate) struct SessionEntry<T> {
@@ -86,6 +91,157 @@ where
             entry
         })
         .collect()
+}
+
+/// A section always starts with its disclosure. For an unfiltered list we
+/// address the existing project runs directly, even for very large histories.
+struct Section {
+    row: usize,
+    group: usize,
+    first: usize,
+    hits_start: usize,
+    count: usize,
+    open: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SessionLayout {
+    sections: Vec<Section>,
+    hits: Vec<usize>,
+    pub len: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SessionLine {
+    Project {
+        first: usize,
+        count: usize,
+        open: bool,
+    },
+    Chat(usize),
+}
+
+impl SessionLayout {
+    pub fn line(&self, row: usize, groups: &[SessionGroup]) -> Option<SessionLine> {
+        if row >= self.len {
+            return None;
+        }
+        let end = self.sections.partition_point(|s| s.row <= row);
+        let section = &self.sections[end - 1];
+        if row == section.row {
+            return Some(SessionLine::Project {
+                first: section.first,
+                count: section.count,
+                open: section.open,
+            });
+        }
+        let offset = row - section.row - 1;
+        let index = if self.hits.is_empty() {
+            // Both contiguous and scattered indexes are mapped ranges.
+            groups.get(section.group)?.indexes().nth(offset)?
+        } else {
+            self.hits[section.hits_start + offset]
+        };
+        Some(SessionLine::Chat(index))
+    }
+}
+
+/// Lives beside the catalog's existing search invalidation points. Only
+/// positions are cached: selected, running, requests and drafts are live.
+#[derive(Default)]
+pub(crate) struct SessionDrawer {
+    search: SessionSearch,
+    query: String,
+    search_collapsed: HashSet<Uuid>,
+    layout: Option<Rc<SessionLayout>>,
+}
+
+impl SessionDrawer {
+    pub fn invalidate(&mut self) {
+        self.search.invalidate();
+        self.layout = None;
+    }
+
+    pub fn current(&self, layout: &Rc<SessionLayout>) -> bool {
+        self.layout.as_ref().is_some_and(|l| Rc::ptr_eq(l, layout))
+    }
+
+    pub fn toggle(&mut self, project: Uuid, collapsed: &mut HashSet<Uuid>) {
+        let folds = if self.query.is_empty() {
+            collapsed
+        } else {
+            &mut self.search_collapsed
+        };
+        if !folds.remove(&project) {
+            folds.insert(project);
+        }
+        self.layout = None;
+    }
+
+    pub fn rows<T: AsRef<str>>(
+        &mut self,
+        cards: &[SessionEntry<T>],
+        groups: &[SessionGroup],
+        query: &str,
+        collapsed: &HashSet<Uuid>,
+    ) -> Rc<SessionLayout> {
+        let query = query.trim();
+        if self.query != query {
+            self.query = query.to_owned();
+            self.search_collapsed.clear();
+            self.layout = None;
+        }
+        if let Some(layout) = &self.layout {
+            return layout.clone();
+        }
+        let folds = if query.is_empty() {
+            collapsed
+        } else {
+            &self.search_collapsed
+        };
+        let mut filter = self.search.filter(cards, groups, query);
+        let mut layout = SessionLayout::default();
+        for (group, entries) in groups.iter().enumerate() {
+            let hits_start = layout.hits.len();
+            let (first, count) = if query.is_empty() {
+                match entries {
+                    SessionGroup::Contiguous(range) => (range.start, range.len()),
+                    SessionGroup::Scattered(indices) => (indices[0], indices.len()),
+                }
+            } else {
+                layout
+                    .hits
+                    .extend(entries.indexes().filter(|&i| filter.includes(i, &cards[i])));
+                let Some(&first) = layout.hits.get(hits_start) else {
+                    continue;
+                };
+                (first, layout.hits.len() - hits_start)
+            };
+            let open = !folds.contains(&cards[first].project);
+            layout.sections.push(Section {
+                row: layout.len,
+                group,
+                first,
+                hits_start,
+                count,
+                open,
+            });
+            layout.len += 1 + if open { count } else { 0 };
+        }
+        let layout = Rc::new(layout);
+        self.layout = Some(layout.clone());
+        layout
+    }
+}
+
+/// Desktop normally sends a basename, not a path. Never use a shortened
+/// caption for grouping, filtering, or addressing a folder.
+pub(crate) fn project_caption(workspace: &str) -> &str {
+    let name = workspace.trim().trim_end_matches(['/', '\\']);
+    if name.is_empty() {
+        return "Проект";
+    }
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
 /// The caller keeps session grouping and search hits only while their
@@ -211,6 +367,125 @@ where
     T: AsRef<str> + for<'a> From<&'a str>,
 {
     SessionSummaryHint::default().apply(chats, state, previous)
+}
+
+#[cfg(test)]
+mod drawer_tests {
+    use super::*;
+    use crate::catalog::session_groups;
+    use SessionLine::{Chat as Item, Project};
+
+    fn entry(i: usize, project: u128, title: &str) -> SessionEntry<String> {
+        SessionEntry {
+            id: format!("opaque-{i}"),
+            title: title.into(),
+            workspace: "same".into(),
+            project: Uuid::from_u128(project),
+            running: false,
+            pending: 0,
+        }
+    }
+
+    #[test]
+    fn folding_namesakes_and_search_results_keeps_original_session_indexes() {
+        let cards = [entry(0, 1, "a"), entry(1, 2, "Чат"), entry(2, 1, "Чат")];
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let mut folds = HashSet::new();
+        let rows = drawer.rows(&cards, &groups, "", &folds);
+        assert_eq!(rows.line(2, &groups), Some(Item(2)));
+        drawer.toggle(cards[0].project, &mut folds);
+        assert!(!drawer.current(&rows));
+        let closed = drawer.rows(&cards, &groups, "", &folds);
+        assert_eq!(closed.len, 3);
+        assert_eq!(
+            closed.line(0, &groups),
+            Some(Project {
+                first: 0,
+                count: 2,
+                open: false
+            })
+        );
+        assert_eq!(closed.line(2, &groups), Some(Item(1)));
+
+        // Match a later row in the first scattered group and reveal it even
+        // though the folder is folded in the ordinary drawer.
+        let matches = drawer.rows(&cards, &groups, " ЧАТ ", &folds);
+        assert_eq!(
+            matches.line(0, &groups),
+            Some(Project {
+                first: 2,
+                count: 1,
+                open: true
+            })
+        );
+        assert_eq!(matches.line(1, &groups), Some(Item(2)));
+        assert_eq!(matches.line(3, &groups), Some(Item(1)));
+        drawer.toggle(cards[1].project, &mut folds);
+        assert_eq!(drawer.rows(&cards, &groups, "ЧАТ", &folds).len, 3);
+        assert_eq!(drawer.rows(&cards, &groups, "same", &folds).len, 5);
+        assert_eq!(drawer.rows(&cards, &groups, "none", &folds).len, 0);
+        assert_eq!(
+            drawer.rows(&cards, &groups, "  ", &folds).line(2, &groups),
+            Some(Item(1))
+        );
+        assert_eq!(folds, HashSet::from([cards[0].project]));
+    }
+
+    #[test]
+    fn virtual_tail_and_badge_updates_reuse_the_single_project_run() {
+        let mut cards: Vec<_> = (0..10_000).map(|i| entry(i, 1, "title")).collect();
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let folds = HashSet::new();
+        let rows = drawer.rows(&cards, &groups, "", &folds);
+        assert_eq!(rows.sections.len(), 1);
+        assert!(rows.hits.is_empty());
+        assert_eq!(rows.line(10_000, &groups), Some(Item(9_999)));
+        assert_eq!(rows.line(10_001, &groups), None);
+        cards[9_999].running = true;
+        cards[9_999].pending = 3;
+        assert!(Rc::ptr_eq(&rows, &drawer.rows(&cards, &groups, "", &folds)));
+        let found = drawer.rows(&cards, &groups, "title", &folds);
+        assert!(Rc::ptr_eq(
+            &found,
+            &drawer.rows(&cards, &groups, "title", &folds)
+        ));
+    }
+
+    #[test]
+    fn a_watch_rename_invalidates_a_cached_empty_result_but_not_the_groups() {
+        let mut cards: Vec<_> = (0..80).map(|i| entry(i, 1, "old")).collect();
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let folds = HashSet::new();
+        let rows = drawer.rows(&cards, &groups, "new", &folds);
+        assert_eq!(rows.len, 0);
+        let state = State {
+            chat: "opaque-73".into(),
+            title: "New".into(),
+            ..Default::default()
+        };
+        assert!(apply_watch_summary(&mut cards, &state, None));
+        drawer.invalidate();
+        assert!(!drawer.current(&rows));
+        assert_eq!(
+            drawer.rows(&cards, &groups, "new", &folds).line(1, &groups),
+            Some(Item(73))
+        );
+    }
+
+    #[test]
+    fn folder_shortening_is_only_for_paint_not_search() {
+        assert_eq!(project_caption("/"), "Проект");
+        assert_eq!(project_caption(r"C:\dir\same\"), "same");
+        let mut cards = [entry(0, 1, "title")];
+        cards[0].workspace = "/parent/same/".into();
+        assert_eq!(project_caption(&cards[0].workspace), "same");
+        let groups = session_groups(&cards);
+        let rows = SessionDrawer::default().rows(&cards, &groups, "parent", &HashSet::new());
+        assert_eq!(rows.line(1, &groups), Some(Item(0)));
+    }
 }
 
 #[cfg(test)]

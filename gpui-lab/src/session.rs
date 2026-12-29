@@ -61,6 +61,26 @@ impl From<ToolDetail> for DisplayToolDetail {
     }
 }
 
+#[cfg(target_os = "android")]
+impl DisplayToolDetail {
+    // Run on the RPC worker. Warm only the initially visible command branch,
+    // using the same bounded, possibly CRLF-normalized text as tool_block.
+    pub(crate) fn prepare(raw: ToolDetail, shell_expanded: Option<bool>) -> Self {
+        let body = Self::from(raw);
+        if let Some(expanded) = shell_expanded && !body.subject.is_empty() {
+            let (text, preview) = if !body.subject.needs_preview() {
+                (body.subject.original(), false)
+            } else if expanded {
+                (body.subject.expanded(), false)
+            } else {
+                (body.subject.preview().clone(), true)
+            };
+            let _ = body.syntax.spans(&text, preview);
+        }
+        body
+    }
+}
+
 struct PendingDetail {
     watch: uuid::Uuid,
     row: String,
@@ -718,10 +738,25 @@ impl Thread {
         })
     }
 
+    pub(crate) fn live_detail_owner(&self, row: &str) -> Option<&Message> {
+        self.rows.range(self.start..).rev().find(|m| m.id == row && tool_watch(m).is_some())
+    }
+
+    pub(crate) fn missing_tool_body(&self, row: &str) -> bool {
+        self.live_detail_owner(row).is_some_and(|m| !inline_tool_body(m))
+            && self.tool_detail_body(row).is_none()
+    }
+
+    pub(crate) fn tool_detail_pending(&self, row: &str) -> bool {
+        self.open.contains(row) && (
+            self.pending_detail.as_ref().is_some_and(|p| !p.stale && p.row == row)
+                || self.queued_details.iter().any(|(_, id)| id == row)
+        )
+    }
+
     pub(crate) fn queue_tool_detail(&mut self, watch: uuid::Uuid, row: &str) {
         if self.open_live_tool_detail(watch, row) && !self.details.contains_key(row)
-            && !self.pending_detail.as_ref().is_some_and(|p| !p.stale && p.row == row)
-            && !self.queued_details.iter().any(|(_, id)| id == row)
+            && !self.tool_detail_pending(row)
         {
             self.queued_details.push_back((watch, row.to_owned()));
         }
@@ -743,6 +778,12 @@ impl Thread {
     pub(crate) fn finish_tool_detail(
         &mut self, watch: uuid::Uuid, row: &str, detail: Option<ToolDetail>,
     ) -> bool {
+        self.finish_prepared_tool_detail(watch, row, detail.map(Into::into))
+    }
+
+    pub(crate) fn finish_prepared_tool_detail(
+        &mut self, watch: uuid::Uuid, row: &str, detail: Option<DisplayToolDetail>,
+    ) -> bool {
         let Some(pending) = self.pending_detail.take_if(|p| p.watch == watch && p.row == row) else {
             return false;
         };
@@ -750,7 +791,7 @@ impl Thread {
             return false;
         }
         if let Some(detail) = detail {
-            self.details.insert(pending.row, detail.into());
+            self.details.insert(pending.row, detail);
         }
         true
     }
@@ -764,6 +805,10 @@ impl Thread {
 
     pub(crate) fn tool_detail(&self, row: &str) -> Option<&DisplayToolDetail> {
         self.details.get(row)
+    }
+
+    pub(crate) fn tool_detail_body(&self, row: &str) -> Option<&DisplayToolDetail> {
+        self.tool_detail(row).filter(|d| !d.subject.is_empty() || !d.output.is_empty() || d.truncated)
     }
 
     pub fn release_closed_tool_detail(&mut self, mut animating: impl FnMut(&str) -> bool) {
@@ -1096,7 +1141,7 @@ impl Thread {
             // one membership check, not indexes for the entire live tail.
             let chain = key.strip_prefix("chain:");
             if !self.rows.iter().any(|row| {
-                matches!(row.role, Role::Tool)
+                matches!(row.role, Role::Tool | Role::Reasoning)
                     && (row.id == disclosure_owner(key) || chain == Some(tool_chain(row)))
             }) {
                 self.open.clear();
@@ -1108,7 +1153,7 @@ impl Thread {
             // A few open cards can check the bounded live tail directly
             // instead of indexing every tool and group before closing them.
             let before = self.open.len();
-            let tool = |row: &Message| matches!(row.role, Role::Tool);
+            let tool = |row: &Message| matches!(row.role, Role::Tool | Role::Reasoning);
             if let Some(first) = self.rows.iter().position(tool) {
                 // Do not rescan all the prose before and after the tools.
                 let last = self.rows.iter().rposition(tool).unwrap_or(first);
@@ -1130,7 +1175,7 @@ impl Thread {
         }
         let mut tools = HashSet::new();
         let mut groups = HashSet::new();
-        let rows = self.rows.iter().filter(|row| matches!(row.role, Role::Tool));
+        let rows = self.rows.iter().filter(|row| matches!(row.role, Role::Tool | Role::Reasoning));
         if self.open.len() <= self.rows.len() / 16 {
             // A long history with few open disclosures does not need an
             // index of every tool and group. Record only requested matches.
@@ -1177,7 +1222,7 @@ impl Thread {
     #[inline(never)]
     fn retain_disclosures_from_live_keys(&mut self) -> bool {
         const LABEL_BYTES: usize = 256;
-        let rows = self.rows.iter().filter(|row| matches!(row.role, Role::Tool));
+        let rows = self.rows.iter().filter(|row| matches!(row.role, Role::Tool | Role::Reasoning));
         if rows.clone().any(|row| row.id.len() > LABEL_BYTES || tool_chain(row).len() > LABEL_BYTES) {
             return false;
         }
@@ -1625,7 +1670,7 @@ impl Thread {
     ) {
         let end = self.rows.len();
         if end.saturating_sub(at) >= 4_096
-            && self.rows.get(at).is_some_and(|row| !matches!(row.role, Role::Tool))
+            && self.rows.get(at).is_some_and(|row| !matches!(row.role, Role::Tool | Role::Reasoning))
         {
             // The normal projector cannot emit Activity before this proof.
             // Stop at that position, or earlier when a tool needs grouping.
@@ -1650,7 +1695,7 @@ impl Thread {
     #[inline(never)]
     fn emit_plain_prefix(&self, mut at: usize, end: usize, emit: &mut impl FnMut(Row)) -> usize {
         for next in self.rows.range(at..end) {
-            if matches!(next.role, Role::Tool) {
+            if matches!(next.role, Role::Tool | Role::Reasoning) {
                 break;
             }
             emit(Row::Message(at));
@@ -1731,7 +1776,7 @@ impl Thread {
                 activity = false;
                 queue_from = end;
             }
-            if matches!(row.role, Role::Tool) {
+            if matches!(row.role, Role::Tool | Role::Reasoning) {
                 if compact_tools
                     && let Some(id) = row.tool_layout.as_ref().and_then(|l| l.chain.as_deref())
                 {
@@ -1741,7 +1786,8 @@ impl Thread {
                     let last = if certified == at { row } else { &self.rows[certified - 1] };
                     at = certified;
                     let same_chain =
-                        |next: &Message| next.tool_layout.as_ref().and_then(|l| l.chain.as_deref()) == Some(id);
+                        |next: &Message| matches!(next.role, Role::Tool | Role::Reasoning)
+                            && next.tool_layout.as_ref().and_then(|l| l.chain.as_deref()) == Some(id);
                     if at < end && last.turn.is_none() {
                         let next = &self.rows[at];
                         if same_chain(next) {
@@ -1904,6 +1950,7 @@ impl ToolStatus {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ToolGroup {
     pub status: ToolStatus,
+    pub reasoning: usize,
     // The header only distinguishes none, some and all. Don't store a
     // machine-word count in every projected row just for those two tests.
     included: bool,
@@ -1923,30 +1970,18 @@ impl ToolGroup {
         Self::default().extend(rows)
     }
 
-    fn extend<'a>(mut self, mut rows: impl Iterator<Item = &'a Message>) -> Self {
-        // As on Desktop, a running call takes priority over an older
-        // failure. Keep counting context coverage even after that point.
-        if self.status == ToolStatus::Running {
-            return self.finish_running_coverage(rows);
-        }
-        while let Some(row) = rows.next() {
+    fn extend<'a>(mut self, rows: impl Iterator<Item = &'a Message>) -> Self {
+        // Exactly as on Desktop: summaries are logical members, not calls.
+        // Even after finding a running tool the counts must cover the rest
+        // of this range. The immutable archive prefix is memoized below.
+        for row in rows {
             self.included |= !row.outside_context;
             self.excluded |= row.outside_context;
-            self.status = self.status.max(ToolStatus::for_message(row));
-            if self.status == ToolStatus::Running {
-                return self.finish_running_coverage(rows);
+            if matches!(row.role, Role::Reasoning) {
+                self.reasoning += 1;
+            } else if self.status != ToolStatus::Running {
+                self.status = self.status.max(ToolStatus::for_message(row));
             }
-        }
-        self
-    }
-
-    fn finish_running_coverage<'a>(mut self, mut rows: impl Iterator<Item = &'a Message>) -> Self {
-        // The final status is already known. Look for the only fact the
-        // group can still gain, then stop touching old tool payloads.
-        if self.included && !self.excluded {
-            self.excluded = rows.any(|row| row.outside_context);
-        } else if self.excluded && !self.included {
-            self.included = rows.any(|row| !row.outside_context);
         }
         self
     }
@@ -2317,6 +2352,116 @@ mod tests {
 
     fn output(text: &str) -> Option<ToolDetail> {
         Some(ToolDetail { output: text.into(), ..Default::default() })
+    }
+
+    #[test]
+    fn remote_body_starts_on_admission_not_tap_and_never_replays_on_refresh() {
+        use crate::animation::{Disclosures, SLOW};
+        use std::time::Instant;
+
+        let watch = Uuid::from_u128(5);
+        let id = "row-101";
+        let mut state = watched_page(watch);
+        state.messages[0].tool_name = Some("shell".into()); // label only
+        let mut thread = Thread::default();
+        thread.replace(state.clone());
+        thread.open.extend([id.to_owned(), "chain:one".to_owned()]);
+        let mut d = Disclosures::default();
+        assert!(d.defer_tool(&thread, id, true));
+        assert!(!d.defer_tool(&thread, "row-102", true)); // inline body
+        thread.queue_tool_detail(watch, id);
+        assert!(thread.tool_detail_pending(id));
+        assert_eq!(thread.next_tool_detail(), Some((watch, id.into())));
+        d.sync_tool_details(&thread);
+        assert!(thread.tool_detail_pending(id));
+        let arrival = Instant::now() + SLOW * 3;
+        assert!(!d.advance(arrival, true));
+        assert!(!d.needs_remeasure());
+        assert!(thread.finish_tool_detail(watch, id, output("first")));
+        assert!(!thread.tool_detail_pending(id));
+        let items = thread.display_rows();
+        let row = d.tool_detail_arrived(&thread, &items, id, true, arrival).unwrap();
+        assert_eq!(d.progress(id, true, arrival), Some(0.));
+        let middle = arrival + SLOW / 3;
+        let height = d.progress(id, true, middle).unwrap();
+        assert!((0.6..0.8).contains(&height));
+        thread.open.remove(id);
+        assert!(!d.defer_tool(&thread, id, true)); // cached body reverses normally
+        d.toggle_at(id, false, middle, row, true);
+        assert_eq!(d.progress(id, false, middle), Some(height));
+        thread.open.insert(id.into());
+        d.toggle_at(id, true, middle, row, true);
+
+        state.messages[0].tool_status = Some("completed".into());
+        thread.replace(state);
+        d.sync_tool_details(&thread);
+        assert!(!d.active()); // no clock on a now-empty body
+        assert_eq!(thread.next_tool_detail(), Some((watch, id.into())));
+        assert!(thread.finish_tool_detail(watch, id, output("refresh")));
+        assert_eq!(d.tool_detail_arrived(&thread, &items, id, true, middle), Some(row));
+        assert!(!d.active());
+    }
+
+    #[test]
+    fn closing_a_pending_tool_has_no_reverse_clock_or_late_body() {
+        let watch = Uuid::from_u128(5);
+        let id = "row-101";
+        let mut state = watched_page(watch);
+        state.messages[0].text.clear();
+        let mut thread = Thread::default();
+        thread.replace(state);
+        let mut d = crate::animation::Disclosures::default();
+        for sent in [false, true] {
+            thread.open.insert(id.into());
+            assert!(d.defer_tool(&thread, id, true));
+            thread.queue_tool_detail(watch, id);
+            if sent {
+                assert_eq!(thread.next_tool_detail(), Some((watch, id.into())));
+            }
+            thread.open.remove(id);
+            assert!(d.defer_tool(&thread, id, true));
+            thread.release_closed_tool_detail(|_| false);
+            assert!(!thread.tool_detail_pending(id));
+            assert!(!thread.finish_tool_detail(watch, id, output("late")));
+            assert!(thread.tool_detail(id).is_none());
+            assert!(thread.next_tool_detail().is_none());
+            assert!(!d.needs_remeasure());
+        }
+    }
+
+    #[test]
+    fn folded_group_disabled_motion_and_empty_replies_consume_the_tap() {
+        let watch = Uuid::from_u128(5);
+        let id = "row-101";
+        let mut state = watched_page(watch);
+        state.messages[0].text.clear();
+        let mut thread = Thread::default();
+        thread.replace(state);
+        let items = thread.display_rows();
+        let mut d = crate::animation::Disclosures::default();
+        for (visible, on_tap, on_reply, body) in [
+            (false, true, true, "hidden"),
+            (true, false, true, "off at tap"),
+            (true, true, false, "off during read"),
+            (true, true, true, ""),
+        ] {
+            thread.open.extend([id.to_owned(), "chain:one".to_owned()]);
+            assert!(d.defer_tool(&thread, id, on_tap));
+            thread.queue_tool_detail(watch, id);
+            assert_eq!(thread.next_tool_detail(), Some((watch, id.into())));
+            if !visible {
+                thread.open.remove("chain:one");
+            }
+            assert!(thread.finish_tool_detail(watch, id, output(body)));
+            let now = std::time::Instant::now();
+            let row = d.tool_detail_arrived(&thread, &items, id, on_reply, now);
+            assert_eq!(row.is_some(), visible);
+            assert_eq!(thread.tool_detail_body(id).is_none(), body.is_empty());
+            assert!(!d.needs_remeasure());
+            thread.open.remove(id);
+            thread.release_closed_tool_detail(|_| false);
+            assert!(thread.tool_detail(id).is_none());
+        }
     }
 
     #[test]
@@ -3640,13 +3785,38 @@ mod tests {
         let mut t = Thread::default();
         t.replace(serde_json::from_str(include_str!("preview.json")).unwrap());
         let rows = t.display_rows();
-        assert!(matches!(&rows[1], Row::Tools(r, _) if r == &(1..4)));
-        assert!(t.rows[3].child.is_some());
+        assert!(matches!(&rows[1], Row::Tools(r, _) if r == &(1..5)));
+        assert!(t.rows[4].child.is_some());
+        assert_eq!(ArchivedToolStatus::default().status(&t, 1..5).reasoning, 1);
         let mut card = text("child", Role::Tool, "explore · running");
         card.tool_status = Some("running".into());
         assert!(!inline_tool_body(&card));
         card.text = "old inline payload".into();
         assert!(inline_tool_body(&card));
+    }
+
+    #[test]
+    fn editor_and_public_summaries_keep_the_same_chain_and_answer_boundary() {
+        let mut t = Thread::default();
+        let mut state: State = serde_json::from_str(include_str!("preview.json")).unwrap();
+        let mut editor = text("editor", Role::Tool, "editor · completed");
+        editor.tool_status = Some("completed".into());
+        editor.tool_layout = state.messages[1].tool_layout.clone();
+        state.messages.insert(3, editor);
+        state.messages[2].streaming = true;
+        t.replace(state);
+        let rows = t.display_rows();
+        assert!(matches!(&rows[..], [Row::Message(0), Row::Tools(r, _), Row::Message(6)] if r == &(1..6)));
+        let summary = ArchivedToolStatus::default().status(&t, 1..6);
+        assert_eq!(summary.reasoning, 1);
+        assert_eq!(summary.status, ToolStatus::Done);
+        let mut singles = Vec::new();
+        t.for_each_display_row_from(0, false, false, None, |row| singles.push(row));
+        assert_eq!(singles.len(), 7);
+        assert!(matches!(&singles[2], Row::Tools(range, _) if range == &(2..3)));
+        t.open.insert(t.rows[2].id.clone());
+        t.retain_visible_tool_disclosures();
+        assert!(t.open.contains(&t.rows[2].id));
     }
 
     #[test]

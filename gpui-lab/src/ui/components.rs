@@ -11,7 +11,7 @@ pub(super) fn choice_fill() -> Hsla {
     Hsla::from(rgb(SLIDER)).opacity(0.22)
 }
 pub(super) fn selector_border() -> Hsla {
-    Hsla::from(rgb(INK)).opacity(0.14)
+    crate::shared::selector_border(rgb(INK).into())
 }
 pub(super) fn icon(name: &str, size: f32, color: u32) -> Svg {
     svg()

@@ -455,10 +455,10 @@ fn desktop_interop() {
         .parse()
         .unwrap();
     let client = Arc::new(Link::connect(&ticket.identity, Some(&ticket.code), port).unwrap());
-    let Reply::Chats { chats, folders } = client.query("", &Query::List).unwrap() else {
+    let Reply::Chats { chats, folders, summaries } = client.query("", &Query::List).unwrap() else {
         panic!()
     };
-    assert!(folders);
+    assert!(folders && summaries);
     let id = &chats[0].id;
     let query = |q| client.query(id, &q).unwrap();
     let act = |op| query(Query::Do(op));
@@ -467,7 +467,7 @@ fn desktop_interop() {
     };
     assert_eq!(settings[0].value, "Atlas");
     let stream = client.watch_stream().unwrap();
-    Link::start_watch(&stream, id).unwrap();
+    Link::start_watch(&stream, id, summaries).unwrap();
     let mut frames = Frames::default();
     let mut until = |ready: fn(&State) -> bool| loop {
         let mut found = None;
@@ -765,5 +765,24 @@ fn control_headers_keep_the_setting_allowlist_and_expanded_byte_limit() {
             Query::Do(Set(key.into(), "x".into())).encode("a"),
             Err(Failure::Rejected)
         ));
+    }
+}
+
+#[test]
+fn summary_roles_are_negotiated_for_both_catalog_decoders() {
+    for enabled in [false, true] {
+        let mut body = json!({"type":"chats", "chats":[]});
+        if enabled { body["summaries"] = true.into(); }
+        let bytes = format!("{body}\n");
+        for reply in [parse_rpc(bytes.as_bytes()), parse_catalog_rpc(bytes.as_bytes())] {
+            let Reply::Chats { summaries, .. } = reply.unwrap() else { panic!("not a catalog") };
+            assert_eq!(summaries, enabled);
+            let watch: serde_json::Value = serde_json::from_str(&Link::watch_header("chat", summaries)).unwrap();
+            if enabled {
+                assert_eq!(watch["summaries"], true);
+            } else {
+                assert_eq!(watch, json!({"op":"watch","chat":"chat"}));
+            }
+        }
     }
 }

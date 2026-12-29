@@ -185,6 +185,8 @@ pub enum Reply {
         chats: Vec<Chat>,
         #[serde(default)]
         folders: bool,
+        #[serde(default)]
+        summaries: bool,
     },
     Folders(Folders),
     Options {
@@ -936,6 +938,8 @@ struct DirectCatalogReply {
     chats: Vec<Chat>,
     #[serde(default)]
     folders: bool,
+    #[serde(default)]
+    summaries: bool,
     #[serde(flatten)]
     _extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -946,9 +950,9 @@ fn parse_catalog_rpc(bytes: &[u8]) -> Result<Reply> {
     // decoded rows resident at once. Preserve the maximum frame bound and
     // the established parser for other replies or shapes.
     if bytes.len() < MAX_FRAME
-        && let Ok(DirectCatalogReply { chats, folders, .. }) = serde_json::from_slice(bytes)
+        && let Ok(DirectCatalogReply { chats, folders, summaries, .. }) = serde_json::from_slice(bytes)
     {
-        return validate_reply(Reply::Chats { chats, folders });
+        return validate_reply(Reply::Chats { chats, folders, summaries });
     }
     parse(bytes)
 }
@@ -1321,9 +1325,18 @@ impl Link {
         self.request_stream()
     }
 
-    pub fn start_watch(stream: &Stream, chat: &str) -> Result<()> {
+    // Older hosts reject unknown request fields, even if they are false.
+    fn watch_header(chat: &str, summaries: bool) -> String {
+        let mut header = json!({"op":"watch","chat":chat});
+        if summaries {
+            header["summaries"] = true.into();
+        }
+        header.to_string()
+    }
+
+    pub fn start_watch(stream: &Stream, chat: &str, summaries: bool) -> Result<()> {
         stream
-            .send(json!({"op":"watch","chat":chat}).to_string().as_bytes())
+            .send(Self::watch_header(chat, summaries).as_bytes())
             .map_err(|_| Failure::Link)
     }
 }

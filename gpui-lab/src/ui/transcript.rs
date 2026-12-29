@@ -742,22 +742,10 @@ impl Chat {
             self.jump_latest();
         }
     }
-    pub(super) fn remeasure_tool_detail(&self, row: &str) {
-        // Only the receiving row (or its compact group) can change height.
-        // A late result must not move the reader to a different tool.
-        let Some(index) = self.thread.find_live_tool_row(&self.items, row) else { return };
-        if let Row::Tools(range, _) = &self.items[index]
-            && let Some(chain) = tool_header(&self.thread, range)
-        {
-            let group = format!("chain:{chain}");
-            if !self.thread.open.contains(&group)
-                && self.disclosures.progress(&group, false, Instant::now()).is_none()
-            {
-                // The group was folded during the read. Its header has not
-                // changed; reopening it will measure the cached contents.
-                return;
-            }
-        }
+    pub(super) fn remeasure_tool_detail(&mut self, row: &str, cx: &Context<Self>) {
+        let Some(index) = self.disclosures.tool_detail_arrived(
+            &self.thread, &self.items, row, motion::moves(cx), Instant::now(),
+        ) else { return };
         self.list.pause_following_tail();
         let anchor = self.visible_anchor().map(|(at, _)| at);
         self.list.remeasure_items(index..index + 1);
@@ -1212,7 +1200,11 @@ impl Chat {
         let id = target.key();
         let open = target.toggle(&mut self.thread, &self.items[index], self.look.compact_tools);
         self.list.pause_following_tail();
-        if motion::moves(cx) {
+        let play = motion::moves(cx);
+        // The chevron follows open immediately, independently of body height.
+        let deferred = matches!(target, ToolDisclosure::Row(_))
+            && self.disclosures.defer_tool(&self.thread, id, play && self.ready);
+        if play && !deferred {
             // One tool/block ID belongs to one virtual row. A chain key
             // can appear in multiple groups, so keep its suffix fallback.
             let exact = !matches!(target, ToolDisclosure::Group { .. });
@@ -1237,6 +1229,41 @@ impl Chat {
             .text_color(rgb(DIM)).active(|d| d.text_color(rgb(INK)))
     }
 
+    fn summary_row(&self, index: usize, m: &Message, grouped: bool, cx: &Context<Self>) -> Div {
+        let k = key(&m.id, 0);
+        let active = m.streaming && self.thread.busy() && self.ready;
+        let glyph = if active {
+            motion::spinner(12., QUIET).into_any_element()
+        } else {
+            icon("brain", 12., QUIET).into_any_element()
+        };
+        let wrap = col().w_full().min_w_0().text_color(rgb(DIM))
+            .when(grouped, |d| d.pl_4().py_1())
+            .when(m.outside_context, |d| d.opacity(shared::OUTSIDE_CONTEXT_OPACITY));
+        if let Some(label) = crate::transcript_actions::summary(&m.text, m.streaming) {
+            return wrap.child(row().items_start().min_w_0().gap_2()
+                .text_size(px(14.)).line_height(px(20.))
+                .child(row().flex_none().h_5().child(glyph))
+                .child(self.selectable(k, label, vec![], cx).min_w_0().flex_1())
+                .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET))));
+        }
+        let open = self.thread.open.contains(&m.id);
+        let progress = self.disclosures.progress(&m.id, open, Instant::now());
+        let visit = self.visit;
+        let id = m.id.clone();
+        let label = SharedString::new_static("Рассуждения");
+        let header = Self::tool_line(("reasoning", k), label.clone(), false)
+            .min_h(px(34.)).child(glyph).child(label)
+            .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)))
+            .child(motion::chevron(("summary-chevron", k), open, 14., cx))
+            .on_click(cx.listener(move |chat, _, _, cx| {
+                chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx);
+            }));
+        wrap.child(header).when(open || progress.is_some(), |d| {
+            d.child(motion::reveal(("summary-details", k), progress, self.answer(m, cx).pl_3().pt_1()))
+        })
+    }
+
     fn tools(
         &self, index: usize, r: Range<usize>, status: &OnceCell<ToolGroup>, cx: &Context<Self>,
     ) -> Div {
@@ -1255,7 +1282,7 @@ impl Chat {
             let header = Self::tool_line(("chain", group), SharedString::new_static("Вызовы инструментов"), true)
                 .child(status_glyph(glyph, color))
                 .children(activity.header.take())
-                .child(div().min_w_0().truncate().child(shared::tool_count(r.len(), 0)))
+                .child(div().min_w_0().truncate().child(shared::tool_count(r.len() - status.reasoning, status.reasoning)))
                 .when(!open && status.has_excluded(), |header| {
                     header.child(icon("archive", 13., QUIET))
                         .when(status.all_excluded(), |h| h.opacity(shared::OUTSIDE_CONTEXT_OPACITY))
@@ -1280,6 +1307,10 @@ impl Chat {
         };
         let mut contents = col().w_full().min_w_0();
         for m in rows {
+            if matches!(m.role, Role::Reasoning) {
+                contents = contents.child(self.summary_row(index, m, compact.is_some(), cx));
+                continue;
+            }
             let (glyph, color) = status_icon(ToolStatus::for_message(m));
             let layout = m.tool_layout.as_ref();
             if let Some(handle) = m.child.clone() {
@@ -1298,11 +1329,12 @@ impl Chat {
                 contents = contents.child(entry);
                 continue;
             }
-            let watch = layout.and_then(|l| l.watch);
+            let watch = layout.and_then(|l| l.watch).filter(|watch| !watch.is_nil());
             let k = key(&m.id, 0);
             let inline = crate::session::inline_tool_body(m);
             let expandable = inline || watch.is_some();
             let expanded = expandable && self.thread.open.contains(&m.id);
+            let pending = expanded && watch.is_some() && self.thread.tool_detail_pending(&m.id);
             // One immutable label feeds both text and accessibility.
             let name = SharedString::from(crate::session::tool_label(m));
             let grouped = compact.is_some();
@@ -1321,6 +1353,8 @@ impl Chat {
                 // A plain status row has no action or owned callback ID.
                 .when_some(expandable.then(|| m.id.clone()), |d, id| {
                     d.child(motion::chevron("tool-chevron", expanded, 13., cx))
+                        // Static and in-line: no extra height or frame loop while queued.
+                        .when(pending, |d| d.child(icon("loader-circle", 11., QUIET)))
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             if chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx)
                                 && let Some(watch) = watch
@@ -1331,10 +1365,12 @@ impl Chat {
                 });
             tool = tool.child(heading);
             let progress = self.disclosures.progress(&m.id, expanded, now);
-            if expanded || progress.is_some() {
+            let mounted = expanded || progress.is_some();
+            let detail = if mounted { self.thread.tool_detail_body(&m.id) } else { None };
+            if mounted && (inline || detail.is_some()) {
                 let mut details = col().min_w_0().w_full().pt_1();
                 let shell = matches!(m.tool_name.as_deref(), Some("exec_command" | "shell"));
-                if let Some(detail) = self.thread.tool_detail(&m.id) {
+                if let Some(detail) = detail {
                     if !detail.subject.is_empty() {
                         details = details.child(self.tool_block(index, m, true, &detail.subject, shell.then_some(&detail.syntax), cx));
                     }
@@ -1348,7 +1384,7 @@ impl Chat {
                     // Only the built-in example stores a command and its output inline.
                     details = details.child(self.tool_block(index, m, true, &ToolText::new(cmd), Some(&Default::default()), cx))
                         .child(self.tool_block(index, m, false, &ToolText::new(output), None, cx));
-                } else if inline {
+                } else {
                     details = details.child(self.tool_block(index, m, false, &ToolText::new(m.text.as_str()), None, cx));
                 }
                 tool = tool.child(motion::reveal(("details", k), progress, details));

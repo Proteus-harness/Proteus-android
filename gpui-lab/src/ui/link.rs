@@ -35,7 +35,8 @@ impl Drop for Chat {
 }
 
 impl Chat {
-    fn replace_session_catalog(&mut self, chats: Vec<crate::wire::Chat>, folders: bool) {
+    fn replace_session_catalog(&mut self, chats: Vec<crate::wire::Chat>, folders: bool, summaries: bool) {
+        self.watch_summaries = summaries;
         self.session_summary_hint.clear();
         // The catalog owns membership and placement. For the selected, ready
         // chat the watch already owns the live title and activity badges.
@@ -180,7 +181,7 @@ impl Chat {
                         chat.paired = true;
                         if let Some(list) = list {
                             match list {
-                                Ok(Reply::Chats { chats, folders }) => chat.replace_session_catalog(chats, folders),
+                                Ok(Reply::Chats { chats, folders, summaries }) => chat.replace_session_catalog(chats, folders, summaries),
                                 Ok(_) => unreachable!("checked list response"),
                                 Err(e) => {
                                     chat.lost(e, w, cx);
@@ -275,6 +276,8 @@ impl Chat {
         self.stop_link();
         self.session_summary_hint.clear();
         self.sessions = Vec::new();
+        self.session_collapsed.clear();
+        self.watch_summaries = false;
         self.session_groups.take();
         self.active = None;
         self.reset_transcript();
@@ -333,6 +336,7 @@ impl Chat {
         self.pager = Pager::default();
         self.thread.deferred = None;
         self.thread.cancel_tool_detail();
+        self.disclosures.sync_tool_details(&self.thread);
         self.watching = None;
         self.picking = false;
         self.retry_deadline = None;
@@ -407,6 +411,7 @@ impl Chat {
             self.list.set_follow_mode(FollowMode::Tail);
         } else {
             self.thread.cancel_tool_detail();
+            self.disclosures.sync_tool_details(&self.thread);
             self.thread.tail.requests.clear();
             self.thread.tail.run_id = None;
         }
@@ -432,11 +437,12 @@ impl Chat {
         self.watch = Some(Watch(stream.clone(), inbox.clone(), current_root.clone()));
         let os = self.os.clone();
         let visit = self.visit;
+        let summaries = self.watch_summaries;
         // Blocking Iroh calls are cancellable and never occupy the GPUI executor
         // for the lifetime of a watch. A bounded mailbox limits slow renders.
         std::thread::spawn(move || {
             let run = || -> std::result::Result<(), Failure> {
-                Link::start_watch(&stream, &id)?;
+                Link::start_watch(&stream, &id, summaries)?;
                 let mut frames = Frames::default();
                 let mut completion = Completion::default();
                 let mut chunk = vec![0; proteus_phone::READ_BUFFER_BYTES];
@@ -697,6 +703,7 @@ impl Chat {
     }
 
     fn apply_tool_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.disclosures.sync_tool_details(&self.thread);
         // Claim a read only when the shared unary slot can actually run it.
         if self.ready && self.link.is_some() && !self.pending && !self.loading
             && let Some((watch, row)) = self.thread.next_tool_detail()
@@ -777,13 +784,26 @@ impl Chat {
         if history.is_none() && !matches!(q, Query::Detail(..)) {
             self.notice = None;
         }
+        let shell_expanded = match &q {
+            Query::Detail(_, row) => self.thread.live_detail_owner(row)
+                .filter(|m| matches!(m.tool_name.as_deref(), Some("exec_command" | "shell")))
+                .map(|_| self.thread.open.contains(&format!("subject:{row}"))),
+            _ => None,
+        };
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
-            let (q, result) = cx
+            let (q, result, prepared) = cx
                 .background_executor()
                 .spawn(async move {
-                    let r = link.query(&id, &q);
-                    (q, r)
+                    let mut r = link.query(&id, &q);
+                    let prepared = if let Ok(Reply::ToolDetail { detail, .. }) = &mut r {
+                        Some(crate::session::DisplayToolDetail::prepare(
+                            std::mem::take(detail), shell_expanded,
+                        ))
+                    } else {
+                        None
+                    };
+                    (q, r, prepared)
                 })
                 .await;
             let _ = this.update_in(cx, |chat, w, cx| {
@@ -811,8 +831,8 @@ impl Chat {
                     chat.panel == Some(Panel::New) && revision == chat.folder_revision
                 });
                 match result {
-                    Ok(Reply::Chats { chats, folders }) => {
-                        chat.replace_session_catalog(chats, folders);
+                    Ok(Reply::Chats { chats, folders, summaries }) => {
+                        chat.replace_session_catalog(chats, folders, summaries);
                     }
                     Ok(Reply::Folders(page)) => {
                         if folder_current {
@@ -842,9 +862,9 @@ impl Chat {
                             chat.pager.stale = true;
                         }
                     }
-                    Ok(Reply::ToolDetail { row, watch, detail, .. }) => {
-                        if chat.thread.finish_tool_detail(watch, &row, Some(detail)) {
-                            chat.remeasure_tool_detail(&row);
+                    Ok(Reply::ToolDetail { row, watch, .. }) => {
+                        if chat.thread.finish_prepared_tool_detail(watch, &row, prepared) {
+                            chat.remeasure_tool_detail(&row, cx);
                         }
                     }
                     Ok(Reply::Created { chat: id }) => {

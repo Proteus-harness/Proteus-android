@@ -52,6 +52,10 @@ mod session_catalog;
 mod slider;
 #[cfg(any(test, target_os = "android"))]
 mod transcript_actions;
+#[cfg(any(test, target_os = "android"))]
+#[cfg_attr(test, allow(dead_code))]
+#[path = "../../branding/control_metrics.rs"]
+mod control_metrics;
 #[cfg(target_os = "android")]
 #[path = "../../branding/shared.rs"]
 mod shared;

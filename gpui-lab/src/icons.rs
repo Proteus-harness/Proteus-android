@@ -63,6 +63,7 @@ icons!("proteus-android/icons/";
     "search",
     "palette",
     "blocks",
+    "brain",
 );
 
 pub(crate) fn path(name: &str) -> SharedString {

@@ -28,15 +28,16 @@ impl Chat {
             let placement = self.look.widgets.entry(widget);
             let title = name(widget);
             // Widget scale belongs to the preview and the dock, not form labels.
-            let caption = row()
-                .min_h(px(44.))
+            let caption = shared::setting_title()
+                .min_h(TOUCH)
                 .flex_1()
                 .flex_basis(px(148.))
                 .max_w_full()
-                .min_w_0()
-                .gap_2()
-                .child(icon(glyph, 16., QUIET))
-                .child(div().flex_1().min_w_0().child(title));
+                .child(shared::package_heading(
+                    shared::package_icon(icon(glyph, metrics::PACKAGE_ICON, QUIET)),
+                    div().flex_1().min_w_0().child(title),
+                    None,
+                ));
             let caption = caption.id(("widget-settings", widget as usize)).when(
                 widget != Widget::Model,
                 |d| {
@@ -44,7 +45,7 @@ impl Chat {
                         .aria_label(title)
                         .rounded(self.control_radius())
                         .active(|d| d.bg(rgb(HOVER)))
-                        .child(icon("chevron-right", 14., DIM))
+                        .child(icon("chevron-right", metrics::CARET, DIM))
                         .on_click(cx.listener(move |chat, _, _, cx| {
                             if chat.settings_idle(Page::Root) {
                                 chat.settings_page(Page::Widget(widget, None), cx);
@@ -63,14 +64,14 @@ impl Chat {
                     }
                 ),
             )
-            .size(px(44.))
+            .size(TOUCH)
             .aria_toggled(placement.pinned.into())
-            .when(placement.pinned, |d| d.bg(choice_fill()))
-            .child(icon(
-                "pin",
-                16.,
-                if placement.pinned { BLUE } else { QUIET },
-            ))
+            .child(
+                row().justify_center().size(px(metrics::FACE_HEIGHT))
+                    .rounded(self.control_radius())
+                    .when(placement.pinned, |d| d.bg(choice_fill()))
+                    .child(icon("pin", 14., if placement.pinned { BLUE } else { QUIET })),
+            )
             .on_click(cx.listener(move |chat, _, _, cx| {
                 if chat.settings_idle(Page::Root) {
                     let p = chat.look.widgets.entry_mut(widget);
@@ -85,7 +86,7 @@ impl Chat {
             )
             .role(Role::Switch)
             .aria_toggled(placement.visible.into())
-            .size(px(44.))
+            .size(TOUCH)
             .justify_end()
             .child(toggle(placement.visible, self.radii(), cx))
             .on_click(cx.listener(move |chat, _, _, cx| {
@@ -97,14 +98,11 @@ impl Chat {
                 }
             }));
             rows = rows.child(cell(
-                shared::setting_row()
-                    .flex_row()
-                    .items_center()
+                touch_line()
                     .flex_wrap()
-                    .gap_x_2()
                     .child(caption)
-                    .child(row().flex_1().flex_basis(px(96.)).min_w_0().flex_wrap()
-                        .justify_end().gap_2().child(pin).child(switch)),
+                    .child(shared::item_controls()
+                        .flex_1().flex_basis(px(96.)).min_w_0().child(pin).child(switch)),
                 true,
             ));
         }
@@ -113,7 +111,7 @@ impl Chat {
             .flex_none()
             .child(
                 row()
-                    .min_h(px(44.))
+                    .min_h(TOUCH)
                     .justify_between()
                     .child(heading("Виджеты").min_w_0())
                     .when(changed, |d| {

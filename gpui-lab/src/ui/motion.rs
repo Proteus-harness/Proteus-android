@@ -58,7 +58,7 @@ pub(super) fn chevron(id: impl Into<ElementId>, open: bool, size: f32, cx: &App)
 pub(super) fn selector_caret(open: bool, cx: &App) -> AnyElement {
     rotate_caret(
         "selector-caret",
-        icon("chevron-down", 14., QUIET),
+        icon("chevron-down", crate::control_metrics::CARET, QUIET),
         open,
         std::f32::consts::PI,
         cx,

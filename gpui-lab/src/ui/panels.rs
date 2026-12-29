@@ -3,6 +3,9 @@
 use super::*;
 use std::collections::HashSet;
 
+#[path = "session_list.rs"]
+mod session_list;
+
 #[derive(Clone)]
 pub(super) struct InputQuestionView {
     visit: u64,
@@ -57,6 +60,7 @@ impl Chat {
     ) {
         if self.visit == visit
             && self.panel == Some(Panel::Sessions)
+            && self.dragging.is_none()
             && (self.sessions.get(index).is_some_and(|s| s.id.as_str() == id)
                 || self.sessions.iter().any(|s| s.id.as_str() == id))
         {
@@ -64,73 +68,6 @@ impl Chat {
         }
     }
 
-    fn sessions(&self, cx: &Context<Self>) -> Div {
-        let searching = self.panel == Some(Panel::Sessions) && self.show_search;
-        let mut content = col().gap(px(3.));
-        if self.sessions.is_empty() {
-            // The sheet header already indicates the in-flight read.
-            if self.loading || self.queued_catalog == Some(CatalogRefresh::Sessions) {
-                return content;
-            }
-            return content.child(small().px(px(10.)).child("Нет открытых чатов"));
-        }
-        let visit = self.visit;
-        // The watch changes badge/title data, not project membership or
-        // row positions. Reuse the grouping until the catalog is replaced.
-        let groups = self.session_groups.get_or_init(|| crate::catalog::session_groups(&self.sessions));
-        let query = if searching { self.search.text.as_str() } else { "" };
-        let mut search = self.session_search.borrow_mut();
-        let mut filter = search.filter(&self.sessions, groups, query);
-        let mut any = false;
-        for group in groups {
-            let mut matches = group.indexes()
-                .filter(|&i| filter.includes(i, &self.sessions[i]))
-                .peekable();
-            let Some(&first) = matches.peek() else { continue; };
-            let first = &self.sessions[first];
-            any = true;
-            content = content.child(
-                row()
-                    .gap(px(8.))
-                    .mt(px(12.))
-                    .px(px(10.))
-                    .child(icon("folder", 15., QUIET))
-                    .child(small().truncate().child(first.workspace.clone())),
-            );
-            for i in matches {
-                let s = &self.sessions[i];
-                let id = s.id.clone();
-                let title = if s.title.is_empty() {
-                    SharedString::new_static("Новый чат")
-                } else {
-                    s.title.clone()
-                };
-                content = content.child(
-                    self.line(("session", i), &title)
-                        .aria_selected(self.active.as_deref() == Some(id.as_str()))
-                        .when(self.active.as_deref() == Some(id.as_str()), |d| d.bg(choice_fill()))
-                        .child(div().min_w_0().flex_1().truncate().child(title))
-                        .when(self.saved.contains_key(id.as_str()), |d| {
-                            d.child(small().text_color(rgb(QUIET)).child("Черновик"))
-                        })
-                        .when(s.pending > 0, |d| {
-                            d.child(
-                                small()
-                                    .text_color(rgb(BLUE))
-                                    .child(format!("Ответить · {}", s.pending)),
-                            )
-                        })
-                        .when(s.running, |d| d.child(motion::spinner(16., GREEN)))
-                        .on_click(
-                            cx.listener(move |chat, _, w, cx| {
-                                chat.select_from_sessions(id.as_str(), i, visit, w, cx)
-                            }),
-                        ),
-                );
-            }
-        }
-        content.when(!any, |d| d.child(small().p_2().child("Чаты не найдены")))
-    }
     fn folders(&self, cx: &Context<Self>) -> Div {
         let mut content = col().gap(px(6.));
         if self.picking {
@@ -504,14 +441,16 @@ impl Chat {
         };
         let content = col()
             .id(("sheet-content", panel as usize))
-            .when(panel == Panel::Sessions, |d| d.track_scroll(&self.sessions_scroll))
-            .overflow_y_scroll()
+            // The sessions list owns its scroll gestures and viewport. A second
+            // scrolling ancestor would measure the whole history as visible.
+            .when(panel != Panel::Sessions, |d| d.overflow_y_scroll())
+            .when(panel == Panel::Sessions, |d| d.overflow_hidden())
             .min_h_0()
             .gap(px(6.))
             .when_some(self.notice, |d, n| {
                 d.child(small().text_color(rgb(RED)).child(n))
             })
-            .child(body.flex_none());
+            .child(body.when(panel != Panel::Sessions, |d| d.flex_none()));
         let safe = safe_area(window);
         let inset = px(gpui_mobile::keyboard_height() / window.scale_factor()).max(safe.bottom);
         let (inset, sheet_height) = fit_sheet(window.viewport_size().height, safe.top, inset);
@@ -520,8 +459,10 @@ impl Chat {
             .min_h_0()
             .max_w(px(530.))
             .max_h(sheet_height)
-            // Keep the search field in place as the list narrows to zero hits.
-            .when(panel == Panel::Sessions && self.show_search, |d| d.h(sheet_height))
+            // A bottom-anchored sheet sized to the current list would move
+            // the tapped folder by the height of all its children on collapse.
+            // Only the virtual rows change; keep both header and search in place.
+            .when(panel == Panel::Sessions, |d| d.h(sheet_height))
             .overflow_hidden()
             .px(px(14.))
             .pt(px(6.))

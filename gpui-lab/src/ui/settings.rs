@@ -2,6 +2,7 @@
 mod widgets;
 use super::*;
 use crate::appearance::{CornersFor, choices, tick};
+use crate::control_metrics as metrics;
 pub(super) use crate::slider::Control;
 use crate::slider::write_size;
 use crate::turn_caption::TurnField;
@@ -100,7 +101,7 @@ fn fit_menu(
     // Keep the anchor relationship where it fits. In a very short window
     // overlap the anchor if necessary, rather than hiding the menu offscreen.
     let height = (if up { above } else { below })
-        .max(px(44.))
+        .max(TOUCH)
         .min(bottom - top);
     let offset = if up {
         size.height - above_end.max(top + height)
@@ -125,30 +126,25 @@ fn cell(content: impl IntoElement, divider: bool) -> Div {
         .when(divider, |d| d.border_t_1().border_color(transparent_black()))
         .child(content)
 }
+// Touch slots already include the space above and below the visual control.
+const TOUCH: Pixels = px(44.);
+
+fn touch_line() -> Div {
+    shared::setting_line().min_h(TOUCH).py_0()
+}
 fn setting(name: &str) -> Div {
-    shared::setting_row()
-        .flex_row()
-        .items_center()
-        .min_h(px(44.))
-        .gap_2()
-        .child(div().flex_1().min_w_0().child(name.to_owned()))
+    touch_line().child(shared::setting_title().flex_1().child(name.to_owned()))
 }
 // Keep the grip with its caption. On a narrow row the reset and switch move
 // together, right-aligned below it, without clipping either touch target.
 fn switch_line(name: &'static str, grip: bool) -> Div {
-    shared::setting_row()
-        .flex_row()
+    touch_line()
         .flex_wrap()
-        .items_center()
         .justify_end()
-        .gap_x_2()
-        .min_h(px(44.))
         .child(
-            row()
+            shared::setting_title()
                 .flex_1()
                 .flex_basis(px(132.))
-                .min_w_0()
-                .gap_2()
                 .when(grip, |d| d.child(
                     col().flex_none().gap(px(3.))
                         .children((0..3).map(|_| div().h(px(1.)).w(px(12.)).bg(rgb(DIM)))),
@@ -165,24 +161,21 @@ fn adjustable_row(
     control_width: f32,
     control: impl IntoElement,
 ) -> Div {
-    shared::setting_row()
-        .flex_row()
-        .items_center()
+    touch_line()
         .flex_wrap()
-        .gap_x_2()
         .child(
-            row()
-                .min_w_0()
+            shared::setting_title()
+                .gap_1()
                 .max_w_full()
                 .child(div().min_w_0().child(title))
-                .child(div().flex_none().size(px(44.)).children(reset)),
+                .child(div().flex_none().size(TOUCH).children(reset)),
         )
         .child(
             row()
                 .flex_1()
                 .flex_basis(px(control_width))
                 .min_w_0()
-                .min_h(px(44.))
+                .min_h(TOUCH)
                 .justify_end()
                 .child(control),
         )
@@ -193,7 +186,7 @@ fn toggle(on: bool, radii: CornersFor, cx: &App) -> Div {
     let (track, thumb) = radii.switch();
     row()
         .flex_none()
-        .w(px(36.))
+        .w(px(metrics::SWITCH_WIDTH))
         .h(px(20.))
         .p(px(1.))
         .border_1()
@@ -223,7 +216,7 @@ impl Chat {
     ) -> Stateful<Div> {
         let owner = self.page;
         self.button(id, format!("Сбросить: {title}"))
-            .size(px(44.))
+            .size(TOUCH)
             .child(icon("rotate-cw", 16., QUIET))
             .on_click(cx.listener(move |chat, _, _, cx| {
                 cx.stop_propagation();
@@ -260,7 +253,7 @@ impl Chat {
             .aria_toggled(current.into())
             .rounded(self.control_radius())
             .active(|d| d.bg(rgb(HOVER)))
-            .child(row().flex_none().min_h(px(44.)).gap_2()
+            .child(row().flex_none().min_h(TOUCH).gap_2()
                 .children(reset).child(toggle(current, self.radii(), cx)))
             .on_click(cx.listener(move |chat, _, _, cx| apply(chat, !current, cx)))
     }
@@ -422,7 +415,7 @@ impl Chat {
         );
         // Only the field rows belong to the long-press hit map.
         let hint = row()
-            .min_h(px(44.))
+            .min_h(TOUCH)
             .gap_2()
             .child(
                 small()
@@ -486,34 +479,26 @@ impl Chat {
         let anchor = if open { self.motion_anchor.clone() } else { Rc::default() };
         let measured = anchor.clone();
         let fill = Hsla::from(rgb(INPUT));
-        let pressed = fill.blend(rgba(0xffffff14).into());
+        let pressed = fill.blend(rgba(0xffffff04).into());
         let trigger = row()
             .id(("settings-choice", index))
             .role(Role::Button)
             .aria_label(label)
             .aria_description(title)
             .aria_expanded(open)
-            .min_h(px(44.))
+            .min_h(TOUCH)
             .min_w_0()
             .max_w_full()
             .child(
-                row()
+                shared::selector_face(row(), self.control_radius())
                     .id("selector-face")
                     .relative()
-                    .min_w_0()
-                    .max_w_full()
-                    .gap_1p5()
-                    .px_1p5()
-                    .py_1()
-                    .min_h(px(29.))
                     .bg(if open { pressed } else { fill })
                     .active(move |d| d.bg(pressed))
-                    .rounded(self.control_radius())
-                    .border_1()
                     .border_color(selector_border())
                     .child(canvas(move |b, _, _| measured.set(b), |_, _, _, _| {})
                         .absolute().inset_0())
-                    .child(div().min_w_0().child(label))
+                    .child(div().min_w_0().whitespace_nowrap().text_ellipsis().child(label))
                     .child(motion::selector_caret(open, cx)),
             )
             .on_click(cx.listener(move |chat, _, _, cx| {
@@ -543,19 +528,22 @@ impl Chat {
             _ => return div(),
         };
         let selected = field.current(&self.look);
-        let pad = px(self.radii().menu_padding());
+        let rem = w.rem_size();
+        let scaled = |n: f32| rem * (n / 16.);
+        let extra = scaled(self.radii().menu_inset());
+        let pad = scaled(metrics::MENU_PAD) + extra;
         let outer = (pad + px(1.)) * 2.;
-        // Desktop selection::menu_option reserves the check and gap even on
-        // unchecked rows. Include both in the intrinsic width before fitting.
-        let style = w.text_style();
-        let natural = (0..field.len()).map(|i| {
-            let label = field.label(i);
-            w.text_system().shape_line(label.into(), px(14.), &[style.to_run(label.len())], None)
-                .width().ceil()
-        }).max().unwrap_or_default();
+        let inset = scaled(metrics::OPTION_PAD_X);
+        let gap = scaled(metrics::OPTION_GAP);
+        let natural = (0..field.len())
+            .map(|i| shared::menu_option_width(field.label(i).into(), w))
+            .max().unwrap_or_default();
+        // Native PopupMenu bounds exclude the frame and extra corner inset.
+        let frame_edges = (extra + px(1.)) * 2.;
         let preferred = size(
-            (natural + px(16. + 14. + 8.) + outer).max(frame.value.size.width).max(px(128.)),
-            px(46. * field.len() as f32 - 2.) + outer,
+            (natural + inset * 2. + outer).min(scaled(metrics::MENU_MAX_WIDTH) + frame_edges),
+            ((TOUCH + gap) * field.len() as f32 - gap + outer)
+                .min(scaled(metrics::MENU_MAX_HEIGHT) + frame_edges),
         );
         let safe = safe_area(w);
         let size = w.viewport_size();
@@ -570,29 +558,43 @@ impl Chat {
             .w(width)
             .min_h_0()
             .min_w_0()
-            .max_h(height)
+            .max_h(height.min(scaled(metrics::MENU_MAX_HEIGHT) + frame_edges))
             .overflow_y_scroll()
             .rounded(self.corners())
             .p(pad)
-            .gap(px(2.))
+            .gap(gap)
             .border_1()
             .border_color(selector_border())
             .bg(rgb(POPOVER))
-            .text_size(px(14.))
+            .text_sm()
             .line_height(px(20.))
             .occlude()
             .children((0..field.len()).map(|i| {
                 let checked = i == selected;
                 let label = field.label(i);
-                self.line(("choice", i), label)
+                // The hit target stays tall. Paint the 26px native item, not
+                // its touch slot, so the selected corners retain their shape.
+                row()
+                    .id(("choice", i))
+                    .group("settings-option")
                     .role(Role::MenuItemRadio)
+                    .aria_label(label)
                     .aria_selected(checked)
                     .aria_toggled(checked.into())
-                    .px(px(8.))
-                    .rounded(if checked { inner } else { hover })
-                    .when(checked, |d| d.bg(rgb(FIELD)))
-                    .child(div().flex_1().min_w_0().child(label))
-                    .child(div().size(px(14.)).flex_none().children(checked.then(|| icon("check", 14., INK))))
+                    .min_h(TOUCH)
+                    .min_w_0()
+                    .flex_none()
+                    .child(
+                        row().id("option-paint").flex_1().min_w_0().px(inset)
+                            .rounded(hover)
+                            .group_active("settings-option", |d| d.bg(rgba(0xffffff14)))
+                            .child(shared::menu_option(
+                                label,
+                                checked.then(|| icon("check", metrics::CHECK, INK)),
+                                inner,
+                                rgb(FIELD).into(),
+                            )),
+                    )
                     .on_click(cx.listener(move |chat, _, _, cx| {
                         cx.stop_propagation();
                         if chat.on_settings_page(owner) && chat.motion_menu == Some(frame.value) {
@@ -819,40 +821,29 @@ impl Chat {
                 });
             }
         };
-        adjustable_row(
-            title,
-            reset,
-            192.,
-            row()
-                .w_full()
-                .max_w(px(280.))
-                .min_w_0()
-                .flex_wrap()
-                .justify_end()
-                .gap_x_2()
-                .child(self.track(control, Some(value - min), max - min + 1, cx)
-                    .flex_basis(px(96.))
-                    .role(Role::Slider)
-                    .aria_label(title)
-                    .aria_numeric_value_step(1.)
-                    .on_a11y_action(AccessibleAction::Increment, step(true))
-                    .on_a11y_action(AccessibleAction::Decrement, step(false))
-                    .aria_min_numeric_value(min as f64)
-                    .aria_max_numeric_value(max as f64)
-                    .aria_numeric_value(value as f64)
-                    .aria_value(format!("{value} {unit}")))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(64.))
-                        .text_right()
-                        .text_color(rgb(QUIET))
-                        .when(control == Control::Font, |d| {
-                            d.text_size(px(self.chat_size()))
-                        })
-                        .child(format!("{value} {unit}")),
-                ),
+        let track = self.track(control, Some(value - min), max - min + 1, cx)
+            .w_full()
+            .role(Role::Slider)
+            .aria_label(title)
+            .aria_numeric_value_step(1.)
+            .on_a11y_action(AccessibleAction::Increment, step(true))
+            .on_a11y_action(AccessibleAction::Decrement, step(false))
+            .aria_min_numeric_value(min as f64)
+            .aria_max_numeric_value(max as f64)
+            .aria_numeric_value(value as f64)
+            .aria_value(format!("{value} {unit}"));
+        // Keep the live font preview, but reserve space at the largest size
+        // so neither a new digit nor the preview itself moves the track.
+        let label = |size: f32| div().when(control == Control::Font, |d| {
+            d.text_size(px(size)).line_height(px(max as f32))
+        });
+        let slider = shared::settings_slider(
+            track,
+            label(self.chat_size()).child(format!("{value} {unit}")),
+            label(max as f32).child(format!("{} {unit}", "0".repeat(max.to_string().len()))),
         )
+        .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+        adjustable_row(title, reset, 192., slider)
     }
 
     fn commit_size(&mut self, key: Control, position: Option<usize>) {
@@ -939,19 +930,18 @@ impl Chat {
         let pill = key == Control::Effort;
         let view = self.options_view();
         let radius = self.control_radius();
-        let (rail, marker) = self.radii().slider();
         let thumb = self.effort_thumb.clone();
         div()
             .flex_1()
             .id(("track", key as usize))
             .min_w_0()
-            .h(px(44.))
+            .h(TOUCH)
             .relative()
             .child(
                 canvas(
                     |_, _, _| (),
                     move |b, _, w, cx| {
-                        let edge = if pill { px(14.) } else { px(2.) };
+                        let edge = if pill { px(14.) } else { px(0.) };
                         let width = (b.size.width - edge * 2.).max(px(1.));
                         let at = |i: usize| {
                             b.left()
@@ -959,16 +949,17 @@ impl Chat {
                                 + width * (i as f32 / count.saturating_sub(1).max(1) as f32)
                         };
                         let middle = b.center().y;
+                        let rem = w.rem_size();
                         let mut bar = |x: Pixels,
                                        y: Pixels,
                                        width: Pixels,
                                        height: Pixels,
                                        r: Pixels,
-                                       color: u32| {
+                                       color: Hsla| {
                             w.paint_quad(
                                 fill(
                                     Bounds::new(point(x, y - height * 0.5), size(width, height)),
-                                    rgb(color),
+                                    color,
                                 )
                                 .corner_radii(r),
                             );
@@ -985,9 +976,13 @@ impl Chat {
                             paint_effort(track, count, shown, radius, w);
                         } else {
                             let x = at(pos.unwrap_or(0));
-                            bar(b.left(), middle, b.size.width, px(4.), px(rail), TRACK);
-                            bar(b.left(), middle, x - b.left(), px(4.), px(rail), DIM);
-                            bar(x - px(1.5), middle, px(3.), px(14.), px(marker), THUMB);
+                            // Native compact sliders remain pills even on square cards.
+                            let rail = rems(4. / 16.).to_pixels(rem);
+                            let marker = rems(3. / 16.).to_pixels(rem);
+                            let thumb = rems(14. / 16.).to_pixels(rem);
+                            bar(b.left(), middle, b.size.width, rail, rail / 2., rgb(EDGE).into());
+                            bar(b.left(), middle, x - b.left(), rail, rail / 2., Hsla::from(rgb(INK)).opacity(0.6));
+                            bar(x - marker / 2., middle, marker, thumb, marker / 2., rgb(INK).into());
                         }
                         let clip = w.content_mask().bounds;
                         w.on_mouse_event(move |e: &TouchDragEvent, phase, w, cx| {

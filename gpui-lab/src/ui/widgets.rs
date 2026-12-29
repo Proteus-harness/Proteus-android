@@ -1,6 +1,7 @@
 //! Widgets belong to their saved lanes, not to particular rows in the render
 //! tree. The previous positions stay in place until a long press is released.
 use super::*;
+use crate::control_metrics as metrics;
 use crate::layout::Placement;
 use crate::turn_caption;
 use settings::Control;
@@ -488,15 +489,18 @@ impl Chat {
             };
             let (entry, title) = self.labeled_line("choose-model", name);
             body = body.child(
-                entry.px_1p5()
-                    .bg(rgb(INPUT))
-                    .border_1()
-                    .border_color(selector_border())
-                    .child(div().flex_1().min_w_0().child(title))
-                    .child(icon("chevron-right", 14., QUIET))
-                    .when(self.pending || self.loading, |d| {
-                        d.child(motion::spinner(14., QUIET))
-                    })
+                entry.px_0()
+                    .child(
+                        shared::selector_face(row(), self.control_radius())
+                            .w_full()
+                            .bg(rgb(INPUT))
+                            .border_color(selector_border())
+                            .child(div().flex_1().min_w_0().whitespace_nowrap().text_ellipsis().child(title))
+                            .child(icon("chevron-right", metrics::CARET, QUIET))
+                            .when(self.pending || self.loading, |d| {
+                                d.child(motion::spinner(14., QUIET))
+                            }),
+                    )
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::ModelList, w, cx))),
             );
         }
@@ -544,11 +548,14 @@ impl Chat {
         let selected = option.value == self.thread.selected(f);
         let (entry, title) = self.labeled_line(("choice", i), &option.name);
         entry
-            .px_1p5()
+            .px(rems(metrics::OPTION_PAD_X / 16.))
             .aria_selected(selected)
-            .when(selected, |d| d.bg(choice_fill()))
-            .child(div().min_w_0().flex_1().child(title))
-            .child(div().size(px(14.)).flex_none().children(selected.then(|| icon("check", 14., BLUE))))
+            .child(shared::menu_option(
+                title,
+                selected.then(|| icon("check", metrics::CHECK, BLUE)),
+                self.control_radius(),
+                choice_fill(),
+            ))
             .on_click(cx.listener(move |chat, _, w, cx| chat.choose_option(view, "model", i, w, cx)))
     }
 

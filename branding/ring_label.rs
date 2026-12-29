@@ -2,8 +2,6 @@
 const STRIP_DIAMETER: f32 = 18.;
 const STROKE_RATIO: f32 = 0.12;
 const INNER_DIAMETER_RATIO: f32 = 1. - 2. * STROKE_RATIO;
-static TABULAR: LazyLock<FontFeatures> =
-    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
 // Shared GPUI label: scale digits to the existing ring, never the other way around.
 fn ring_label(
     text: SharedString,
