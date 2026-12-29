@@ -10,6 +10,69 @@ enum InputTarget {
     Search,
 }
 
+// One Android keyboard per render thread. Preserve the token across IME
+// transactions but not a restored/replaced Draft, field or Activity. A
+// selection-only event never needs a second copy of the document.
+#[derive(PartialEq)]
+struct Mirror {
+    token: u64,
+    activity: u64,
+    visit: u64,
+    epoch: u64,
+    target: InputTarget,
+    revision: u64,
+    selection: Range<usize>,
+    reversed: bool,
+    marked: Option<Range<usize>>,
+}
+
+thread_local! {
+    static MIRROR: std::cell::RefCell<Option<Mirror>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Chat {
+    fn mirror(&self) -> Mirror {
+        let d = self.input();
+        Mirror {
+            token: d.ime_token.get(), activity: crate::host::activity_id(),
+            visit: self.visit, epoch: self.editor_epoch, target: self.input_target(),
+            revision: d.text_revision(), selection: d.selection.clone(),
+            reversed: d.reversed, marked: d.marked.clone(),
+        }
+    }
+
+    fn sync_editor(&self) {
+        let mut state = self.mirror();
+        MIRROR.with_borrow_mut(|last| {
+            if last.as_ref() == Some(&state) { return; }
+            state.token = last.as_ref().map_or(1, |m| m.token + 1);
+            if crate::host::sync_editor(state.token, self.input()) {
+                self.input().ime_token.set(state.token);
+                *last = Some(state);
+            }
+        });
+    }
+
+    fn proxy_edit(&mut self, event: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let old = self.mirror();
+        if !MIRROR.with_borrow(|last| last.as_ref() == Some(&old))
+            || !self.input_mut().apply_proxy_edit(old.token, event)
+        {
+            return;
+        }
+        let new = self.mirror();
+        if new == old { return; }
+        let edited = new.revision != old.revision;
+        MIRROR.set(Some(new));
+        if edited {
+            self.changed(w, cx);
+        } else {
+            w.notify_text_selection_changed(&self.focus);
+            cx.notify();
+        }
+    }
+}
+
 // GPUI owns this string after layout. Convert directly from the draft's
 // bytes instead of making a temporary owned String first.
 pub(super) fn draft_display(text: &str, empty: &'static str) -> SharedString {
@@ -63,6 +126,7 @@ struct PaintedInput {
     panel: Option<Panel>,
     target: InputTarget,
     question: Option<InputQuestionView>,
+    commit_unmark: bool,
 }
 
 impl PaintedInput {
@@ -111,7 +175,15 @@ impl InputHandler for PaintedInput {
     fn replace_text_in_range(
         &mut self, range: Option<Range<usize>>, text: &str, w: &mut Window, cx: &mut App,
     ) {
-        let _ = self.with_editor(w, cx, |chat, w, cx| chat.replace_text_in_range(range, text, w, cx));
+        // gpui-mobile drains kind 1 as replace(None) then unmark. The
+        // transaction already owns both; a stale commit must not unmark
+        // the new field. Explicit GPUI replacements keep their own path.
+        self.commit_unmark = range.is_none() && text.starts_with("\u{1}");
+        if self.commit_unmark {
+            let _ = self.with_editor(w, cx, |chat, w, cx| chat.proxy_edit(&text[1..], w, cx));
+        } else {
+            let _ = self.with_editor(w, cx, |chat, w, cx| chat.replace_text_in_range(range, text, w, cx));
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -119,12 +191,18 @@ impl InputHandler for PaintedInput {
         w: &mut Window, cx: &mut App,
     ) {
         let _ = self.with_editor(w, cx, |chat, w, cx| {
-            chat.replace_and_mark_text_in_range(range, text, selection, w, cx)
+            if range.is_none() && let Some(event) = text.strip_prefix('\u{1}') {
+                chat.proxy_edit(event, w, cx);
+            } else {
+                chat.replace_and_mark_text_in_range(range, text, selection, w, cx)
+            }
         });
     }
 
     fn unmark_text(&mut self, w: &mut Window, cx: &mut App) {
-        let _ = self.with_editor(w, cx, |chat, w, cx| chat.unmark_text(w, cx));
+        if !std::mem::take(&mut self.commit_unmark) {
+            let _ = self.with_editor(w, cx, |chat, w, cx| chat.unmark_text(w, cx));
+        }
     }
 
     fn set_selected_text_range(&mut self, range: Range<usize>, w: &mut Window, cx: &mut App) {
@@ -313,14 +391,23 @@ impl Chat {
             InputTarget::Search if self.panel == Some(Panel::Sessions) => "Чат или проект",
             InputTarget::Search => "Модель или провайдер",
         };
-        let styled = StyledText::new(draft_display(&input.text, label));
+        let mut styled = StyledText::new(draft_display(&input.text, label));
+        if focused {
+            self.sync_editor();
+            if !input.selection.is_empty() {
+                styled = styled.with_highlights([(input.selection.clone(), HighlightStyle {
+                    background_color: Some(Hsla::from(rgb(BLUE)).opacity(0.42)),
+                    ..Default::default()
+                })]);
+            }
+        }
         let layout = styled.layout().clone();
         let hit = layout.clone();
         let focus = self.focus.clone();
         let entity = cx.entity();
         let editor_epoch = self.editor_epoch;
         let panel = self.panel;
-        let cursor = input.selection.end;
+        let cursor = input.head();
         let editor = div()
             .relative()
             .w_full()
@@ -339,6 +426,7 @@ impl Chat {
                                 panel,
                                 target,
                                 question,
+                                commit_unmark: false,
                             }, cx);
                             if let Some(position) = layout.position_for_index(cursor) {
                                 w.paint_quad(fill(
@@ -391,6 +479,7 @@ impl Chat {
                     .text
                     .floor_char_boundary(index.min(this.input().text.len()));
                 this.input_mut().selection = caret..caret;
+                this.input_mut().reversed = false;
                 this.input_mut().marked = None;
                 this.selected = None;
                 if this.focus.is_focused(w) {
@@ -416,8 +505,13 @@ impl Chat {
                 match key.key.as_str() {
                     "backspace" => this.input_mut().backspace(),
                     "delete" if unmodified => this.input_mut().delete_forward(),
-                    "left" | "right" if unmodified => {
-                        this.input_mut().move_caret(key.key == "right");
+                    "left" | "right" if !key.modifiers.control && !key.modifiers.alt
+                        && !key.modifiers.platform && !key.modifiers.function => {
+                        if key.modifiers.shift {
+                            this.input_mut().extend_selection(key.key == "right");
+                        } else {
+                            this.input_mut().move_caret(key.key == "right");
+                        }
                         w.notify_text_selection_changed(&this.focus);
                         cx.notify();
                         cx.stop_propagation();
@@ -656,14 +750,14 @@ impl EntityInputHandler for Chat {
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
             range: self.input().utf16(self.input().selection.clone()),
-            reversed: false,
+            reversed: self.input().reversed,
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
         let input = self.input_mut();
-        let selection = input.bytes(r);
-        let changed = selection != input.selection;
-        input.selection = selection;
+        let old = (input.selection.clone(), input.reversed);
+        input.select_utf16(r.start, r.end);
+        let changed = old != (input.selection.clone(), input.reversed);
         w.notify_text_selection_changed(&self.focus);
         if changed {
             cx.notify();

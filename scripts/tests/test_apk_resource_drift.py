@@ -1,3 +1,5 @@
+import hashlib
+import re
 import os
 from pathlib import Path
 import shutil
@@ -17,7 +19,7 @@ class ApkResourceDrift(unittest.TestCase):
             icon = work.parent / "branding" / "icon.png"
             icon.parent.mkdir()
             icon.write_bytes(b"launcher")
-            for name in ("apk.sh", "Cargo.toml", "Cargo.lock", "LabActivity.java",
+            for name in ("apk.sh", "Cargo.toml", "Cargo.lock", "LabActivity.java", "ImeInput.java",
                          "Platform.java", "QrRaster.java", "AndroidManifest.xml"):
                 shutil.copy2(ROOT / "gpui-lab" / name, work / name)
             resources = work / "res" / "drawable"
@@ -49,6 +51,8 @@ else
 fi''')
             mutation = {
                 "unchanged": ":",
+                "ime": 'echo changed >>ImeInput.java',
+                "upstream-ime": 'echo changed >>src/android/java/dev/gpui/mobile/GpuiInputActivity.java',
                 "launcher": 'printf changed >../branding/icon.png',
                 "modified": 'printf new >res/drawable/icon.xml',
                 "added": 'printf new >"res/drawable/extra file.xml"',
@@ -61,7 +65,23 @@ fi''')
             (work / "notices.py").write_text('print(".")\n')
             java = work / "src" / "android" / "java" / "dev" / "gpui" / "mobile"
             java.mkdir(parents=True)
-            (java / "GpuiInputActivity.java").write_text("extends NativeActivity")
+            # Stand in for the pinned crate offline. Pin these bytes only in
+            # the temporary package script, so a changed bridge still fails.
+            proxy = b"""extends NativeActivity
+    private InputProxy input;
+            if (input == null) {}
+            int type = 0;
+    private final class InputProxy {}
+    private static native void nativeIme();
+"""
+            (java / "GpuiInputActivity.java").write_bytes(proxy)
+            script_path = work / "apk.sh"
+            script_text, replaced = re.subn(
+                r"(?<=sha256\(raw\)\.hexdigest\(\) != ')[0-9a-f]{64}",
+                hashlib.sha256(proxy).hexdigest(), script_path.read_text(),
+            )
+            self.assertEqual(replaced, 1)
+            script_path.write_text(script_text)
             if finish_packaging:
                 # Stage a previous APK and sidecar. Stub the SDK stages but
                 # run the real script through ZIP assembly and publication.
@@ -110,6 +130,16 @@ cp "$input" "$2"
             if finish_packaging:
                 return result, old_apk.read_bytes(), sidecar.exists()
             return result
+
+    def test_changed_ime_adapter_rejects_stale_apk(self):
+        result = self.package("upstream-ime")
+        self.assertIn("Review the gpui-mobile IME adapter", result.stderr)
+        self.assertNotIn("reached-javac", result.stderr)
+        result, artifact, sidecar = self.package("ime", finish_packaging=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Activity or manifest inputs changed", result.stderr)
+        self.assertEqual(artifact, b"previous APK")
+        self.assertTrue(sidecar)
 
     def test_late_resource_change_cannot_publish_or_remove_previous_sidecar(self):
         result, artifact, has_sidecar = self.package("modified", finish_packaging=True)

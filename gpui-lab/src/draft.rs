@@ -5,7 +5,11 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 #[derive(Default)]
 pub struct Draft {
     pub text: String,
+    // Always sorted byte offsets. Only the direction decides which end moves.
     pub selection: Range<usize>,
+    pub(crate) reversed: bool,
+    #[cfg(target_os = "android")]
+    pub(crate) ime_token: std::cell::Cell<u64>,
     pub marked: Option<Range<usize>>,
     text_revision: u64,
 }
@@ -396,7 +400,49 @@ fn overwrite_near_complete_draft(text: &mut String, replacing: &Range<usize>, ne
     true
 }
 
+fn selection_bytes(text: &str, anchor: usize, head: usize) -> Range<usize> {
+    // Outward rounding for non-empty selections, forward for a caret.
+    from_utf16(text, anchor.min(head)..anchor.max(head), true)
+}
+
 impl Draft {
+    pub(crate) fn select_utf16(&mut self, anchor: usize, head: usize) {
+        self.selection = selection_bytes(&self.text, anchor, head);
+        self.reversed = anchor > head && !self.selection.is_empty();
+    }
+
+    pub(crate) fn head(&self) -> usize {
+        if self.reversed { self.selection.start } else { self.selection.end }
+    }
+
+    pub(crate) fn extend_selection(&mut self, forward: bool) {
+        let anchor = if self.reversed { self.selection.end } else { self.selection.start };
+        let head = self.adjacent_grapheme(self.head(), forward);
+        self.selection = anchor.min(head)..anchor.max(head);
+        self.reversed = head < anchor;
+        self.marked = None;
+    }
+
+    // One complete EditText transaction. Only the first seven separators are
+    // protocol; arbitrary user text (including colons and NUL) follows.
+    pub(crate) fn apply_proxy_edit(&mut self, token: u64, event: &str) -> bool {
+        let mut parts = event.splitn(8, ':');
+        let mut number = || parts.next()?.parse::<u64>().ok();
+        let (Some(id), Some(anchor), Some(head), Some(start), Some(end), Some(a), Some(b)) =
+            (number(), number(), number(), number(), number(), number(), number()) else { return false };
+        let Some(text) = parts.next() else { return false };
+        if token == 0 || id != token || a > b || b > self.text.len() as u64 {
+            return false;
+        }
+        if a != b || !text.is_empty() {
+            self.edit(Some(a as usize..b as usize), text, false, None);
+        }
+        self.select_utf16(anchor as usize, head as usize);
+        self.marked = (start < end).then(|| selection_bytes(&self.text, start as usize, end as usize))
+            .filter(|r| !r.is_empty());
+        true
+    }
+
     pub fn text_revision(&self) -> u64 {
         self.text_revision
     }
@@ -464,14 +510,18 @@ impl Draft {
             }
         }
         self.marked = (composing && !new.is_empty()).then_some(start..end);
+        self.reversed = cursor.as_ref().is_some_and(|r| r.start > r.end);
         self.selection = cursor
             .map(|offset| {
-                let local = from_utf16(new, offset, false);
+                // Composition cursors are queries into the replacement text,
+                // not edits. Preserve forward rounding inside a surrogate pair.
+                let local = from_utf16(new, offset.start.min(offset.end)..offset.start.max(offset.end), false);
                 start + local.start..start + local.end
             })
             .unwrap_or(end..end);
     }
     pub fn paste(&mut self, mut text: String) {
+        self.reversed = false;
         let replaced = self.marked.as_ref().unwrap_or(&self.selection);
         if replaced.start != 0 || replaced.end != self.text.len() {
             // A large paste at the front only needs the small remaining
@@ -587,6 +637,7 @@ impl Draft {
         } else {
             edge
         };
+        self.reversed = false;
         self.selection = at..at;
         self.marked = None;
     }
@@ -1087,11 +1138,11 @@ mod tests {
         let clipboard = "x".repeat(1024 * 1024);
         let mut owned = Draft {
             text: previous, selection: 0..0, marked: Some(tail.clone()),
-            text_revision: u64::MAX,
+            text_revision: u64::MAX, ..Draft::default()
         };
         let mut reference = Draft {
             text: String::with_capacity(768 * 1024), selection: tail, marked: None,
-            text_revision: u64::MAX,
+            text_revision: u64::MAX, ..Draft::default()
         };
         reference.text.push_str(&owned.text);
         reference.edit(None, &clipboard, false, None);
@@ -1751,5 +1802,81 @@ fn utf16_batching_counts_only_scalar_leads_at_word_and_tile_edges() {
             }
         }
         assert_eq!(utf16_len(&text), text.encode_utf16().count());
+    }
+}
+
+#[cfg(test)]
+mod ime_proxy_tests {
+    use super::Draft;
+
+    #[test]
+    fn swipe_in_both_directions_cancel_and_delete_without_eating_the_previous_letter() {
+        for selection in ["7:15:11:0:0:0:0:", "7:11:15:0:0:0:0:"] {
+            let mut d = Draft::default();
+            d.edit(None, "Alpha Beta Zeta", false, None);
+            let revision = d.text_revision();
+            assert!(d.apply_proxy_edit(7, selection));
+            assert_eq!(&d.text[d.selection.clone()], "Zeta");
+            assert_eq!(d.head(), if d.reversed { 11 } else { 15 });
+            assert!(d.apply_proxy_edit(7, "7:15:15:0:0:0:0:"));
+            assert_eq!(d.selection, 15..15);
+            assert_eq!(d.text_revision(), revision);
+            assert!(d.apply_proxy_edit(7, selection));
+            assert!(d.apply_proxy_edit(7, "7:11:11:0:0:11:15:"));
+            assert_eq!(d.text, "Alpha Beta ");
+            assert_eq!(d.selection, 11..11);
+            assert_eq!(d.text_revision(), revision + 1);
+        }
+    }
+
+    #[test]
+    fn reverse_swipe_grows_and_retracts_across_whole_graphemes() {
+        let mut d = Draft::default();
+        d.edit(None, "я👩‍🚀e\u{301}", false, None);
+        d.extend_selection(false);
+        assert!(d.reversed);
+        assert_eq!(&d.text[d.selection.clone()], "e\u{301}");
+        d.extend_selection(false);
+        assert_eq!(d.head(), "я".len());
+        d.extend_selection(true);
+        d.extend_selection(true);
+        assert!(d.selection.is_empty());
+        assert!(!d.reversed);
+        assert_eq!(d.head(), d.text.len());
+    }
+
+    #[test]
+    fn split_surrogate_selection_is_outward_and_caret_is_forward() {
+        let mut d = Draft::default();
+        d.edit(None, "я😀z", false, None);
+        for (a, b) in [(1, 2), (2, 1), (2, 3), (3, 2)] {
+            d.select_utf16(a, b);
+            assert_eq!(d.reversed, a > b);
+            assert_eq!(&d.text[d.selection.clone()], "😀");
+        }
+        d.select_utf16(2, 2);
+        assert_eq!(d.selection, 6..6);
+        assert!(d.apply_proxy_edit(1, "1:1:1:0:0:1:3:"));
+        assert_eq!(d.text, "яz");
+        assert_eq!(d.selection, 2..2);
+    }
+
+    #[test]
+    fn marked_deltas_are_not_cumulative_and_stale_edits_cannot_clear_composition() {
+        let mut d = Draft::default();
+        assert!(d.apply_proxy_edit(5, "5:4:4:2:4:0:0:😀ni!"));
+        assert_eq!(d.marked, Some(4..6));
+        assert!(!d.apply_proxy_edit(5, "4:0:0:0:0:0:5:"));
+        assert!(!d.apply_proxy_edit(5, "5:0:0:0:0:4:2:"));
+        assert!(!d.apply_proxy_edit(5, "5:0:0:0:0:0:"));
+        assert_eq!(d.marked, Some(4..6));
+        assert_eq!(d.text, "😀ni!");
+        assert!(d.apply_proxy_edit(5, "5:3:3:2:3:2:4:你"));
+        assert_eq!(d.text, "😀你!");
+        assert_eq!(d.marked, Some(4..7));
+        assert!(d.apply_proxy_edit(5, "5:5:5:0:0:2:3::\0:"));
+        assert_eq!(d.text, "😀:\0:!");
+        assert_eq!(d.marked, None);
+        assert_eq!(d.selection, 7..7);
     }
 }

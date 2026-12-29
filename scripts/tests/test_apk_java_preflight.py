@@ -17,7 +17,7 @@ class JavaPreflightTests(unittest.TestCase):
             lab = root / "lab"
             lab.mkdir()
             for name in (
-                "apk.sh", "Cargo.toml", "Cargo.lock", "LabActivity.java",
+                "apk.sh", "Cargo.toml", "Cargo.lock", "LabActivity.java", "ImeInput.java",
                 "Platform.java", "QrRaster.java", "AndroidManifest.xml",
             ):
                 shutil.copyfile(LAB / name, lab / name)

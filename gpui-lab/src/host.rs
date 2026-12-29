@@ -10,6 +10,12 @@ use jni::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+static ACTIVITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn activity_id() -> u64 {
+    ACTIVITY.load(Ordering::Acquire)
+}
+
 static SYSTEM_MOTION: AtomicBool = AtomicBool::new(true);
 // The watch reader runs even when GPUI isn't dispatching window updates.
 static RESUMED: AtomicBool = AtomicBool::new(false);
@@ -43,6 +49,7 @@ pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_attach<'local>(
         mobile::install_panic_hook();
         mobile::set_host_activity(env, &activity)
             .map_err(|_| jni::errors::Error::NullPtr("Android host activity"))?;
+        ACTIVITY.fetch_add(1, Ordering::Release);
         let os = Platform::attach(env, &activity, &context)?;
         host::start_with_assets(crate::icons::Icons, move |cx| {
             cx.open_window(gpui::WindowOptions::default(), move |window, cx| {
@@ -133,4 +140,38 @@ pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_imeHeight(
     pixels: i32,
 ) {
     gpui_mobile::set_keyboard_height(pixels.max(0) as f32);
+}
+
+// Render thread -> Android looper. The proxy owns a real Editable; never
+// synchronously call GPUI from an InputConnection query on the UI thread.
+pub(crate) fn sync_editor(token: u64, draft: &crate::draft::Draft) -> bool {
+    use jni::{jni_sig, jni_str, objects::JValue};
+    let selected = draft.utf16(draft.selection.clone());
+    let (mut anchor, mut head) = (selected.start as i32, selected.end as i32);
+    if draft.reversed {
+        std::mem::swap(&mut anchor, &mut head);
+    }
+    let (start, end) = draft.marked.clone().map_or((-1, -1), |r| {
+        let r = draft.utf16(r);
+        (r.start as i32, r.end as i32)
+    });
+    let result = mobile::with_env(|env| {
+        let activity = mobile::activity(env)?;
+        let text = env.new_string(draft.text.as_str()).map_err(|e| e.to_string())?;
+        env.call_method(
+            &activity,
+            jni_str!("gpuiSyncEditor"),
+            jni_sig!("(JLjava/lang/String;IIII)V"),
+            &[
+                JValue::Long(token as i64), JValue::Object(&text),
+                JValue::Int(anchor), JValue::Int(head), JValue::Int(start), JValue::Int(end),
+            ],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        log::warn!("Could not sync Android editor: {error}");
+        return false;
+    }
+    true
 }
