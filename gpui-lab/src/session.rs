@@ -928,8 +928,12 @@ impl Thread {
         self.commit_prepend(page, true, (!seen).then_some(fingerprints))
     }
 
-    fn commit_prepend(&mut self, page: HistoryPage, whole_rows: bool, fingerprints: Option<&[u64]>) -> bool {
+    fn commit_prepend(&mut self, mut page: HistoryPage, whole_rows: bool, fingerprints: Option<&[u64]>) -> bool {
         if whole_rows {
+            // The cursor and the page's disjoint IDs have both been verified.
+            if let Some((cursor, head)) = self.older.zip(self.rows.front()) {
+                stitch_archive_chain(&mut page.messages, cursor.before, head);
+            }
             self.older = page.older;
             self.clipped |= page.clipped && !page.messages.iter().any(|m| m.prefix.is_some());
         }
@@ -1926,6 +1930,46 @@ pub(crate) fn inline_tool_body(m: &Message) -> bool {
     })
 }
 
+/// Desktop folds each saved page in a fresh transcript, using its first
+/// available call as the chain key. At an exact archive seam, alias only
+/// the incoming suffix to the already visible disclosure. Keep the actual
+/// row IDs, parents, detail handles and live snapshot untouched.
+fn stitch_archive_chain(older: &mut [Message], before: usize, head: &Message) {
+    fn ordinal(id: &str, prefix: &str) -> Option<usize> {
+        id.strip_prefix(prefix)?.parse().ok()
+    }
+    fn member(row: &Message) -> bool {
+        matches!(row.role, Role::Tool | Role::Reasoning) && row.prefix.is_none()
+    }
+    let Some(last) = older.last() else { return };
+    if !member(last) || last.turn.is_some() || !member(head)
+        || ordinal(&last.id, "saved-").and_then(|i| i.checked_add(1)) != Some(before)
+        || (ordinal(&head.id, "saved-") != Some(before) && ordinal(&head.id, "row-").is_none())
+    {
+        return;
+    }
+    let source = last.tool_layout.as_ref().and_then(|l| l.chain.as_deref());
+    let target = head.tool_layout.as_ref().and_then(|l| l.chain.as_deref());
+    // Only recognize the two Desktop key spaces, never infer a link between
+    // opaque third-party groups or legacy links belonging to another watch.
+    if source.is_some_and(|id| ordinal(id, "saved-").is_none())
+        || target.is_some_and(|id| ordinal(id, "saved-").or_else(|| ordinal(id, "row-")).is_none())
+        || matches!(run_key(head), Some(RunKey::LinkedChildren(_)))
+        || matches!(run_key(last), Some(RunKey::LinkedChildren(_)))
+        || (source.is_none() && target.is_none()
+            && matches!((&last.role, &head.role), (Role::Reasoning, Role::Reasoning)))
+    {
+        return;
+    }
+    let count = older.iter().rev().take_while(|m| {
+        member(m) && m.turn.is_none() && m.tool_layout.as_ref().and_then(|l| l.chain.as_deref()) == source
+    }).count();
+    let key = target.unwrap_or(&head.id);
+    for row in older.iter_mut().rev().take(count) {
+        row.tool_layout.get_or_insert_with(Default::default).chain = Some(key.to_owned());
+    }
+}
+
 /// Desktop before 2187869 exposed standalone child links but skipped these
 /// cards when assigning a tool layout. Only infer adjacency for those typed
 /// links, never for a role name, an ordinary tool, or across different watches.
@@ -1939,12 +1983,14 @@ fn run_key(row: &Message) -> Option<RunKey<'_>> {
     if !matches!(row.role, Role::Tool | Role::Reasoning) {
         return None;
     }
-    if let Some(layout) = &row.tool_layout {
-        return layout.chain.as_deref().map(RunKey::Desktop);
+    if row.tool_layout.is_none() && matches!(row.role, Role::Tool) && row.tool_name.is_none()
+        && let Some(link) = row.child.as_ref().filter(|link| !link.watch.is_nil())
+    {
+        return Some(RunKey::LinkedChildren(link.watch));
     }
-    let link = row.child.as_ref()?;
-    (matches!(row.role, Role::Tool) && row.tool_name.is_none() && !link.watch.is_nil())
-        .then_some(RunKey::LinkedChildren(link.watch))
+    // A one-member page has no layout key. Its unique ID can still own a
+    // continuation prepended from the archive, without touching the live row.
+    Some(RunKey::Desktop(tool_chain(row)))
 }
 
 pub(crate) fn tool_chain(first: &Message) -> &str {
@@ -4047,6 +4093,98 @@ mod tests {
         for (raw, message) in thread.rows.iter().enumerate() {
             assert_eq!(thread.find_projected_row(&items, raw, &message.id), thread.find_row(&items, &message.id));
         }
+    }
+
+    fn saved_run(start: usize, calls: usize, summaries: usize) -> Vec<Message> {
+        (0..calls + summaries).map(|i| {
+            let role = if i % 2 == 1 && i / 2 < summaries { Role::Reasoning } else { Role::Tool };
+            let mut row = text(&format!("saved-{}", start + i), role, "step");
+            row.tool_layout = Some(ToolLayout {
+                chain: Some(format!("saved-{start}")), ..Default::default()
+            });
+            row
+        }).collect()
+    }
+
+    #[test]
+    fn archived_chain_split_between_pages_keeps_one_open_header_and_all_counts() {
+        let mut thread = Thread::default();
+        let mut tail = page(136);
+        tail.messages = vec![text("row-1", Role::Assistant, "done")];
+        thread.replace(tail);
+        let newer = saved_run(72, 32, 32);
+        assert!(thread.prepend(cursor(136), HistoryPage {
+            messages: newer.clone(), older: Some(cursor(72)), clipped: false,
+        }));
+        let mut items = thread.display_rows();
+        thread.open.insert("chain:saved-72".into());
+        let mut older = saved_run(0, 38, 34);
+        older[0].outside_context = true;
+        assert!(thread.prepend(cursor(72), HistoryPage { messages: older, older: None, clipped: false }));
+        assert!(!thread.prepend_projected_rows(&mut items, 72, true));
+        assert_eq!(thread.display_rows(), [Row::tools(0..136), Row::Message(136)]);
+        let key = crate::transcript_actions::tool_header(&thread, &(0..136)).unwrap();
+        assert_eq!(key, "saved-72");
+        assert!(thread.open.contains(&format!("chain:{key}")));
+        assert!(thread.rows.range(72..136).eq(&newer));
+        let group = ArchivedToolStatus::default().status(&thread, 0..136);
+        assert_eq!((136 - group.reasoning, group.reasoning), (70, 66));
+        assert!(group.has_excluded() && !group.all_excluded());
+        let mut singles = vec![];
+        thread.for_each_display_row_from(0, false, false, None, |row| singles.push(row));
+        assert_eq!(singles.len(), 137);
+        assert!(thread.release_reading());
+        assert_eq!(thread.display_rows(), [Row::Earlier, Row::Message(0)]);
+    }
+
+    #[test]
+    fn archived_pages_extend_a_live_singleton_without_changing_its_detail_handle() {
+        let mut thread = Thread::default();
+        let mut state = page(6);
+        state.messages.truncate(1);
+        state.messages[0].tool_layout = Some(ToolLayout { watch: Some(cursor(6).watch), ..Default::default() });
+        thread.replace(state.clone());
+        for at in [6, 3] {
+            let mut incoming = saved_run(at - 3, 2, 1);
+            incoming[0].tool_layout.as_mut().unwrap().watch = Some(cursor(6).watch);
+            assert!(thread.prepend(cursor(at), HistoryPage {
+                messages: incoming, older: (at == 6).then(|| cursor(3)), clipped: false,
+            }));
+        }
+        assert_eq!(thread.display_rows(), [Row::tools(0..7)]);
+        assert!(thread.rows.range(0..6).all(|m| m.tool_layout.as_ref().unwrap().watch.is_none()));
+        assert!(thread.rows.back() == state.messages.first());
+        thread.replace(state.clone());
+        assert_eq!(thread.display_rows(), [Row::tools(0..7)]);
+        assert_eq!(thread.find_live_tool_row(&thread.display_rows(), "row-6"), Some(0));
+        let mut other = state;
+        other.older.as_mut().unwrap().epoch = Uuid::from_u128(999);
+        thread.replace(other);
+        assert_eq!(thread.retained_history_rows(), 0);
+    }
+
+    #[test]
+    fn archive_stitch_requires_contiguous_desktop_tool_rows_without_a_footer() {
+        for case in 0..6 {
+            let mut before = saved_run(0, 2, 1);
+            let mut next = saved_run(3, 2, 1).remove(0);
+            match case {
+                0 => mark_footer(&mut before[2], "done"),
+                1 => next.role = Role::Assistant,
+                2 => before[2].role = Role::User,
+                3 => next.id = "saved-4".into(),
+                4 => next.tool_layout.as_mut().unwrap().chain = Some("other".into()),
+                _ => before[2].id = "row-2".into(),
+            }
+            let expected = before.clone();
+            stitch_archive_chain(&mut before, 3, &next);
+            assert!(before == expected, "case {case}");
+        }
+        let mut before = saved_run(0, 3, 0);
+        mark_footer(&mut before[0], "earlier");
+        stitch_archive_chain(&mut before, 3, &saved_run(3, 2, 0)[0]);
+        assert_eq!(tool_chain(&before[0]), "saved-0");
+        assert_eq!(tool_chain(&before[1]), "saved-3");
     }
 
     #[test]
