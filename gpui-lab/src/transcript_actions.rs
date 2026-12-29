@@ -2,6 +2,7 @@
 use crate::{
     history,
     session::{Row, Thread, tool_chain},
+    tool_members::show_chain_header,
     wire::Role,
 };
 use std::ops::Range;
@@ -20,10 +21,10 @@ fn public_heading_deltas_stay_inline_but_long_markdown_is_disclosed() {
     assert!(summary("**Проверка**\n\n- Получен ответ", false).is_none());
 }
 
-// Projection already splits non-compact runs into singletons. Like Desktop,
-// only two or more visible calls need another disclosure above the call.
+// Projection already resolved the chain (including legacy child links).
+// Don't rescan a clipped range for its original call on every paint or tap.
 pub(crate) fn tool_header<'a>(thread: &'a Thread, range: &Range<usize>) -> Option<&'a str> {
-    (range.len() > 1).then(|| tool_chain(&thread.rows[range.start]))
+    show_chain_header(range.len()).then(|| tool_chain(&thread.rows[range.start]))
 }
 
 #[derive(Clone, Copy)]

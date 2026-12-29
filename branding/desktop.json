@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/Proteus-harness/Proteus-desktop",
-  "commit": "e69493fdb7304ee1698145de8e20e5f604199f18",
+  "commit": "5a754504a780ca709fa372f72e773a8cd6ad7f38",
   "sha256": {
     "assets/icon.png": "bec15b3fa17df1f3fce610e17031d86d594af488bb663817b2eb29bf783b9340",
     "src/ui/theme/proteus.json": "5affa94996d9f033f32215176e839d8ee1e26f868a800c83892c546f482524e8",
@@ -8,6 +8,7 @@
     "src/ui/control_metrics.rs": "168c6fb4f0c9451a629fc06cc9db49c44811402af8b131418be6bebadc0c77d9",
     "src/turn_caption.rs": "00448fc40d85a78be3b1412dd81aee94deaeb8a6ea1fbc655edc87f53b27271c",
     "crates/remote/src/wire.rs": "b891ed8b1295bcc37cd99c44221a28909ecba9b879b5c9b69f67309539888c8e",
+    "src/transcript/tool_members.rs": "3118aadd32e484a348014224880d43319c255465daf99d37a7b8cd1ed73bbd89",
     "src/ui/motion/reveal.rs": "87b3d9b2d96b9dbb640209f310e0febad8cd7d2beb3a5299763a7ae4e0f8d6a6",
     "src/ui/motion/transition.rs": "7ec96373124e44e5b2a1566e0c1caed78d8ec91426f73571be61ef54d8bb22c4",
     "src/ui/chat/spacing.rs": "ebfed664dfbe527ea954cc4f1fc6f78d05270fcf7fcb906af7545594d6468002",

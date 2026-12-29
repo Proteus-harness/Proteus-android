@@ -2,6 +2,7 @@
 //! approaches extend it. A fresh watch invalidates previous pointers.
 use crate::draft::Draft;
 use crate::history;
+use crate::tool_members::ToolMembers;
 use crate::tool_preview::ToolText;
 use crate::wire::*;
 use std::{
@@ -2054,23 +2055,30 @@ impl ToolGroup {
         self.excluded && !self.included
     }
 
+    // The projected range already supplies the visible length. Keep only
+    // the summary count in each row's cached digest.
+    pub(crate) fn members(self, visible: usize) -> ToolMembers {
+        ToolMembers { visible, summaries: self.reasoning }
+    }
+
     fn collect<'a>(rows: impl ExactSizeIterator<Item = &'a Message>) -> Self {
         Self::default().extend(rows)
     }
 
     fn extend<'a>(mut self, rows: impl Iterator<Item = &'a Message>) -> Self {
-        // Exactly as on Desktop: summaries are logical members, not calls.
         // Even after finding a running tool the counts must cover the rest
         // of this range. The immutable archive prefix is memoized below.
+        let mut members = ToolMembers::default();
         for row in rows {
             self.included |= !row.outside_context;
             self.excluded |= row.outside_context;
-            if matches!(row.role, Role::Reasoning) {
-                self.reasoning += 1;
-            } else if self.status != ToolStatus::Running {
+            let summary = matches!(row.role, Role::Reasoning);
+            members.push(summary);
+            if !summary && self.status != ToolStatus::Running {
                 self.status = self.status.max(ToolStatus::for_message(row));
             }
         }
+        self.reasoning += members.summaries;
         self
     }
 }
@@ -3946,6 +3954,28 @@ mod tests {
             title: if n % 2 == 0 { "editor" } else { "explore" }.into(),
         });
         card
+    }
+
+    #[test]
+    fn projected_summaries_keep_their_header_but_do_not_supply_call_status() {
+        let mut thread = Thread::default();
+        for id in ["summary-1", "summary-2"] {
+            let mut row = text(id, Role::Reasoning, "step");
+            row.tool_layout = Some(ToolLayout { chain: Some("clipped".into()), ..Default::default() });
+            row.streaming = true;
+            thread.rows.push_back(row);
+        }
+        let rows = thread.display_rows();
+        let [Row::Tools(range, _)] = rows.as_slice() else { panic!("split projected chain") };
+        assert_eq!(crate::transcript_actions::tool_header(&thread, range), Some("clipped"));
+        let prefix = ToolGroup::collect(thread.rows.iter());
+        let members = prefix.members(range.len());
+        assert_eq!((members.calls(), members.summaries), (0, 2));
+        assert_eq!(prefix.status, ToolStatus::Done);
+
+        let child = linked_child(3);
+        let combined = prefix.extend(std::iter::once(&child)).members(range.len() + 1);
+        assert_eq!((combined.calls(), combined.summaries), (1, 2));
     }
 
     #[test]

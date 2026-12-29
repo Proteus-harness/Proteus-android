@@ -14,6 +14,7 @@ OUTPUT = ROOT / "branding"
 LOCK = OUTPUT / "desktop.json"
 SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
            "src/ui/shared.rs", "src/ui/control_metrics.rs", "src/turn_caption.rs", "crates/remote/src/wire.rs",
+           "src/transcript/tool_members.rs",
            "src/ui/motion/reveal.rs", "src/ui/motion/transition.rs",
            "src/ui/chat/spacing.rs", "src/ui/wheel/fades/geometry.rs",
            "vendor/gpui-component/src/theme/contrast.rs")

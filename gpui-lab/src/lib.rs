@@ -33,6 +33,9 @@ mod spacing;
 #[path = "../../branding/geometry.rs"]
 mod geometry;
 #[cfg(any(test, target_os = "android"))]
+#[path = "../../branding/tool_members.rs"]
+mod tool_members;
+#[cfg(any(test, target_os = "android"))]
 mod tool_preview;
 #[cfg(any(test, target_os = "android"))]
 mod shell_syntax;

@@ -1,5 +1,8 @@
 use super::*;
 use crate::remote::Action::*;
+
+mod parity;
+
 #[test]
 fn unary_replies_read_in_place_and_still_require_eof() {
     const JSON: &[u8] = b"{\"type\":\"ok\"}\n";
@@ -442,6 +445,9 @@ fn legal_near_limit_watch_snapshot_does_not_double_its_scratch_buffer() {
     assert!(parser.bytes.capacity() <= MAX_FRAME);
 }
 
+/// From gpui-lab with Desktop's PROTEUS_TEST_PAIRING_FILE (named `ticket`):
+/// `export PROTEUS_TEST_DIRECT_ADDR="$(cat "$PROTEUS_TEST_PAIRING_FILE.addr")"`
+/// `../scripts/forge test --locked --lib remote::tests::desktop_interop -- --ignored --exact`
 #[test]
 #[ignore = "requires Desktop tests::android_interop, private direct address"]
 fn desktop_interop() {
@@ -485,39 +491,19 @@ fn desktop_interop() {
         }
     };
     let idle = until(|s| s.run_id.is_none());
-    let mut c = idle.older.unwrap();
-    client.prefetch(id, Some(c), Some(c));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-    while client.prefetched_pages() != 2 {
-        assert!(std::time::Instant::now() < deadline, "history did not reach the first message");
-        std::thread::sleep(std::time::Duration::from_millis(30));
-    }
-    for n in [100, 1] {
-        let Reply::History { page, .. } = query(Query::History(c)) else {
-            panic!()
+    let mut thread = parity::history(&client, id, idle);
+    let link = thread.rows[200].child.as_ref().unwrap();
+    for before in [None, Some(1)] {
+        let Reply::Child { page, .. } = query(Query::Child(link.watch, link.id, before)) else {
+            panic!("expected child history")
         };
-        assert_eq!(page.messages.len(), n);
-        assert_eq!(client.prefetched_pages(), usize::from(n > 1));
-        if n > 1 {
-            assert!(page.messages[0].outside_context);
-            assert!(!page.messages[1].outside_context);
-            let link = page.messages[0].child.as_ref().unwrap();
-            for before in [None, Some(1)] {
-                let Reply::Child { page, .. } = query(Query::Child(link.watch, link.id, before)) else {
-                    panic!("expected child history")
-                };
-                assert_eq!(page.messages.len(), 1);
-                assert_eq!(page.older, before.is_none().then_some(1));
-                assert!(!page.active);
-            }
-            c = page.older.unwrap()
-        } else {
-            assert_eq!(page.messages[0].text, "Начало чата")
-        }
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.older, before.is_none().then_some(1));
+        assert!(!page.active);
     }
-    let Reply::ToolDetail { detail, .. } =
-        query(Query::Detail(Uuid::from_u128(15), "row-5".into()))
-    else {
+    let live = thread.rows.back().unwrap();
+    let watch = live.tool_layout.as_ref().unwrap().watch.unwrap();
+    let Reply::ToolDetail { detail, .. } = query(Query::Detail(watch, live.id.clone())) else {
         panic!()
     };
     assert_eq!(detail.subject, "echo demo");
@@ -530,16 +516,18 @@ fn desktop_interop() {
         bytes: (0..137123).map(|i| i as u8).collect(),
     };
     act(Send("Проба".into(), Some(Arc::new(file))));
-    until(|s| s.requests.len() == 2);
+    let mut progress = crate::progress::Progress::default();
+    let pending = until(|s| s.requests.len() == 2);
+    assert_eq!(progress.observe(&pending).unwrap().phase, crate::progress::Phase::Approval);
+    thread.replace(pending);
     act(Approve("a".into(), true));
     act(Answer(
         "q".into(),
         BTreeMap::from([("color".into(), vec!["Синий".into()])]),
     ));
-    until(|s| s.requests.is_empty() && s.run_id.is_some());
+    thread.replace(until(|s| s.requests.is_empty() && s.run_id.is_some()));
     act(Send("Далее".into(), None));
-    let active = until(|s| s.messages.len() == 3);
-    assert!(!active.messages[1].outside_context);
+    let active = until(|s| !s.queue_controls.is_empty());
     let quota = active.quota.as_ref().unwrap();
     assert_eq!(crate::indicators::quota::left(quota), Some(42.));
     let context = active.context.as_ref().unwrap();
@@ -551,24 +539,26 @@ fn desktop_interop() {
     assert_eq!(parts[2].value, 800.);
     assert_eq!(active.live_usage.as_ref().unwrap().output_tokens, Some(80));
     // Exercise the same run-specific action as the background notification.
-    let mut progress = crate::progress::Progress::default();
     let status = progress.observe(&active).unwrap();
+    assert_eq!(status.phase, crate::progress::Phase::Writing);
+    parity::queue(&mut thread, active, false);
     assert_eq!((status.output, status.queued), (Some(80), 1));
     assert!(matches!(act(progress.claim(status.ticket).unwrap()), Reply::Ok));
     assert!(progress.claim(status.ticket).is_none());
     let done = until(|s| s.run_id.is_none());
     let row = Uuid::from_u128(3);
-    assert!(!active.queue_controls[&row].retained);
-    assert!(done.queue_controls[&row].editable && done.queue_controls[&row].retained);
-    act(Queue(row, crate::wire::QueueOp::Edit { bytes: "Далее".len() }));
-    let empty = until(|s| s.queue_controls.is_empty());
-    assert_eq!(empty.messages.len(), 2);
-    assert!(done.messages[1].outside_context);
-    assert_eq!(done.messages[1].turn.as_ref().unwrap().tps, Some(24.8));
-    assert_eq!(
-        done.messages[1].turn.as_ref().unwrap().cached_input_tokens,
-        Some(189)
-    );
+    assert_eq!(progress.observe(&done).unwrap().phase, crate::progress::Phase::Idle);
+    parity::queue(&mut thread, done, true);
+    let turn = thread.last_turn().unwrap();
+    assert_eq!(turn.tps, Some(24.8));
+    assert_eq!(turn.cached_input_tokens, Some(189));
+    let edit = crate::wire::QueueOp::Edit { bytes: "Далее".len() };
+    assert_eq!(thread.queue_command(row, edit), Some("Далее"));
+    act(Queue(row, edit));
+    thread.replace(until(|s| s.queue_controls.is_empty()));
+    assert_eq!(thread.retained_history_rows(), 300);
+    assert_eq!(thread.rows.len(), 303);
+    assert!(thread.queue_command(row, edit).is_none());
     stream.cancel();
     drop(stream);
     act(Forget);

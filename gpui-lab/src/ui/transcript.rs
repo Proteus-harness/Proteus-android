@@ -1311,11 +1311,12 @@ impl Chat {
             let group = key(&id, 0);
             let progress = self.disclosures.progress(&id, open, now);
             let status = *status.get_or_init(|| self.archived_tool_status.status(&self.thread, r.clone()));
+            let members = status.members(r.len());
             let (glyph, color) = status_icon(status.status);
             let header = self.tool_line(("chain", group), SharedString::new_static("Вызовы инструментов"))
                 .child(status_glyph(glyph, color))
                 .children(activity.header.take())
-                .child(div().min_w_0().truncate().child(shared::tool_count(r.len() - status.reasoning, status.reasoning)))
+                .child(div().min_w_0().truncate().child(shared::tool_count(members.calls(), members.summaries)))
                 .when(!open && status.has_excluded(), |header| {
                     header.child(icon("archive", 13., QUIET))
                         .when(status.all_excluded(), |h| h.opacity(shared::OUTSIDE_CONTEXT_OPACITY))
