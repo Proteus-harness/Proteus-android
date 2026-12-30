@@ -555,7 +555,8 @@ impl Chat {
         let inner = self.control_radius();
         let hover = px(self.radii().menu_hover());
         let menu = shared::popup(
-            col(), rgb(theme().popover).into(), selector_border(), self.corners(),
+            col(), shared::PopupKind::Selector, rgb(theme().popover).into(),
+            rgb(theme().ink).into(), self.corners(),
         )
             .id(("settings-options", key))
             .role(Role::Menu)

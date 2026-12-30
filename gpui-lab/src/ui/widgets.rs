@@ -775,7 +775,8 @@ impl Chat {
             _ => "metrics",
         };
         let popup = shared::popup(
-            col(), rgb(theme().popover).into(), selector_border(), self.corners(),
+            col(), shared::PopupKind::Panel, rgb(theme().popover).into(),
+            rgb(theme().ink).into(), self.corners(),
         )
             .id("widget-popup")
             .on_mouse_down(MouseButton::Left, preserve_editor)
