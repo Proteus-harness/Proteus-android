@@ -336,7 +336,64 @@ def text_reflow(text):
         }''')
 
 
+def android_host_scale(text):
+    # Both inputs belong to gpui-main. Never bake the preference into a
+    # surface command on the Java thread: it may be stale by dispatch time.
+    needle = 'static SCALE_BITS: AtomicU32 = AtomicU32::new(0);'
+    text = replace_once(text, needle, needle + '''
+
+thread_local! {
+    static DENSITY: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+    static UI_PERCENT: std::cell::Cell<u8> = const { std::cell::Cell::new(100) };
+}
+
+/// Request a scale change from GPUI. Do not re-enter App from an input callback.
+pub fn set_ui_scale_percent(percent: u8) {
+    if UI_PERCENT.replace(percent) != percent {
+        super::frame_source::schedule_frame();
+    }
+}
+
+/// Commit before drawing, so intervening touches still use the displayed layout.
+/// During launch the caller owns the GPUI window and updates its bounds directly.
+pub fn apply_ui_scale() -> bool {
+    let scale = DENSITY.get() * (f32::from(UI_PERCENT.get()) / 100.);
+    if SCALE_BITS.load(Ordering::Relaxed) == scale.to_bits() {
+        return false;
+    }
+    let Some(win) = super::jni::platform().and_then(|p| p.primary_window()) else {
+        return false;
+    };
+    win.set_host_scale(scale);
+    SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+    true
+}
+''')
+    text = replace_once(text, '    SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);\n    post(',
+                        '    post(')
+    needle = '    SURFACE_RELEASED.store(false, Ordering::SeqCst);'
+    text = replace_once(text, needle, needle + '''
+    if DENSITY.replace(scale) != scale {
+        super::frame_source::schedule_frame();
+    }''')
+    needle = '            win.set_active(true);\n            log::info!("gpui-main: first window opened");'
+    text = replace_once(text, needle, '            SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);\n' + needle)
+    return replace_once(text, '                win.request_frame();', '''                if apply_ui_scale() {
+                    win.notify_resize();
+                }
+                win.request_frame();''')
+
+
 def resume_window(text):
+    # Logical resize only. handle_resize() ignores unchanged physical sizes;
+    # forcing a drawable resize would unnecessarily wait for the GPU.
+    needle = "    /// Fire GPUI's resize callback with the dimensions currently stored for this"
+    text = replace_once(text, needle, '''    pub(super) fn set_host_scale(&self, scale: f32) {
+        self.state.lock().scale_factor = scale;
+    }
+
+''' + needle)
+    text = replace_once(text, '    fn notify_resize(&self) {', '    pub(super) fn notify_resize(&self) {')
     # gpui-pre-wgpu 0.3.12 drops the surface in unconfigure_surface(), not
     # merely its swapchain. A recycled ANativeWindow address is no longer a
     # live attachment. Let replace_surface reuse the pipelines and glyph atlas.
@@ -355,6 +412,7 @@ patch('gpui-pre', '0.3.12', {'src/style.rs': grid_template, 'src/styled.rs': gri
                              'src/elements/text.rs': text_reflow})
 patch('gpui-pre-wgpu', '0.3.12', {'src/cosmic_text_system.rs': file_fonts})
 patch('gpui-mobile', '0.1.0', {'src/android/platform.rs': android_fonts,
+                               'src/android/host.rs': android_host_scale,
                                'src/android/window.rs': resume_window})
 if target == 'x86_64-linux-android':
     patch('wgpu-hal', '30.0.2', {'src/vulkan/semaphore_list.rs': goldfish})

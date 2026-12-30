@@ -253,6 +253,13 @@ impl Platform {
             Ok(())
         });
     }
+    pub fn bar_icons(&self, light_background: bool) {
+        let _ = self.access(|env, activity| {
+            env.call_method(activity, jni_str!("barIcons"), jni_sig!("(Z)V"),
+                &[JValue::Bool(light_background)])?;
+            Ok(())
+        });
+    }
     pub fn preferences(&self) -> String {
         self.access(|env, activity| {
             let value = env

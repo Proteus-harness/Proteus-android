@@ -36,6 +36,10 @@ impl Drop for Chat {
 }
 
 impl Chat {
+    pub(super) fn selected_title(&self) -> &str {
+        self.thread.selected_title(self.active.as_deref(), self.ready, &self.sessions)
+    }
+
     fn replace_session_catalog(&mut self, chats: Vec<crate::wire::Chat>, folders: bool, summaries: bool) {
         self.watch_summaries = summaries;
         self.session_summary_hint.clear();
@@ -540,7 +544,11 @@ impl Chat {
                             return true;
                         }
                         let (state, failure, retry_now) = watch.1.take();
-                        if let Some(state) = state {
+                        if let Some(mut state) = state {
+                            // A blank legacy frame must not erase its own catalog fallback.
+                            if state.title.trim().is_empty() && chat.active.as_deref() == Some(state.chat.as_str()) {
+                                state.title = chat.selected_title().to_owned();
+                            }
                             let previous = chat.ready.then_some(&chat.thread.tail);
                             if chat.session_summary_hint.apply(&mut chat.sessions, &state, previous) {
                                 chat.session_search.get_mut().invalidate();
@@ -699,6 +707,7 @@ impl Chat {
         }
     }
     fn note_manual_history_intent(&mut self) {
+        self.thread.begin_reading();
         self.pager.scrolled();
         self.scroll_revision.set(self.scroll_revision.get().wrapping_add(1));
         self.list.pause_following_tail();
@@ -935,7 +944,11 @@ impl Chat {
                             if added == 0 {
                                 chat.refresh_empty_history_page(manual_history);
                             } else {
+                                let following = !manual_history && chat.list.is_following_tail();
                                 chat.refresh_prepended_rows(anchor, added);
+                                if following {
+                                    chat.jump_latest();
+                                }
                             }
                         } else {
                             chat.pager.failed = Some(cursor);

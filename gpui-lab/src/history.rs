@@ -109,6 +109,7 @@ pub struct Pager {
     pub failed: Option<HistoryCursor>,
     pub stale: bool,
     burst: u8,
+    wait_for_scroll: bool,
     burst_view: Option<HistoryCursor>,
     ignore_loading: bool,
     queued_manual: Option<HistoryCursor>,
@@ -116,9 +117,16 @@ pub struct Pager {
 }
 impl Pager {
     pub fn scrolled(&mut self) {
+        self.wait_for_scroll = false;
         self.burst = 0;
     }
     pub fn automatic(&self, cursor: HistoryCursor) -> bool {
+        !self.wait_for_scroll && self.can_fill(cursor)
+    }
+    // After a jump, don't immediately read the archive again in overdraw.
+    // An entirely visible page is different: there is no way to scroll it.
+    // It gets one ordinary bounded burst, never a new budget per layout.
+    pub(crate) fn can_fill(&self, cursor: HistoryCursor) -> bool {
         self.loading.is_none()
             && self.failed != Some(cursor)
             && (self.burst < AUTO_PAGE_BURST || self.replaced_view(cursor))
@@ -181,9 +189,8 @@ impl Pager {
         // Keep owning the existing RPC until it finishes, even if a new
         // scroll addresses the same cursor. Its old view cannot refill us.
         self.ignore_loading = self.loading.is_some();
-        self.burst = AUTO_PAGE_BURST;
-        // Unlike an exhausted per-view burst, a jump to live remains
-        // deliberate even if a later snapshot replaces the history view.
+        self.wait_for_scroll = true;
+        self.burst = 0;
         self.burst_view = None;
     }
     pub fn begin(&mut self, cursor: HistoryCursor) {
@@ -191,6 +198,7 @@ impl Pager {
         self.ignore_loading = false;
         self.manual_loading = false;
         self.loading = Some(cursor);
+        self.wait_for_scroll = false;
         self.stale = false;
         self.failed = None;
         if self.replaced_view(cursor) {
@@ -387,6 +395,29 @@ mod tests {
         assert!(!pager.automatic(newer_view));
         pager.scrolled();
         assert!(pager.automatic(newer_view));
+    }
+
+    #[test]
+    fn collapsed_tail_after_send_fills_once_without_a_gesture() {
+        let mut pager = Pager::default();
+        let mut at = cursor(500);
+        pager.begin(at);
+        pager.stay_live();
+        assert!(!pager.can_fill(at), "retired request still owns the slot");
+        assert!(!pager.finish(at, Some(at)));
+        assert!(!pager.automatic(at), "overdraw alone must not undo a jump");
+        for _ in 0..AUTO_PAGE_BURST {
+            assert!(pager.can_fill(at));
+            pager.begin(at);
+            assert!(pager.finish(at, Some(at)));
+            at.before -= 100;
+        }
+        assert!(!pager.can_fill(at));
+        pager.scrolled();
+        assert!(pager.automatic(at));
+        pager.failed = Some(at);
+        pager.stay_live();
+        assert!(!pager.can_fill(at));
     }
 
     #[test]

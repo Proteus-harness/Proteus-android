@@ -10,18 +10,18 @@ pub(super) fn face(chat: &Chat, scale: f32) -> Div {
         && let Some(left) = q.and_then(quota::left)
     {
         let color = if left <= 10. {
-            RED
+            theme().danger
         } else if left <= 25. {
-            0xeab96a
+            theme().warning
         } else {
-            QUIET
+            theme().quiet
         };
         return metric::ring(left as f32 / 100., scale, color, chat.look.indicators.quota);
     }
     let color = match notice {
-        Some(Notice::Exhausted) => RED,
-        Some(Notice::Unavailable) => 0xeab96a,
-        None => QUIET,
+        Some(Notice::Exhausted) => theme().danger,
+        Some(Notice::Unavailable) => theme().warning,
+        None => theme().quiet,
     };
     div().child(icon("gauge", 16. * scale, color))
 }
@@ -82,8 +82,8 @@ pub(super) fn popup(chat: &Chat) -> Div {
         }
         if let Some(status) = quota::notice(b) {
             let (label, color) = match status {
-                Notice::Exhausted => ("Лимит исчерпан", RED),
-                Notice::Unavailable => ("Использование недоступно", 0xeab96a),
+                Notice::Exhausted => ("Лимит исчерпан", theme().danger),
+                Notice::Unavailable => ("Использование недоступно", theme().warning),
             };
             section = section.child(metric::note().text_color(rgb(color)).child(label));
         } else if b.windows.is_empty() {
@@ -95,7 +95,7 @@ pub(super) fn popup(chat: &Chat) -> Div {
                 div()
                     .h(px(6.))
                     .w_full()
-                    .bg(rgb(TRACK))
+                    .bg(rgb(theme().track))
                     .rounded_full()
                     .child(
                         div()
@@ -103,7 +103,7 @@ pub(super) fn popup(chat: &Chat) -> Div {
                             .w(relative(fraction))
                             .rounded_full()
                             // Graphite progress.bar.background and slider.background match.
-                            .bg(rgb(SLIDER)),
+                            .bg(rgb(theme().slider)),
                     ),
             );
             if let Some(a) = &w.amount {

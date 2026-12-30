@@ -4,7 +4,7 @@ mod components;
 mod composer;
 mod fades;
 mod link;
-mod motion;
+pub(crate) mod motion;
 mod panels;
 mod settings;
 mod transcript;
@@ -174,6 +174,9 @@ pub struct Chat {
 impl Chat {
     pub fn new(os: Arc<Platform>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let look = Appearance::load(&os.preferences());
+        crate::host::set_ui_scale_percent(look.ui_percent);
+        crate::palette::select(&look.theme);
+        os.bar_icons(!theme().dark);
         cx.set_global(look.motion);
         let mut chat = Self::view(os, look, window, cx);
         let changes = crate::platform::background_changes();
@@ -199,17 +202,15 @@ impl Chat {
         let chat = cx.weak_entity();
         let scroll_revision = Rc::new(Cell::new(0u64));
         let gestures = scroll_revision.clone();
-        list.set_scroll_handler(move |event, w, cx| {
+        list.set_scroll_handler(move |_, w, cx| {
             let revision = gestures.get().wrapping_add(1);
             gestures.set(revision);
-            if event.visible_range.start <= 3 {
-                let chat = chat.clone();
-                w.defer(cx, move |w, cx| {
-                    let _ = chat.update(cx, |chat, cx| {
-                        chat.preload_after_scroll(revision, w, cx);
-                    });
+            let chat = chat.clone();
+            w.defer(cx, move |w, cx| {
+                let _ = chat.update(cx, |chat, cx| {
+                    chat.preload_after_scroll(revision, w, cx);
                 });
-            }
+            });
         });
         // The IME/search handlers reset the same scroll offset as the virtual list.
         let session_viewport = UniformListScrollHandle::new();
@@ -304,6 +305,8 @@ impl Chat {
         };
         cx.observe_window_activation(window, |chat, w, cx| {
             let active = w.is_window_active();
+            // List/header titles tick even when the selected chat is idle.
+            if !active { motion::pause(cx); } else { cx.notify(); }
             if let Some(activity) = &chat.thinking {
                 activity.update(cx, |activity, cx| activity.window_activation_changed(active, cx));
             }
@@ -434,14 +437,14 @@ impl Chat {
         let header = row().flex_1().min_w_0();
         if self.show_search && self.panel == Some(panel) {
             return header.child(div().flex_1().min_w_0().rounded(self.corners() * 0.5)
-                .bg(rgb(INPUT)).child(self.field(w, cx)));
+                .bg(rgb(theme().input)).child(self.field(w, cx)));
         }
         header
             .child(div().flex_1().font_weight(FontWeight::SEMIBOLD)
                 .when(sessions, |d| d.text_size(px(18.))).child(title))
             .when(sessions, |d| d.child(
                 self.sheet_control(button("new-session", "Новый чат"))
-                    .child(icon("plus", 18., INK))
+                    .child(icon("plus", 18., theme().ink))
                     .on_click(cx.listener(|chat, _, w, cx| {
                         if chat.panel == Some(Panel::Sessions) && !chat.show_search {
                             chat.new_panel(w, cx);
@@ -449,7 +452,7 @@ impl Chat {
                     })),
             ))
             .child(self.sheet_control(button("filter", if sessions { "Поиск чатов" } else { "Поиск модели" }))
-                .child(icon("search", if sessions { 18. } else { 16. }, QUIET))
+                .child(icon("search", if sessions { 18. } else { 16. }, theme().quiet))
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search {
                         // Search takes over the IME, not the draft's marked range.
@@ -479,13 +482,13 @@ impl Chat {
             .flex_none()
             .px(px(4.))
             .gap(px(3.))
-            .bg(rgb(RAIL));
+            .bg(rgb(theme().rail));
         if self.selected.is_some() {
             return header
-                .bg(rgb(SURFACE))
+                .bg(rgb(theme().surface))
                 .child(
                     button("cancel-select", "Снять выделение")
-                        .child(icon("x", 21., INK))
+                        .child(icon("x", 21., theme().ink))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.selected = None;
                             cx.notify();
@@ -505,7 +508,7 @@ impl Chat {
                 .child(div().flex_1())
                 .child(
                     button("copy-select", "Копировать")
-                        .child(icon("copy", 17., BLUE))
+                        .child(icon("copy", 17., theme().link))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(s) = this.selected.take() {
                                 this.copy(s.text[s.range].to_owned(), s.target, false, cx);
@@ -515,7 +518,7 @@ impl Chat {
                 .into_any_element();
         }
         let connected = self.link.is_some();
-        let title = self.thread.tail.title.as_str();
+        let title = self.selected_title();
         let title = if self.demo {
             "Пример чата"
         } else if title.is_empty() {
@@ -538,7 +541,7 @@ impl Chat {
                 "messages-square"
             },
             19.,
-            INK,
+            theme().ink,
         ))
         .when(self.demo, |d| {
             d.on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx)))
@@ -559,11 +562,10 @@ impl Chat {
                     .truncate()
                     .text_size(px(15.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(title.to_owned()),
+                    .child(transcript::activity_title(
+                        title.to_owned().into(), self.ready && self.thread.busy(),
+                    )),
             )
-            .when(self.thread.busy(), |d| {
-                d.child(div().size(px(6.)).bg(rgb(GREEN)).rounded_full())
-            })
             .on_click(cx.listener(move |chat, _, _, cx| {
                 chat.jump_from_rendered_visit(visit, cx);
             }));
@@ -577,13 +579,13 @@ impl Chat {
             .when(connected && self.panel != Some(Panel::Sessions), |r| {
                 r.child(
                     button("new", "Новый чат")
-                        .child(icon("plus", 18., INK))
+                        .child(icon("plus", 18., theme().ink))
                         .on_click(cx.listener(|chat, _, w, cx| chat.new_panel(w, cx))),
                 )
             })
             .child(
                 button("appearance", "Настройки")
-                    .child(icon("settings", 18., QUIET))
+                    .child(icon("settings", 18., theme().quiet))
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Appearance, w, cx))),
             )
             .into_any_element()
@@ -604,7 +606,7 @@ impl Chat {
             return screen
                 .child(
                     action("show-list", "Открыть сессии")
-                        .bg(rgb(FIELD))
+                        .bg(rgb(theme().field))
                         .on_click(cx.listener(|chat, _, w, cx| chat.show_sessions(w, cx))),
                 )
                 .into_any_element();
@@ -619,13 +621,13 @@ impl Chat {
         }
         screen.id("connect-scroll").overflow_y_scroll().justify_start().child(col().flex_none().my_auto().py(px(12.)).w_full().max_w(px(430.)).gap(px(14.))
             .child(div().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child("Подключить компьютер"))
-            .child(div().text_color(rgb(QUIET)).child("В Proteus Desktop включите доступ в «Настройки → Телефон»."))
+            .child(div().text_color(rgb(theme().quiet)).child("В Proteus Desktop включите доступ в «Настройки → Телефон»."))
             .child(primary("paste-link","Вставить код").on_click(cx.listener(|chat,_,w,cx|{
                 let text=cx.read_from_clipboard().and_then(|item|item.text()).unwrap_or_default();chat.pair(zeroize::Zeroizing::new(text),w,cx);
             })))
-            .child(action("qr","QR из файла").bg(rgb(FIELD)).on_click(cx.listener(|chat,_,w,cx|chat.pick(52,w,cx))))
-            .child(action("scan","Сканировать QR").bg(rgb(FIELD)).on_click(cx.listener(|chat,_,w,cx|chat.pick(53,w,cx))))
-            .child(action("example","Пример чата").text_color(rgb(QUIET)).on_click(cx.listener(|chat,_,w,cx|chat.preview(w,cx))))).into_any_element()
+            .child(action("qr","QR из файла").bg(rgb(theme().field)).on_click(cx.listener(|chat,_,w,cx|chat.pick(52,w,cx))))
+            .child(action("scan","Сканировать QR").bg(rgb(theme().field)).on_click(cx.listener(|chat,_,w,cx|chat.pick(53,w,cx))))
+            .child(action("example","Пример чата").text_color(rgb(theme().quiet)).on_click(cx.listener(|chat,_,w,cx|chat.preview(w,cx))))).into_any_element()
     }
     fn preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.picking || self.connecting {
@@ -708,8 +710,8 @@ impl Render for Chat {
             .relative()
             .track_focus(&self.root)
             .size_full()
-            .bg(rgb(RAIL))
-            .text_color(rgb(INK))
+            .bg(rgb(theme().rail))
+            .text_color(rgb(theme().ink))
             .text_size(px(16.))
             .line_height(px(24.))
             .pl(safe.left)
@@ -746,7 +748,7 @@ impl Render for Chat {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_hidden()
-                                .bg(rgb(BG))
+                                .bg(rgb(theme().bg))
                                 .rounded_t(self.corners())
                                 .pb(bottom + px(9.))
                                 .when_some(self.notice, |d, n| d.child(self.banner(n, false, cx)))
@@ -798,7 +800,7 @@ impl Render for Chat {
             .when_some(panel, |root, frame| {
                 if frame.value == Panel::Appearance {
                     let width = w.viewport_size().width - safe.left - safe.right;
-                    let page = self.settings(width, w.rem_size(), cx).bg(rgb(RAIL)).occlude();
+                    let page = self.settings(width, w.rem_size(), cx).bg(rgb(theme().rail)).occlude();
                     root.child(
                         col()
                             .absolute()
@@ -822,11 +824,11 @@ impl Chat {
             .id(if uncertain { "uncertain" } else { "notice" })
             .px(px(12.))
             .flex_none()
-            .bg(rgb(SURFACE))
-            .child(small().flex_1().text_color(rgb(INK)).child(text))
+            .bg(rgb(theme().surface))
+            .child(small().flex_1().text_color(rgb(theme().ink)).child(text))
             .child(
                 button("hide", "Закрыть")
-                    .child(icon("x", 16., DIM))
+                    .child(icon("x", 16., theme().dim))
                     .on_click(cx.listener(move |chat, _, _, cx| {
                         if uncertain {
                             chat.unconfirmed = false;

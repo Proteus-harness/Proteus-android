@@ -21,7 +21,7 @@ fn key(id: &str, block: usize) -> usize {
 }
 #[path = "activity.rs"]
 mod activity;
-pub(super) use activity::Activity;
+pub(super) use activity::{Activity, title as activity_title};
 
 fn replace_virtual_rows(
     thread: &Thread, items: &mut Vec<Row>, stable: usize, had_activity: bool, compact_tools: bool,
@@ -622,16 +622,21 @@ impl Chat {
         if self.scroll_revision.get() == revision {
             // A real gesture can still page near the edge even when passive
             // overdraw and the background worker have stopped.
+            if !self.list.is_following_tail() {
+                self.thread.begin_reading();
+            }
             self.pager.scrolled();
-            self.preload(w, cx);
+            self.preload(false, w, cx);
         }
     }
 
-    pub(super) fn preload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn preload(&mut self, fits: bool, w: &mut Window, cx: &mut Context<Self>) {
         if !self.ready || self.panel.is_some() || self.selected.is_some() {
             return;
         }
-        let Some(cursor) = self.thread.previous().filter(|c| self.pager.automatic(*c)) else {
+        let Some(cursor) = self.thread.previous().filter(|&c| {
+            if fits { self.pager.can_fill(c) } else { self.pager.automatic(c) }
+        }) else {
             return;
         };
         let at = self.list.logical_scroll_top();
@@ -958,30 +963,7 @@ impl Chat {
     pub(super) fn transcript(&self, jump_frame: Option<Frame<()>>, cx: &Context<Self>) -> AnyElement {
         let transcript = list(
             self.list.clone(),
-            cx.processor(|chat, i, w, cx| {
-                // The leading overdraw also mounts Earlier on a short initial
-                // viewport and after a page of hidden/collapsed rows. No
-                // gesture is required when the list cannot yet scroll.
-                if i == 0
-                    && chat.ready
-                    && chat.panel.is_none()
-                    && chat.selected.is_none()
-                    && let Some(cursor) =
-                        chat.thread.prefetch_cursor().filter(|c| chat.pager.automatic(*c))
-                {
-                    let view = cx.weak_entity();
-                    w.defer(cx, move |w, cx| {
-                        let _ = view.update(cx, |chat, cx| {
-                            // A live slide can grow the archive without
-                            // changing its oldest cursor between these calls.
-                            if chat.thread.prefetch_cursor() == Some(cursor) {
-                                chat.preload(w, cx);
-                            }
-                        });
-                    });
-                }
-                chat.render_row(i, cx)
-            }),
+            cx.processor(|chat, i, _, cx| chat.render_row(i, cx)),
         )
         .flex_1()
         .min_h_0()
@@ -992,6 +974,9 @@ impl Chat {
         let view = cx.weak_entity();
         let shown = self.show_jump;
         let visit = self.visit;
+        let fill = self.thread.prefetch_cursor().filter(|&c| {
+            self.ready && self.panel.is_none() && self.selected.is_none() && self.pager.can_fill(c)
+        });
         col()
             .relative()
             .flex_1()
@@ -1006,11 +991,22 @@ impl Chat {
                         list.bounds_for_item(last)
                             .is_none_or(|b| b.bottom() > viewport.bottom() + px(1.))
                     });
-                if below != shown {
+                // A page of 100 wire records may be only one folded chain.
+                // Measure the actual viewport, not the number of rendered or
+                // speculative rows. Recheck the watch after the layout pass.
+                let top = list.logical_scroll_top();
+                let fits = !below && top.item_ix == 0 && top.offset_in_item <= px(1.);
+                let fill = fill.filter(|_| viewport.size.height > px(0.)
+                    && top.item_ix <= 3 && top.offset_in_item < px(220.));
+                if below != shown || fill.is_some() {
                     let view = view.clone();
-                    w.defer(cx, move |_, cx| {
+                    w.defer(cx, move |w, cx| {
                         let _ = view.update(cx, |chat, cx| {
+                            if chat.visit != visit { return; }
                             chat.observe_jump(visit, below, cx);
+                            if fill.is_some() && chat.thread.prefetch_cursor() == fill {
+                                chat.preload(fits, w, cx);
+                            }
                         });
                     });
                 }
@@ -1021,7 +1017,7 @@ impl Chat {
                         row()
                             .size(px(32.))
                             .rounded_full()
-                            .bg(rgb(FIELD))
+                            .bg(rgb(theme().field))
                             .justify_center()
                             .child(motion::jump_icon(self, frame)),
                     )
@@ -1081,7 +1077,7 @@ impl Chat {
                         };
                         top = top.child(
                             action("older", label)
-                                .bg(rgb(SURFACE))
+                                .bg(rgb(theme().surface))
                                 .rounded(self.corners() * 0.5)
                                 .text_size(px(14.))
                                 .when(!loading, |d| {
@@ -1120,7 +1116,7 @@ impl Chat {
                                 };
                                 if !text.is_empty() {
                                     user = user.child(shared::user_surface(
-                                        ("bubble", k).into(), rgb(FIELD).into(), rgb(INK).into(), self.corners(),
+                                        ("bubble", k).into(), rgb(theme().field).into(), rgb(theme().ink).into(), self.corners(),
                                     ).child(self.selectable(k, text, vec![], cx)));
                                 }
                                 if let Some((label, _)) = queue {
@@ -1139,7 +1135,7 @@ impl Chat {
                                 };
                                 body.child(text.when(m.outside_context, |text| {
                                     text.relative().opacity(shared::OUTSIDE_CONTEXT_OPACITY)
-                                        .child(div().absolute().top_1().right(px(-13.)).child(icon("archive", 12., QUIET)))
+                                        .child(div().absolute().top_1().right(px(-13.)).child(icon("archive", 12., theme().quiet)))
                                 }))
                             }
                         };
@@ -1163,9 +1159,9 @@ impl Chat {
                         .when(copyable, |d| d.ml(px(-10.)).child(
                             self.copy_button(("copy", k), "Скопировать текст ответа")
                                 .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                                    icon("check", 16., GREEN)
+                                    icon("check", 16., theme().success)
                                 } else {
-                                    icon("copy", 16., DIM)
+                                    icon("copy", 16., theme().dim)
                                 })
                                 .on_click(cx.listener(move |chat, _, _, cx| {
                                     chat.copy_visible_answer(visit, end, &id, cx);
@@ -1196,7 +1192,7 @@ impl Chat {
         let enabled = !self.pending && !self.picking && self.ready && self.link.is_some();
         let action = |key: &'static str, name: &'static str, glyph: &'static str, op: QueueOp, available: bool| {
             self.copy_button((key, k), name).min_w(px(self.look.rows().picker))
-                .child(icon(glyph, 15., DIM))
+                .child(icon(glyph, 15., theme().dim))
                 .when(!enabled || !available, |b| b.opacity(0.42))
                 .when(enabled && available, |b| b.on_click(cx.listener(move |chat, _, w, cx| {
                     cx.stop_propagation();
@@ -1233,9 +1229,9 @@ impl Chat {
                 footer.child(
                     self.copy_button(("copy-user", k), "Копировать сообщение")
                         .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                            icon("check", 16., GREEN)
+                            icon("check", 16., theme().success)
                         } else {
-                            icon("copy", 16., DIM)
+                            icon("copy", 16., theme().dim)
                         })
                         .on_click(cx.listener(move |chat, _, _, cx| {
                             if chat.visit == visit && chat.panel.is_none()
@@ -1298,18 +1294,18 @@ impl Chat {
         row().id(id).aria_label(title).w_full().min_w_0().flex_none()
             .min_h(px(self.look.rows().disclosure))
             .gap_2().text_sm().line_height(px(crate::control_metrics::CAPTION_LINE))
-            .text_color(rgb(DIM)).active(|d| d.text_color(rgb(INK)))
+            .text_color(rgb(theme().dim)).active(|d| d.text_color(rgb(theme().ink)))
     }
 
     fn summary_row(&self, index: usize, m: &Message, grouped: bool, cx: &Context<Self>) -> Div {
         let k = key(&m.id, 0);
         let active = m.streaming && self.thread.busy() && self.ready;
         let glyph = if active {
-            motion::spinner(12., QUIET).into_any_element()
+            motion::spinner(12., theme().quiet).into_any_element()
         } else {
-            icon("brain", 12., QUIET).into_any_element()
+            icon("brain", 12., theme().quiet).into_any_element()
         };
-        let wrap = col().w_full().min_w_0().text_color(rgb(DIM))
+        let wrap = col().w_full().min_w_0().text_color(rgb(theme().dim))
             .when(grouped, |d| d.pl_4())
             .when(m.outside_context, |d| d.opacity(shared::OUTSIDE_CONTEXT_OPACITY));
         if let Some(label) = crate::transcript_actions::summary(&m.text, m.streaming) {
@@ -1317,7 +1313,7 @@ impl Chat {
                 .text_sm().line_height(px(crate::control_metrics::CAPTION_LINE))
                 .child(row().flex_none().h_5().child(glyph))
                 .child(self.selectable(k, label, vec![], cx).min_w_0().flex_1())
-                .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET))));
+                .when(m.outside_context, |d| d.child(icon("archive", 13., theme().quiet))));
         }
         let open = self.thread.open.contains(&m.id);
         let progress = self.disclosures.progress(&m.id, open, Instant::now());
@@ -1326,7 +1322,7 @@ impl Chat {
         let label = SharedString::new_static("Рассуждения");
         let header = self.tool_line(("reasoning", k), label.clone())
             .child(glyph).child(label)
-            .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)))
+            .when(m.outside_context, |d| d.child(icon("archive", 13., theme().quiet)))
             .child(motion::chevron(("summary-chevron", k), open, 14., cx))
             .on_click(cx.listener(move |chat, _, _, cx| {
                 chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx);
@@ -1357,7 +1353,7 @@ impl Chat {
                 .children(activity.header.take())
                 .child(div().min_w_0().truncate().child(shared::tool_count(members.calls(), members.summaries)))
                 .when(!open && status.has_excluded(), |header| {
-                    header.child(icon("archive", 13., QUIET))
+                    header.child(icon("archive", 13., theme().quiet))
                         .when(status.all_excluded(), |h| h.opacity(shared::OUTSIDE_CONTEXT_OPACITY))
                 })
                 .children(activity.clock.take())
@@ -1397,8 +1393,8 @@ impl Chat {
                     .when(compact.is_some(), |d| d.pl_4())
                     .child(status_glyph(glyph, color))
                     .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label))
-                    .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)).opacity(shared::OUTSIDE_CONTEXT_OPACITY))
-                    .child(icon("chevron-right", 14., DIM))
+                    .when(m.outside_context, |d| d.child(icon("archive", 13., theme().quiet)).opacity(shared::OUTSIDE_CONTEXT_OPACITY))
+                    .child(icon("chevron-right", 14., theme().dim))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.visit == visit { chat.show_child(handle.clone(), w, cx); }
                     }));
@@ -1421,15 +1417,15 @@ impl Chat {
                 .child(status_glyph(glyph, color))
                 .child(activity.name(&m.id, name))
                 .when_some(layout.and_then(|l| l.patch), |d, (a, b)| {
-                    d.child(small().text_color(rgb(GREEN)).child(format!("+{a}")))
-                        .child(small().text_color(rgb(RED)).child(format!("−{b}")))
+                    d.child(small().text_color(rgb(theme().success)).child(format!("+{a}")))
+                        .child(small().text_color(rgb(theme().danger)).child(format!("−{b}")))
                 })
-                .when(m.outside_context, |d| d.child(icon("archive", 13., QUIET)))
+                .when(m.outside_context, |d| d.child(icon("archive", 13., theme().quiet)))
                 // A plain status row has no action or owned callback ID.
                 .when_some(expandable.then(|| m.id.clone()), |d, id| {
                     d.child(motion::chevron("tool-chevron", expanded, 13., cx))
                         // Static and in-line: no extra height or frame loop while queued.
-                        .when(pending, |d| d.child(icon("loader-circle", 11., QUIET)))
+                        .when(pending, |d| d.child(icon("loader-circle", 11., theme().quiet)))
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             if chat.toggle_tool(ToolDisclosure::Row(&id), visit, index, cx)
                                 && let Some(watch) = watch
@@ -1484,9 +1480,9 @@ impl Chat {
         cx: &Context<Self>,
     ) -> Div {
         let k = key(&message.id, usize::from(!subject));
-        let surface = col().w_full().min_w_0().mb(px(6.)).rounded(self.corners()).bg(rgb(SURFACE))
+        let surface = col().w_full().min_w_0().mb(px(6.)).rounded(self.corners()).bg(rgb(theme().surface))
             .when(!subject && matches!(message.tool_status.as_deref(), Some("failed" | "denied")), |d| {
-                d.border_1().border_color(Hsla::from(rgb(RED)).opacity(0.5))
+                d.border_1().border_color(Hsla::from(rgb(theme().danger)).opacity(0.5))
             });
         let command = |text: SharedString, preview| {
             let styles = syntax.map(|parser| parser.spans(&text, preview))
@@ -1526,7 +1522,7 @@ impl Chat {
                     .relative()
                     .max_h(px(tool_preview::PREVIEW_ROWS as f32 * 19. + 12.))
                     .overflow_hidden()
-                    .child(fades::bottom(rgb(SURFACE).into(), rems(3.5)).max_h(relative(1.)))
+                    .child(fades::bottom(rgb(theme().surface).into(), rems(3.5)).max_h(relative(1.)))
             },
             || block(source.expanded(), false),
         );
@@ -1545,7 +1541,7 @@ impl Chat {
                             .min_w_0()
                             .gap_1()
                             .px_2()
-                            .text_color(rgb(QUIET))
+                            .text_color(rgb(theme().quiet))
                             .text_size(px(13.))
                             .child(motion::chevron("more-chevron", open, 13., cx))
                             .child(div().min_w_0().child(label))
@@ -1564,9 +1560,9 @@ impl Chat {
                     .child(
                         self.copy_button(("copy-block", k), "Скопировать весь полученный блок")
                             .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                                icon("check", 16., GREEN)
+                                icon("check", 16., theme().success)
                             } else {
-                                icon("copy", 15., DIM)
+                                icon("copy", 15., theme().dim)
                             })
                             .on_click(cx.listener(move |chat, _, _, cx| {
                                 if chat.visit == visit {
@@ -1625,9 +1621,9 @@ impl Chat {
             .min_w_0()
             .when(quote, |d| {
                 d.border_l_2()
-                    .border_color(rgb(DIM))
+                    .border_color(rgb(theme().dim))
                     .pl(px(10.))
-                    .text_color(rgb(QUIET))
+                    .text_color(rgb(theme().quiet))
             })
             .when(depth > 0, |d| {
                 d.pl(px(5. + depth.saturating_sub(1).min(4) as f32 * 14.))
@@ -1636,7 +1632,7 @@ impl Chat {
                         div()
                             .flex_none()
                             .min_w(px(17.))
-                            .text_color(rgb(QUIET))
+                            .text_color(rgb(theme().quiet))
                             .child(SharedString::from(prefix)),
                     )
             })
@@ -1699,14 +1695,14 @@ impl Chat {
                             (
                                 r.clone(),
                                 HighlightStyle {
-                                    color: s.link.then(|| rgb(BLUE).into()),
+                                    color: s.link.then(|| rgb(theme().link).into()),
                                     font_weight: s.bold.then_some(FontWeight::SEMIBOLD),
                                     font_style: s.italic.then_some(FontStyle::Italic),
                                     strikethrough: s.strike.then(|| StrikethroughStyle {
                                         thickness: px(1.),
                                         color: None,
                                     }),
-                                    background_color: s.code.then(|| rgb(EDGE).into()),
+                                    background_color: s.code.then(|| rgb(theme().edge).into()),
                                     ..Default::default()
                                 },
                             )
@@ -1729,15 +1725,15 @@ impl Chat {
                             .overflow_hidden()
                             .rounded(self.corners() * 0.5)
                             .border_1()
-                            .border_color(rgb(EDGE))
+                            .border_color(rgb(theme().edge))
                             .children(rows.iter().enumerate().map(|(n, cells)| {
                                 row()
                                     .w_full()
                                     .items_start()
                                     .when(n == 0, |d| {
-                                        d.bg(rgb(SURFACE)).font_weight(FontWeight::SEMIBOLD)
+                                        d.bg(rgb(theme().surface)).font_weight(FontWeight::SEMIBOLD)
                                     })
-                                    .when(n > 0, |d| d.border_t_1().border_color(rgb(EDGE)))
+                                    .when(n > 0, |d| d.border_t_1().border_color(rgb(theme().edge)))
                                     .children(cells.iter().enumerate().map(|(column, cell)| {
                                         let alignment = align.get(column);
                                         div()
@@ -1751,7 +1747,7 @@ impl Chat {
                             })),
                     )
                 }
-                Block::Rule(place) => (place, div().h(px(1.)).bg(rgb(EDGE))),
+                Block::Rule(place) => (place, div().h(px(1.)).bg(rgb(theme().edge))),
             };
             let item = place.depth > 0;
             let child = if item || place.quote {
@@ -1773,7 +1769,7 @@ impl Chat {
         // The copy button shares the rendered buffer until it is clicked.
         let clipboard = rendered.clone();
         col()
-            .bg(rgb(SURFACE))
+            .bg(rgb(theme().surface))
             .px(px(12.))
             .pb(px(10.))
             .mb(px(6.))
@@ -1785,9 +1781,9 @@ impl Chat {
                     .child(
                         self.copy_button(("copy-block", k), "Скопировать блок")
                             .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                                icon("check", 16., GREEN)
+                                icon("check", 16., theme().success)
                             } else {
-                                icon("copy", 15., DIM)
+                                icon("copy", 15., theme().dim)
                             })
                             .on_click(
                                 cx.listener(move |chat, _, _, cx| {
@@ -1937,9 +1933,9 @@ fn queued_preview(text: &str) -> std::borrow::Cow<'_, str> {
 
 fn status_glyph(glyph: &'static str, color: u32) -> AnyElement {
     if glyph == "loader-circle" {
-        motion::spinner(14., color).into_any_element()
+        motion::spinner(12., color).into_any_element()
     } else {
-        icon(glyph, 14., color).into_any_element()
+        icon(glyph, 12., color).into_any_element()
     }
 }
 /// Merge the selection background with the sorted, disjoint Markdown runs.
@@ -1952,7 +1948,7 @@ fn selection_highlights(
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut spans = spans.into_iter().peekable();
     let mark = |style| HighlightStyle {
-        background_color: Some(rgb(0x435683).into()),
+        background_color: Some(rgb(theme().selection).into()),
         ..style
     };
     if spans.peek().is_none() {
@@ -1997,11 +1993,11 @@ fn selection_highlights(
 
 fn status_icon(status: ToolStatus) -> (&'static str, u32) {
     match status {
-        ToolStatus::Failed => ("circle-x", RED),
-        ToolStatus::Interrupted => ("circle-stop", DIM),
-        ToolStatus::WaitingApproval => ("circle-alert", 0xe5b35d),
-        ToolStatus::Running => ("loader-circle", BLUE),
-        ToolStatus::Done => ("check", GREEN),
+        ToolStatus::Failed => ("circle-x", theme().danger),
+        ToolStatus::Interrupted => ("circle-stop", theme().dim),
+        ToolStatus::WaitingApproval => ("circle-alert", theme().warning),
+        ToolStatus::Running => ("loader-circle", theme().dim),
+        ToolStatus::Done => ("check", theme().success),
     }
 }
 
@@ -2017,15 +2013,15 @@ mod selection_highlight_tests {
             ..plain
         };
         let link = HighlightStyle {
-            color: Some(rgb(BLUE).into()),
+            color: Some(rgb(theme().link).into()),
             ..plain
         };
         let code = HighlightStyle {
-            background_color: Some(rgb(EDGE).into()),
+            background_color: Some(rgb(theme().edge).into()),
             ..plain
         };
         let selected = |style| HighlightStyle {
-            background_color: Some(rgb(0x435683).into()),
+            background_color: Some(rgb(theme().selection).into()),
             ..style
         };
         // Byte ranges over "абcd🦀efgh", splitting both styled and plain text.
@@ -2070,7 +2066,7 @@ mod selection_highlight_tests {
             vec![(
                 2..5,
                 HighlightStyle {
-                    background_color: Some(rgb(0x435683).into()),
+                    background_color: Some(rgb(theme().selection).into()),
                     ..Default::default()
                 }
             )],
@@ -2090,7 +2086,7 @@ mod selection_highlight_tests {
             1..9,
         );
         let selected = |style| HighlightStyle {
-            background_color: Some(rgb(0x435683).into()),
+            background_color: Some(rgb(theme().selection).into()),
             ..style
         };
         assert_eq!(runs, [
@@ -2109,7 +2105,7 @@ mod selection_highlight_tests {
             ..Default::default()
         };
         let marked = HighlightStyle {
-            background_color: Some(rgb(0x435683).into()),
+            background_color: Some(rgb(theme().selection).into()),
             ..Default::default()
         };
         assert_eq!(selection_highlights([(2..4, bold)], 5..7), [

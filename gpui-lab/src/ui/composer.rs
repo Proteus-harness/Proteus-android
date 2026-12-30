@@ -408,7 +408,7 @@ impl Chat {
             self.sync_editor();
             if !input.selection.is_empty() {
                 styled = styled.with_highlights([(input.selection.clone(), HighlightStyle {
-                    background_color: Some(Hsla::from(rgb(BLUE)).opacity(0.42)),
+                    background_color: Some(Hsla::from(rgb(theme().link)).opacity(0.42)),
                     ..Default::default()
                 })]);
             }
@@ -443,7 +443,7 @@ impl Chat {
                             if let Some(position) = layout.position_for_index(cursor) {
                                 w.paint_quad(fill(
                                     Bounds::new(position, size(px(1.6), layout.line_height())),
-                                    rgb(BLUE),
+                                    rgb(theme().link),
                                 ));
                             }
                         }
@@ -462,7 +462,7 @@ impl Chat {
             })
             .when(empty, |d| {
                 let alpha = if target == InputTarget::Chat { 0.65 } else { 1. };
-                d.text_color(Hsla::from(rgb(QUIET)).opacity(alpha))
+                d.text_color(Hsla::from(rgb(theme().quiet)).opacity(alpha))
             })
             .child(
                 div()
@@ -578,7 +578,7 @@ impl Chat {
             };
             Some(
                 action("request", caption)
-                    .text_color(rgb(BLUE))
+                    .text_color(rgb(theme().link))
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Request, w, cx)))
                     .into_any_element(),
             )
@@ -618,7 +618,7 @@ impl Chat {
             .gap_2()
             .child(
                 slot("attach", "Вложения и буфер обмена")
-                    .child(face().child(icon("plus", bar.icon, INK)))
+                    .child(face().child(icon("plus", bar.icon, theme().ink)))
                     .when(!self.demo, |d| {
                         d.on_click(cx.listener(move |chat, _, w, cx| {
                             if chat.visit == visit {
@@ -636,8 +636,8 @@ impl Chat {
                     slot("stop", "Остановить")
                         .child(
                             face()
-                                .bg(rgb(0x673a3a))
-                                .child(icon("square", bar.icon, RED)),
+                                .bg(rgb(theme().danger).opacity(0.22))
+                                .child(icon("square", bar.icon, theme().danger)),
                         )
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             // The visible Stop belongs to this run, not a queued successor.
@@ -653,11 +653,11 @@ impl Chat {
                     slot("send", if busy { "В очередь" } else { "Отправить" })
                         .child(
                             face()
-                                .bg(rgb(if ready { PRIMARY } else { EDGE }))
+                                .bg(rgb(if ready { theme().primary } else { theme().edge }))
                                 .child(icon(
                                     "arrow-up",
                                     bar.icon,
-                                    if ready { ON_PRIMARY } else { DIM },
+                                    if ready { theme().on_primary } else { theme().dim },
                                 )),
                         )
                         .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx))),
@@ -692,7 +692,7 @@ impl Chat {
                         .child(small().flex_1().truncate().child(file.name.clone()))
                         .child(
                             button("discard-file", "Убрать файл")
-                                .child(icon("x", 17., DIM))
+                                .child(icon("x", 17., theme().dim))
                                 .on_click(cx.listener(move |chat, _, _, cx| {
                                     chat.discard_attachment(visit, &rendered, cx);
                                 })),
@@ -703,7 +703,7 @@ impl Chat {
                 if self.demo {
                     body.child(
                         chat_field(div(), self.chat_size(), false)
-                            .text_color(Hsla::from(rgb(QUIET)).opacity(0.65))
+                            .text_color(Hsla::from(rgb(theme().quiet)).opacity(0.65))
                             .child("Сообщение для Proteus"),
                     )
                 } else if self.panel == Some(Panel::Request) || self.show_search {
@@ -717,8 +717,8 @@ impl Chat {
                 }
             })
             .child(controls);
-        let bg: Hsla = rgb(BG).into();
-        let field: Hsla = rgb(FIELD).into();
+        let bg: Hsla = rgb(theme().bg).into();
+        let field: Hsla = rgb(theme().field).into();
         col()
             .flex_none()
             .px(px(12.))
@@ -729,7 +729,7 @@ impl Chat {
                     .children(self.submissions.drafts().map(|(id, caption)| {
                         let label = SharedString::from(caption);
                         row().id(SharedString::from(id.to_string())).flex_none().min_h(px(36.)).gap_2()
-                            .child(small().text_color(rgb(BLUE)).child("Черновик"))
+                            .child(small().text_color(rgb(theme().link)).child("Черновик"))
                             .child(small().min_w_0().truncate().child(label))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.visit == visit && !chat.pending && !chat.picking {

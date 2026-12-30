@@ -3,19 +3,19 @@
 use std::{cell::OnceCell, ops::Range, sync::LazyLock};
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
-// The Android build emits a fixed Graphite palette. Resolve its
-// syntax color once per query rather than matching names on each capture.
+// Retain only the stable role. A palette switch repaints existing details
+// without discarding their cached parse or rebuilding the static Bash query.
 use crate::palette;
 
 type WideSpan = (Range<usize>, u32);
 
 // An admitted tool detail is at most 16 KiB. Keep its byte coordinates
-// and resolved color inline, not a machine-sized range and string pointer.
+// and syntax role inline, not a machine-sized range and string pointer.
 // The wide path retains exact offsets for any larger standalone text.
 struct CompactSpan {
     start: u16,
     end: u16,
-    color: u32,
+    role: u32,
 }
 
 enum Spans {
@@ -35,9 +35,12 @@ impl Cache {
                 Spans::Compact(spans) => (spans, &[]),
                 Spans::Wide(spans) => (&[], spans),
             };
+        let theme = palette::theme();
         compact.iter().map(|span| {
-            (usize::from(span.start)..usize::from(span.end), span.color)
-        }).chain(wide.iter().cloned())
+            (usize::from(span.start)..usize::from(span.end), span.role)
+        }).chain(wide.iter().cloned()).filter_map(move |(range, role)| {
+            theme.syntax[role as usize].map(|color| (range, color))
+        })
     }
 }
 
@@ -63,7 +66,7 @@ static QUERY: LazyLock<ShellQuery> = LazyLock::new(|| {
         .iter()
         .map(|&name| match name {
             "embedded" | "operator" => CaptureStyle::Ignore,
-            _ => CaptureStyle::Claim(palette::syntax_color(name)),
+            _ => CaptureStyle::Claim(palette::syntax_id(name)),
         })
         .collect();
 
@@ -89,15 +92,15 @@ fn parse(text: &str, preview: bool) -> Spans {
     // compact the arrays that account for the largest open details.
     if !preview && (1024..=usize::from(u16::MAX)).contains(&text.len()) {
         let mut spans = Vec::new();
-        captures::<true>(text, |range, color| spans.push(CompactSpan {
+        captures::<true>(text, |range, role| spans.push(CompactSpan {
             start: range.start as u16,
             end: range.end as u16,
-            color,
+            role,
         }));
         Spans::Compact(spans)
     } else {
         let mut spans = Vec::new();
-        captures::<false>(text, |range, color| spans.push((range, color)));
+        captures::<false>(text, |range, role| spans.push((range, role)));
         Spans::Wide(spans)
     }
 }
@@ -127,7 +130,7 @@ fn captures<const COMPACT: bool>(text: &str, mut emit: impl FnMut(Range<usize>, 
     let mut previous_end = 0;
     while let Some((matched, i)) = captures.next() {
         let capture = matched.captures[*i];
-        let CaptureStyle::Claim(color) = QUERY.styles[capture.index as usize] else {
+        let CaptureStyle::Claim(role) = QUERY.styles[capture.index as usize] else {
             continue;
         };
         let range = capture.node.byte_range();
@@ -140,8 +143,8 @@ fn captures<const COMPACT: bool>(text: &str, mut emit: impl FnMut(Range<usize>, 
             continue;
         }
         previous_end = range.end;
-        if let Some(color) = color {
-            emit(range, color);
+        if let Some(role) = role {
+            emit(range, role);
         }
     }
 }
@@ -170,11 +173,23 @@ mod tests {
             ("'привет'", "string"),
             ("# test", "comment"),
         ] {
-            if let Some(color) = palette::syntax_color(kind) {
+            if let Some(color) = palette::syntax_id(kind).and_then(|id| palette::theme().syntax[id as usize]) {
                 assert!(runs.contains(&(token, color)), "{runs:?}");
             }
         }
     }
+    #[test]
+    fn open_command_recolors_without_reparsing_on_theme_change() {
+        let cache = Cache::default();
+        let original = palette::theme();
+        let before = cache.spans("echo 'text' # comment", false).collect::<Vec<_>>();
+        palette::select("Proteus Light");
+        let after = cache.spans("", false).collect::<Vec<_>>();
+        palette::select(original.name);
+        assert_ne!(before, after);
+        assert_eq!(cache.spans("", false).collect::<Vec<_>>(), before);
+    }
+
     #[test]
     fn compact_and_wide_captures_project_the_same_visible_styles() {
         let text = "echo 'привет' # 🦀\n".repeat(100);

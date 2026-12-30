@@ -4,6 +4,9 @@ use crate::animation::{FAST, Frame, Layer, SLOW, Tween, ease_enter};
 use crate::appearance::Motion;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+#[path = "../../../branding/busy_indicator.rs"]
+pub(crate) mod busy_indicator;
+
 #[path = "indicator_tick.rs"]
 mod indicator_tick;
 pub(super) use indicator_tick::{Ticking, frame_time, pause, phase};
@@ -52,13 +55,13 @@ pub(super) fn reveal(id: impl Into<ElementId>, progress: Option<f32>, body: Div)
 }
 
 pub(super) fn chevron(id: impl Into<ElementId>, open: bool, size: f32, cx: &App) -> AnyElement {
-    rotate_caret(id, icon("chevron-right", size, DIM), open, FRAC_PI_2, cx)
+    rotate_caret(id, icon("chevron-right", size, theme().dim), open, FRAC_PI_2, cx)
 }
 
 pub(super) fn selector_caret(open: bool, cx: &App) -> AnyElement {
     rotate_caret(
         "selector-caret",
-        icon("chevron-down", crate::control_metrics::CARET, QUIET),
+        icon("chevron-down", crate::control_metrics::CARET, theme().quiet),
         open,
         std::f32::consts::PI,
         cx,
@@ -153,10 +156,17 @@ pub(super) fn spinner(size: f32, color: u32) -> Spinner {
     Spinner { size, color }
 }
 
+impl Spinner {
+    fn glyph(&self, phase: Option<f32>) -> Svg {
+        svg().data(busy_indicator::spinner_frame(phase))
+            .flex_shrink_0().size(px(self.size)).text_color(rgb(self.color))
+    }
+}
+
 impl RenderOnce for Spinner {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         if !moves(cx) || !window.is_window_active() || !window.is_visible() {
-            return icon("loader-circle", self.size, self.color).into_any_element();
+            return self.glyph(None).into_any_element();
         }
         window.with_global_id("spinner".into(), |id, window| {
             window.with_element_state(id, |view: Option<Entity<SpinnerView>>, _| {
@@ -172,10 +182,11 @@ struct SpinnerView(Spinner);
 
 impl Render for SpinnerView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let glyph = icon("loader-circle", self.0.size, self.0.color);
-        let Some(turn) = phase(w, cx) else { return glyph.into_any_element() };
+        let turn = phase(w, cx);
+        let glyph = self.0.glyph(turn);
+        if turn.is_none() { return glyph.into_any_element(); }
         Ticking {
-            child: glyph.with_transformation(Transformation::rotate(radians(turn * TAU))),
+            child: glyph,
             second: None,
         }.into_any_element()
     }
@@ -188,7 +199,7 @@ pub(super) fn jump_icon(chat: &Chat, frame: Frame<()>) -> AnyElement {
     let live = chat.ready && chat.document.is_none();
     let shown = chat.show_jump && chat.selected.is_none() && chat.panel.is_none();
     match jump::glyph(&chat.thread, live, shown, &chat.panel_layer, frame) {
-        Glyph::Arrow => icon("arrow-down", 16., INK).into_any_element(),
+        Glyph::Arrow => icon("arrow-down", 16., theme().ink).into_any_element(),
         Glyph::Still => dots(None).into_any_element(),
         Glyph::Wave => JumpWave.into_any_element(),
     }
@@ -198,7 +209,7 @@ fn dots(phase: Option<f32>) -> Div {
     row().size(px(16.)).justify_center().gap(px(2.)).children((0..3).map(|index| {
         let lift = jump::lift(phase, index);
         div().relative().top(px(-2. * lift)).size(px(3.)).rounded_full()
-            .bg(Hsla::from(rgb(QUIET)).opacity(0.65 + 0.35 * lift))
+            .bg(Hsla::from(rgb(theme().quiet)).opacity(0.65 + 0.35 * lift))
     }))
 }
 

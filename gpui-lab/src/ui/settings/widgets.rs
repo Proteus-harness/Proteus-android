@@ -35,7 +35,7 @@ impl Chat {
                 .flex_basis(px(148.))
                 .max_w_full()
                 .child(shared::package_heading(
-                    shared::package_icon(icon(glyph, metrics::PACKAGE_ICON, QUIET)),
+                    shared::package_icon(icon(glyph, metrics::PACKAGE_ICON, theme().quiet)),
                     div().flex_1().min_w_0().child(title),
                     None,
                 ));
@@ -45,8 +45,8 @@ impl Chat {
                     d.role(Role::Button)
                         .aria_label(title)
                         .rounded(self.control_radius())
-                        .active(|d| d.bg(rgb(HOVER)))
-                        .child(icon("chevron-right", metrics::CARET, DIM))
+                        .active(|d| d.bg(rgb(theme().hover)))
+                        .child(icon("chevron-right", metrics::CARET, theme().dim))
                         .on_click(cx.listener(move |chat, _, _, cx| {
                             if chat.settings_idle(Page::Tab(Tab::Widgets)) {
                                 chat.settings_page(Page::Widget(widget, None), cx);
@@ -71,7 +71,7 @@ impl Chat {
                 row().justify_center().size(px(metrics::FACE_HEIGHT))
                     .rounded(self.control_radius())
                     .when(placement.pinned, |d| d.bg(choice_fill()))
-                    .child(icon("pin", 14., if placement.pinned { BLUE } else { QUIET })),
+                    .child(icon("pin", 14., if placement.pinned { theme().link } else { theme().quiet })),
             )
             .on_click(cx.listener(move |chat, _, _, cx| {
                 if chat.settings_idle(Page::Tab(Tab::Widgets)) {

@@ -397,6 +397,21 @@ fn first_unlisted(answers: &[String], options: &[Choice]) -> Option<usize> {
 }
 
 impl Thread {
+    /// A List may race a watch, and a reconnect may retain the last transcript.
+    /// Only a ready watch for this selection outranks the current catalog.
+    pub(crate) fn selected_title<'a, T: AsRef<str>>(
+        &'a self, active: Option<&str>, ready: bool, cards: &'a [crate::session_catalog::SessionEntry<T>],
+    ) -> &'a str {
+        let Some(id) = active else { return "" };
+        if ready && self.tail.chat == id && !self.tail.title.trim().is_empty() {
+            return &self.tail.title;
+        }
+        cards.iter().find(|card| card.id.as_ref() == id)
+            .map(|card| card.title.as_ref())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_default()
+    }
+
     fn reserve_rows(&mut self, additional: usize) {
         if self.rows.capacity() - self.rows.len() < additional {
             // Allow several prepends to reuse the allocation without doubling
@@ -835,6 +850,15 @@ impl Thread {
     pub fn release_closed_tool_detail(&mut self, mut animating: impl FnMut(&str) -> bool) {
         self.queued_details.retain(|(_, id)| self.open.contains(id));
         self.details.retain(|id, _| self.open.contains(id) || animating(id));
+    }
+
+    /// A gesture can precede the first history response. Keep the old left
+    /// edge if the live window slides in the meantime. replace_and_measure
+    /// still requires the same watch, epoch and a verified overlapping ID.
+    pub(crate) fn begin_reading(&mut self) {
+        if self.previous().is_some() {
+            self.reading = true;
+        }
     }
 
     pub fn previous(&self) -> Option<HistoryCursor> {
@@ -2309,6 +2333,27 @@ mod tests {
     use super::*;
     use uuid::Uuid;
     #[test]
+    fn selected_title_never_borrows_another_watch_or_overwrites_a_live_rename() {
+        let cards = [crate::session_catalog::SessionEntry {
+            id: "b".to_owned(), title: "Из каталога".to_owned(), workspace: "Проект".to_owned(),
+            project: Uuid::from_u128(1), running: false, pending: 0,
+        }];
+        let mut thread = Thread::default();
+        thread.tail.chat = "a".into();
+        thread.tail.title = "Старый чат".into();
+        assert_eq!(thread.selected_title(Some("b"), true, &cards), "Из каталога");
+        assert_eq!(thread.selected_title(Some("c"), false, &cards), "");
+        assert_eq!(thread.selected_title(Some("a"), false, &cards), "");
+        assert_eq!(thread.selected_title(None, true, &cards), "");
+        thread.tail.chat = "b".into();
+        thread.tail.title = "Моё имя".into();
+        assert_eq!(thread.selected_title(Some("b"), false, &cards), "Из каталога");
+        assert_eq!(thread.selected_title(Some("b"), true, &cards), "Моё имя");
+        thread.tail.title.clear();
+        assert_eq!(thread.selected_title(Some("b"), true, &cards), "Из каталога");
+    }
+
+    #[test]
     fn wide_footer_difference_does_not_certify_any_row_equality() {
         let mut row = page(500).messages.remove(0);
         row.role = Role::Assistant;
@@ -3294,6 +3339,29 @@ mod tests {
         thread.replace(replaced);
         compare(&thread);
         assert!(!thread.has_answer(99));
+    }
+
+    #[test]
+    fn scroll_keeps_the_first_visible_row_while_the_page_is_in_flight() {
+        let mut t = Thread::default();
+        t.replace(page(101));
+        t.begin_reading();
+        t.replace(page(109));
+        assert_eq!(t.previous(), Some(cursor(101)));
+        assert_eq!(t.rows.front().unwrap().id, "row-101");
+        assert!(t.prepend(cursor(101), HistoryPage {
+            messages: page(1).messages, older: Some(cursor(1)), clipped: false,
+        }));
+        assert_eq!(t.rows[100].id, "row-101");
+        assert_eq!(t.retained_history_rows(), 108);
+        assert!(t.release_reading());
+        assert_eq!(t.rows.front().unwrap().id, "row-109");
+        t.begin_reading();
+        let mut other = page(110);
+        other.older.as_mut().unwrap().epoch = Uuid::from_u128(999);
+        t.replace(other);
+        assert_eq!(t.retained_history_rows(), 0);
+        assert_eq!(t.rows.front().unwrap().id, "row-110");
     }
 
     #[test]

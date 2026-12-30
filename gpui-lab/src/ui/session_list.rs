@@ -1,6 +1,5 @@
 //! The bottom sheet owns the header and IME. Only the rows scroll.
 use super::*;
-use crate::control_metrics::COMPACT_ROW_HEIGHT;
 use crate::session_catalog::{SessionLayout, SessionLine, project_caption};
 
 impl Chat {
@@ -50,7 +49,9 @@ impl Chat {
                         let line = groups.and_then(|g| layout.line(row, g));
                         match line {
                             Some(SessionLine::Project { first, count, open }) => chat
-                                .session_project(first, count, open, &layout, cx)
+                                .session_project(first, count, open, !open && groups.is_some_and(|g| {
+                                    layout.folder_busy(row, g, &chat.sessions)
+                                }), &layout, cx)
                                 .into_any_element(),
                             Some(SessionLine::Chat(i)) => {
                                 chat.session_item(i, narrow, cx).into_any_element()
@@ -68,15 +69,16 @@ impl Chat {
         .min_h_0();
         content
             .child(list)
-            .child(fades::panel(self.sessions_scroll.clone(), RAIL))
+            .child(fades::panel(self.sessions_scroll.clone(), theme().rail))
     }
 
     fn session_face(&self) -> Div {
-        // The shared caption supplies the same 14/23 type, alignment and
-        // icon gap as Desktop's sidebar. Indentation belongs to each row.
+        // Fill the tap slot except for the same gap between faces as Desktop.
+        // Keep one line height regardless of status or selection.
         shared::setting_title()
             .w_full()
-            .h(rems(COMPACT_ROW_HEIGHT / 16.))
+            .h(px(self.look.rows().session - crate::control_metrics::COMPACT_ROW_GAP))
+            .text_size(px(15.))
             .rounded(self.control_radius())
     }
 
@@ -85,6 +87,7 @@ impl Chat {
         first: usize,
         count: usize,
         open: bool,
+        busy: bool,
         layout: &Rc<SessionLayout>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -98,7 +101,7 @@ impl Chat {
         };
         let visit = self.visit;
         let layout = layout.clone();
-        let ink = if open { INK } else { QUIET };
+        let ink = if open { theme().ink } else { theme().quiet };
         self.session_slot()
             .id(ElementId::Uuid(project))
             .role(Role::Button)
@@ -106,13 +109,14 @@ impl Chat {
             .aria_label(&name)
             .aria_description(format!("Чатов: {count}"))
             .rounded(self.control_radius())
-            .active(|s| s.bg(rgba(0xffffff14)))
+            .active(|s| s.bg(rgb(theme().ink).opacity(0.08)))
             .child(
                 self.session_face()
                     .px_2()
                     .text_color(rgb(ink))
-                    .child(icon(if open { "folder-open" } else { "folder" }, 14., ink))
-                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(icon(if open { "folder-open" } else { "folder" }, 16., ink))
+                    .child(div().flex_1().min_w_0().truncate().child(transcript::activity_title(name, busy)))
                     .when(!open, |d| d.child(small().flex_none().child(count.to_string()))),
             )
             .on_click(cx.listener(move |chat, _, _, cx| {
@@ -136,7 +140,7 @@ impl Chat {
         let draft = self.saved.contains_key(id.as_str());
         let visit = self.visit;
         let title = if card.title.trim().is_empty() {
-            SharedString::new_static("Новый чат")
+            SharedString::new_static("Новая сессия")
         } else {
             card.title.clone()
         };
@@ -144,13 +148,15 @@ impl Chat {
             .session_face()
             .pl(px(28.))
             .pr_1()
-            .when(selected, |s| s.bg(rgb(SELECTED)))
-            .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+            .when(selected, |s| s.bg(rgb(theme().selected)))
+            .child(div().flex_1().min_w_0().truncate().child(
+                transcript::activity_title(title.clone(), card.running),
+            ))
             .when(draft, |s| {
                 if narrow || card.pending > 0 {
-                    s.child(icon("file", 14., QUIET))
+                    s.child(icon("file", 14., theme().quiet))
                 } else {
-                    s.child(small().flex_none().text_color(rgb(QUIET)).child("Черновик"))
+                    s.child(small().flex_none().text_color(rgb(theme().quiet)).child("Черновик"))
                 }
             })
             .when(card.pending > 0, |s| {
@@ -163,13 +169,12 @@ impl Chat {
                     row()
                         .flex_none()
                         .gap_1()
-                        .child(icon("circle-alert", 14., BLUE))
-                        .child(small().text_color(rgb(BLUE)).child(n)),
+                        .child(icon("circle-alert", 14., theme().link))
+                        .child(small().text_color(rgb(theme().link)).child(n)),
                 )
-            })
-            .when(card.running, |s| s.child(motion::spinner(14., GREEN)));
+            });
         self.session_slot()
-            .id(("session", i))
+            .id(id.clone())
             .role(Role::Button)
             .aria_label(title)
             .aria_selected(selected)
@@ -188,7 +193,7 @@ impl Chat {
                 }
             })
             .rounded(self.control_radius())
-            .active(|s| s.bg(rgba(0xffffff14)))
+            .active(|s| s.bg(rgb(theme().ink).opacity(0.08)))
             .child(face)
             .on_click(cx.listener(move |chat, _, w, cx| {
                 chat.select_from_sessions(id.as_str(), i, visit, w, cx)

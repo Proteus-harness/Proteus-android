@@ -84,7 +84,10 @@ macro_rules! appearance_fields {
 appearance_fields! {
     // The existing Value path parses decimal numbers as f64 before casting.
     corners: f32 => f64,
+    // Widget size is relative to the interface scale and has its own reset.
     scale: f32 => f64,
+    ui_percent: u8,
+    theme: String,
     text_size: u8,
     compact_tools: bool,
     large_rows: bool,
@@ -106,6 +109,8 @@ impl Default for Appearance {
         Self {
             corners: 16.,
             scale: 1.,
+            ui_percent: 100,
+            theme: crate::palette::THEMES[0].name.to_owned(),
             text_size: 16,
             compact_tools: true,
             large_rows: false,
@@ -143,7 +148,8 @@ impl Appearance {
         Rows {
             setting: m::SETTING_HEIGHT.max(minimum),
             option: m::OPTION_HEIGHT.max(minimum),
-            session: (m::COMPACT_ROW_HEIGHT + m::COMPACT_ROW_GAP).max(minimum),
+            // Use the Desktop rhythm with room for a finger on phone displays.
+            session: (m::COMPACT_ROW_HEIGHT + m::COMPACT_ROW_GAP).max(40.).max(minimum),
             picker: m::COMPACT_ROW_HEIGHT.max(minimum),
             disclosure: m::CAPTION_LINE.max(minimum),
         }
@@ -180,7 +186,8 @@ impl Appearance {
             // preferences. Leave correctly typed values and migrations alone.
             o.retain(|key, value| match key.as_str() {
                 "corners" | "scale" => value.is_number(),
-                "text_size" => u8::deserialize(&*value).is_ok(),
+                "theme" => value.is_string(),
+                "text_size" | "ui_percent" => u8::deserialize(&*value).is_ok(),
                 "compact_tools" | "large_rows" | "autoscroll" | "show_time" | "show_tps" | "show_model"
                 | "show_input" | "show_output" | "show_cache" | "show_tokens" => value.is_boolean(),
                 // Drop an unsupported widget layout before applying legacy
@@ -249,6 +256,8 @@ impl Appearance {
                 }
             }
         }
+        self.ui_percent = (self.ui_percent.clamp(85, 130) + 2) / 5 * 5;
+        self.theme = crate::palette::find(&self.theme).name.to_owned();
         self.text_size = self.text_size.clamp(12, 22);
         self.corners = self.corners.round().clamp(0., 32.);
         self.scale = self.scale.clamp(0.8, 1.25);
@@ -325,10 +334,29 @@ pub fn tick(fraction: f32, count: usize) -> usize {
 mod tests {
     use super::*;
     #[test]
+    fn palette_and_interface_scale_do_not_replace_legacy_widget_or_chat_preferences() {
+        let old = Appearance::load(r#"{"scale":0.85,"text_size":17,"corners":10}"#);
+        assert_eq!(old.ui_percent, 100);
+        assert_eq!(old.theme, "Proteus Graphite");
+        let mut look = old;
+        look.ui_percent = 120;
+        look.theme = "Tokyo Night".into();
+        let saved = serde_json::to_string(&look).unwrap();
+        let restored = Appearance::load(&saved);
+        assert_eq!((restored.ui_percent, restored.theme.as_str()), (120, "Tokyo Night"));
+        assert_eq!((restored.scale, restored.text_size, restored.corners), (0.85, 17, 10.));
+        let invalid = Appearance::load(r#"{"theme":"removed","ui_percent":255,"text_size":13}"#);
+        assert_eq!(invalid.theme, "Proteus Graphite");
+        assert_eq!((invalid.ui_percent, invalid.text_size), (130, 13));
+        let damaged = Appearance::load(r#"{"theme":[],"ui_percent":null,"corners":4}"#);
+        assert_eq!((damaged.ui_percent, damaged.corners), (100, 4.));
+    }
+
+    #[test]
     fn desktop_row_spacing_and_large_touch_targets_survive_upgrade() {
         let mut look = Appearance::load(r#"{"corners":7,"compact_tools":false}"#);
         let pitch = |r: Rows| (r.session, r.option, r.setting, r.picker, r.disclosure);
-        assert_eq!(pitch(look.rows()), (30., 26., 35., 28., 23.));
+        assert_eq!(pitch(look.rows()), (40., 26., 35., 28., 23.));
         look.large_rows = true;
         let saved = serde_json::to_string(&look).unwrap();
         assert!(serde_json::from_str::<SavedAppearance>(&saved).is_ok());

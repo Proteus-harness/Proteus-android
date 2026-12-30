@@ -23,6 +23,15 @@ impl Tab {
         if paired { &Self::ALL } else { &Self::ALL[..3] }
     }
 
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::Chat => "message-square",
+            Self::Appearance => "palette",
+            Self::Widgets => "blocks",
+            Self::Connection => "smartphone",
+        }
+    }
+
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Chat => "Чат",
@@ -33,50 +42,59 @@ impl Tab {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Page {
+    #[default]
+    Index,
     Tab(Tab),
+    Theme,
     // Retain the last selector for its inert closing frame. Back dismisses
     // the menu first; changing selector doesn't start a new detail visit.
     Widget(Widget, Option<usize>),
 }
 
-impl Default for Page {
-    fn default() -> Self {
-        Self::Tab(Tab::Chat)
-    }
-}
-
 impl Page {
-    pub(crate) fn tab(self) -> Tab {
+    pub(crate) fn tab(self) -> Option<Tab> {
         match self {
-            Self::Tab(tab) => tab,
-            Self::Widget(..) => Tab::Widgets,
+            Self::Index => None,
+            Self::Tab(tab) => Some(tab),
+            Self::Theme => Some(Tab::Appearance),
+            Self::Widget(..) => Some(Tab::Widgets),
         }
     }
 
     pub(crate) fn parent(self) -> Option<Self> {
         match self {
-            Self::Tab(_) => None,
-            Self::Widget(..) => Some(Self::Tab(self.tab())),
+            Self::Index => None,
+            Self::Tab(_) => Some(Self::Index),
+            Self::Theme | Self::Widget(..) => self.tab().map(Self::Tab),
         }
+    }
+
+    fn available(self, paired: bool) -> bool {
+        self.tab()
+            .is_none_or(|tab| Tab::available(paired).contains(&tab))
     }
 
     pub(crate) fn owns_slider(self, key: Control) -> bool {
         matches!(
             (self, key),
             (Self::Tab(Tab::Chat), Control::Font)
-                | (Self::Tab(Tab::Appearance), Control::Radius)
+                | (
+                    Self::Tab(Tab::Appearance),
+                    Control::Radius | Control::Interface
+                )
                 | (Self::Tab(Tab::Widgets), Control::Scale)
         )
     }
 }
 
-/// Scroll handles live for one settings visit. A widget detail never borrows
-/// its parent's offset, and returning from the unpair prompt is not a new visit.
+/// Scroll handles live for one settings visit. The index is also the live
+/// sidebar on wide screens, so it never shares an offset with the page.
 #[derive(Default)]
 pub(crate) struct Navigation<S> {
     pub(crate) page: Page,
+    pub(crate) index: S,
     tabs: [S; Tab::ALL.len()],
     detail: S,
 }
@@ -92,16 +110,16 @@ impl<S: Default> Navigation<S> {
 
     // A reconnect can lose the peer while the settings panel is mounted.
     pub(crate) fn sync_pairing(&mut self, paired: bool) {
-        if !Tab::available(paired).contains(&self.page.tab()) {
-            self.page = Page::default();
+        if !self.page.available(paired) {
+            self.page = Page::Index;
         }
     }
 
     pub(crate) fn select(&mut self, page: Page, paired: bool) -> bool {
-        if self.page == page || !Tab::available(paired).contains(&page.tab()) {
+        if self.page == page || !page.available(paired) {
             return false;
         }
-        if let Page::Widget(..) = page {
+        if let Page::Theme | Page::Widget(..) = page {
             self.detail = S::default();
         }
         self.page = page;
@@ -110,8 +128,9 @@ impl<S: Default> Navigation<S> {
 
     pub(crate) fn scroll(&self) -> &S {
         match self.page {
+            Page::Index => &self.index,
             Page::Tab(tab) => &self.tabs[tab as usize],
-            Page::Widget(..) => &self.detail,
+            Page::Theme | Page::Widget(..) => &self.detail,
         }
     }
 }
@@ -122,7 +141,7 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn desktop_client_order_then_mobile_tabs() {
+    fn desktop_client_order_then_mobile_sections() {
         let titles = |paired| {
             Tab::available(paired)
                 .iter()
@@ -134,10 +153,45 @@ mod tests {
             titles(true),
             ["Чат", "Внешний вид", "Виджеты", "Подключение"]
         );
-        assert_eq!(Page::default(), Page::Tab(Tab::available(false)[0]));
+        assert_eq!(
+            Tab::ALL.map(Tab::icon),
+            ["message-square", "palette", "blocks", "smartphone"]
+        );
+        let mut nav = Navigation::<()>::default();
+        assert_eq!(nav.page, Page::Index);
+        assert_eq!(nav.page.tab(), None);
+        assert_eq!(nav.page.parent(), None);
         for &tab in Tab::available(true) {
-            assert_eq!(Page::Tab(tab).parent(), None);
+            assert!(nav.select(Page::Tab(tab), true));
+            assert_eq!(nav.page.parent(), Some(Page::Index));
         }
+    }
+
+    #[test]
+    fn back_returns_to_section_then_index_without_moving_either_list() {
+        let mut nav = Navigation::<Cell<usize>>::default();
+        nav.scroll().set(20);
+        for (tab, detail) in [
+            (Tab::Widgets, Page::Widget(Widget::Context, Some(1))),
+            (Tab::Appearance, Page::Theme),
+        ] {
+            assert!(nav.select(Page::Tab(tab), false));
+            nav.scroll().set(40);
+            assert!(nav.select(detail, false));
+            assert_eq!(nav.page.tab(), Some(tab));
+            assert_eq!(nav.scroll().get(), 0);
+            nav.scroll().set(80);
+            assert_eq!(nav.index.get(), 20);
+            assert!(nav.select(nav.page.parent().unwrap(), false));
+            assert_eq!(nav.page, Page::Tab(tab));
+            assert_eq!(nav.scroll().get(), 40);
+            assert!(nav.select(nav.page.parent().unwrap(), false));
+            assert_eq!(nav.page, Page::Index);
+            assert_eq!(nav.scroll().get(), 20);
+            assert_eq!(nav.page.parent(), None);
+        }
+        nav.open(false, false);
+        assert_eq!(nav.scroll().get(), 0);
     }
 
     #[test]
@@ -163,11 +217,15 @@ mod tests {
             nav.select(Page::Tab(tab), true);
             assert_eq!(nav.scroll().get(), i + 1);
         }
+        nav.index.set(12);
         nav.open(true, true);
         assert_eq!(nav.page, Page::Tab(Tab::Connection));
         assert_eq!(nav.scroll().get(), 4);
         nav.sync_pairing(false);
-        assert_eq!(nav.page, Page::default());
+        assert_eq!(nav.page, Page::Index);
+        assert_eq!(nav.scroll().get(), 12);
+        assert!(!nav.select(Page::Tab(Tab::Connection), false));
+        assert!(nav.select(Page::Tab(Tab::Chat), false));
         assert_eq!(nav.scroll().get(), 1);
         nav.open(false, true);
         assert_eq!(nav.page, Page::default());
@@ -184,6 +242,7 @@ mod tests {
     fn stale_slider_events_have_no_owner_on_other_pages() {
         for key in [
             Control::Font,
+            Control::Interface,
             Control::Radius,
             Control::Scale,
             Control::Effort,
@@ -195,10 +254,12 @@ mod tests {
                 .collect::<Vec<_>>();
             match key {
                 Control::Font => assert_eq!(owners, [Tab::Chat]),
-                Control::Radius => assert_eq!(owners, [Tab::Appearance]),
+                Control::Radius | Control::Interface => assert_eq!(owners, [Tab::Appearance]),
                 Control::Scale => assert_eq!(owners, [Tab::Widgets]),
                 Control::Effort => assert!(owners.is_empty()),
             }
+            assert!(!Page::Index.owns_slider(key));
+            assert!(!Page::Theme.owns_slider(key));
             assert!(!Page::Widget(Widget::Quota, None).owns_slider(key));
         }
     }

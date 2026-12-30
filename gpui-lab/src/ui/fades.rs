@@ -26,14 +26,14 @@ pub(super) fn chat(list: ListState) -> impl IntoElement {
                     .is_none_or(|b| b.bottom() > viewport.bottom() + px(1.)),
             }
         },
-        |bounds, edges, window, _| paint(bounds, edges, rgb(BG).into(), CHAT, window),
+        |bounds, edges, window, _| paint(bounds, edges, rgb(theme().bg).into(), CHAT, window),
     )
     .absolute()
     .inset_0()
 }
 
 pub(super) fn editor(scroll: ScrollHandle) -> impl IntoElement {
-    panel(scroll, FIELD)
+    panel(scroll, theme().field)
 }
 
 pub(super) fn panel(scroll: ScrollHandle, background: u32) -> impl IntoElement {

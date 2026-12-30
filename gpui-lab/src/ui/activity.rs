@@ -3,11 +3,52 @@
 use super::*;
 use crate::animation::activity::{self as model, Placement};
 
-mod shimmer {
-    include!("../../../branding/strength.rs");
+use crate::ui::motion::busy_indicator::caption_runs;
+
+// Keep the ticker on the label entity, not on the chat or its virtual list.
+// Rebinding a recycled row must never paint the previous occupant's name.
+#[derive(IntoElement)]
+struct BusyTitle(SharedString);
+
+pub(in crate::ui) fn title(text: SharedString, running: bool) -> AnyElement {
+    if running {
+        BusyTitle(text).into_any_element()
+    } else {
+        text.into_any_element()
+    }
 }
-use shimmer as Shimmer;
-include!("../../../branding/caption_runs.rs");
+
+impl RenderOnce for BusyTitle {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        w.with_global_id("busy-title".into(), |id, w| {
+            w.with_element_state(id, |view: Option<Entity<TitleView>>, _| {
+                let view = view.filter(|v| v.read(cx).0 == self.0)
+                    .unwrap_or_else(|| cx.new(|_| TitleView(self.0)));
+                (view.clone(), view)
+            })
+        })
+    }
+}
+
+struct TitleView(SharedString);
+
+impl Render for TitleView {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sweep(&self.0, w, cx)
+    }
+}
+
+fn sweep(text: &SharedString, w: &Window, cx: &mut App) -> AnyElement {
+    let phase = motion::phase(w, cx);
+    let runs = caption_runs(text, &w.text_style(), rgb(theme().dim).into(), rgb(theme().ink).into(), phase);
+    let child = div().min_w_0().max_w_full().truncate()
+        .child(StyledText::new(text.clone()).with_runs(runs));
+    if phase.is_some() {
+        motion::Ticking { child, second: None }.into_any_element()
+    } else {
+        child.into_any_element()
+    }
+}
 
 pub(in crate::ui) struct Activity {
     text: SharedString,
@@ -28,19 +69,9 @@ impl Activity {
 
 impl Render for Activity {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let phase = motion::phase(w, cx);
-        let runs = caption_runs(
-            &self.text, &w.text_style(), rgb(DIM).into(), rgb(INK).into(), phase,
-        );
-        let child = div()
-            .flex_initial().min_w_0().max_w_full().truncate()
+        div().flex_initial().min_w_0().max_w_full().truncate()
             .text_size(px(14.)).line_height(px(20.))
-            .child(StyledText::new(self.text.clone()).with_runs(runs));
-        if phase.is_some() {
-            motion::Ticking { child, second: None }.into_any_element()
-        } else {
-            child.into_any_element()
-        }
+            .child(sweep(&self.text, w, cx))
     }
 }
 
@@ -51,7 +82,7 @@ impl Render for Elapsed {
         let (age, next) = model::run_seconds(self.0, motion::frame_time(cx));
         motion::Ticking {
             child: div().flex_none().text_size(px(14.)).line_height(px(20.))
-                .text_color(rgb(DIM)).child(format!("{age} с")),
+                .text_color(rgb(theme().dim)).child(format!("{age} с")),
             second: Some(next),
         }
     }
@@ -146,8 +177,8 @@ impl Chat {
 #[::core::prelude::v1::test]
 fn caption_paint_moves_the_highlight_without_splitting_cyrillic() {
     let style = TextStyle::default();
-    let base = Hsla::from(rgb(DIM));
-    let bright = Hsla::from(rgb(INK));
+    let base = Hsla::from(rgb(theme().dim));
+    let bright = Hsla::from(rgb(theme().ink));
     let text = "Думаю";
     let colors = |phase| {
         let runs = caption_runs(text, &style, base, bright, phase);

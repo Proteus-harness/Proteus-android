@@ -1,5 +1,6 @@
 //! Android client tabs, with inline turn fields and per-widget detail pages.
 mod widgets;
+mod themes;
 use super::*;
 use crate::appearance::settings_nav::{Page, Tab};
 use crate::appearance::{CornersFor, choices, tick};
@@ -16,16 +17,16 @@ include!("../../../branding/stepper.rs");
 // Desktop steps.rs: composite the same Graphite tokens over the actual
 // popover rather than hardcoding a different thumb on the phone.
 fn effort_colors() -> Colors {
-    let surface: Hsla = rgb(POPOVER).into();
-    let ink: Hsla = rgb(INK).into();
-    let thumb: Hsla = rgb(THUMB).into();
+    let surface: Hsla = rgb(theme().popover).into();
+    let ink: Hsla = rgb(theme().ink).into();
+    let thumb: Hsla = rgb(theme().thumb).into();
     let rest = surface.blend(ink.opacity(0.1));
-    let fill = rest.blend(readable_on(rgb(SLIDER).into(), &[rest], ink, 3.));
+    let fill = rest.blend(readable_on(rgb(theme().slider).into(), &[rest], ink, 3.));
     Colors {
         rest,
         fill,
         tick_on: readable_on(thumb.opacity(0.6), &[fill], surface, 3.),
-        tick_off: readable_on(Hsla::from(rgb(QUIET)).opacity(0.65), &[rest], ink, 3.),
+        tick_off: readable_on(Hsla::from(rgb(theme().quiet)).opacity(0.65), &[rest], ink, 3.),
         thumb: readable_on(thumb, &[fill], surface, 3.),
     }
 }
@@ -138,7 +139,7 @@ fn switch_line(name: &'static str, grip: bool, height: Pixels) -> Div {
                 .flex_basis(px(132.))
                 .when(grip, |d| d.child(
                     col().flex_none().gap(px(3.))
-                        .children((0..3).map(|_| div().h(px(1.)).w(px(12.)).bg(rgb(DIM)))),
+                        .children((0..3).map(|_| div().h(px(1.)).w(px(12.)).bg(rgb(theme().dim)))),
                 ))
                 .child(div().flex_1().min_w_0().child(name)),
         )
@@ -182,14 +183,14 @@ fn toggle(on: bool, radii: CornersFor, cx: &App) -> Div {
         .h(px(20.))
         .p(px(1.))
         .border_1()
-        .border_color(if on { transparent_black() } else { rgb(QUIET).into() })
-        .bg(rgb(if on { PRIMARY } else { TRACK }))
+        .border_color(if on { transparent_black() } else { rgb(theme().quiet).into() })
+        .bg(rgb(if on { theme().primary } else { theme().track }))
         .rounded(px(track))
         .child(motion::thumb(
             div()
                 .size(px(16.))
                 .rounded(px(thumb))
-                .bg(rgb(if on { BG } else { QUIET })),
+                .bg(rgb(if on { theme().bg } else { theme().quiet })),
             on,
             cx,
         ))
@@ -200,7 +201,7 @@ impl Chat {
     }
 
     fn card(&self) -> Div {
-        shared::card(self.corners()).bg(rgb(GROUP)).flex_none()
+        shared::card(self.corners()).bg(rgb(theme().group)).flex_none()
     }
     // The reset is a separate touch target, even inside a tappable switch row.
     fn reset_mark(
@@ -214,7 +215,7 @@ impl Chat {
         self.button(id, format!("Сбросить: {title}"))
             .size(self.form_height())
             .min_h(self.form_height()).min_w(self.form_height())
-            .child(icon("rotate-cw", 16., QUIET))
+            .child(icon("rotate-cw", 16., theme().quiet))
             .on_click(cx.listener(move |chat, _, _, cx| {
                 cx.stop_propagation();
                 if chat.settings_idle(owner) {
@@ -249,7 +250,7 @@ impl Chat {
             .aria_label(name)
             .aria_toggled(current.into())
             .rounded(self.control_radius())
-            .active(|d| d.bg(rgb(HOVER)))
+            .active(|d| d.bg(rgb(theme().hover)))
             .child(row().flex_none().min_h(self.form_height()).gap_2()
                 .children(reset).child(toggle(current, self.radii(), cx)))
             .on_click(cx.listener(move |chat, _, _, cx| apply(chat, !current, cx)))
@@ -349,7 +350,7 @@ impl Chat {
             let line = switch_line(name, true, self.form_height())
                 .id(("stamp", field as usize))
                 .when(self.reorder.is_some_and(|(_, at)| at == i), |d| {
-                    d.bg(rgb(EDGE))
+                    d.bg(rgb(theme().edge))
                 });
             fields = fields.child(cell(
                 self.switch_row(
@@ -477,8 +478,8 @@ impl Chat {
         // Each trigger measures its own visible face, not the larger touch target.
         let anchor = if open { self.motion_anchor.clone() } else { Rc::default() };
         let measured = anchor.clone();
-        let fill = Hsla::from(rgb(INPUT));
-        let pressed = fill.blend(rgba(0xffffff04).into());
+        let fill = Hsla::from(rgb(theme().input));
+        let pressed = fill.blend(rgb(theme().ink).opacity(0.02).into());
         let trigger = row()
             .id(("settings-choice", index))
             .role(Role::Button)
@@ -567,7 +568,7 @@ impl Chat {
             .gap(gap)
             .border_1()
             .border_color(selector_border())
-            .bg(rgb(POPOVER))
+            .bg(rgb(theme().popover))
             .text_sm()
             .line_height(px(20.))
             .occlude()
@@ -588,12 +589,12 @@ impl Chat {
                     .child(
                         row().id("option-paint").flex_1().min_w_0().px(inset)
                             .rounded(hover)
-                            .group_active("settings-option", |d| d.bg(rgba(0xffffff14)))
+                            .group_active("settings-option", |d| d.bg(rgb(theme().ink).opacity(0.08)))
                             .child(shared::menu_option(
                                 label,
-                                checked.then(|| icon("check", metrics::CHECK, INK)),
+                                checked.then(|| icon("check", metrics::CHECK, theme().ink)),
                                 inner,
-                                rgb(SELECTED).into(),
+                                rgb(theme().selected).into(),
                             )),
                     )
                     .on_click(cx.listener(move |chat, _, _, cx| {
@@ -654,7 +655,9 @@ impl Chat {
     fn appearance_options(&self, cx: &Context<Self>) -> Div {
         let appearance = self
             .card()
-            .child(self.numeric("Скругление углов", Control::Radius, cx))
+            .child(self.theme_link(cx))
+            .child(cell(self.numeric("Масштаб интерфейса", Control::Interface, cx), true))
+            .child(cell(self.numeric("Скругление углов", Control::Radius, cx), true))
             .child(cell(self.selector(0, choices::MOTION, cx), true))
             .child(cell(
                 self.switch_row(
@@ -678,7 +681,7 @@ impl Chat {
         let background = switch_line(label, false, self.form_height())
             .id("background-link").role(Role::Switch)
             .aria_label(label).aria_toggled(self.background.into())
-            .rounded(self.control_radius()).active(|d| d.bg(rgb(HOVER)))
+            .rounded(self.control_radius()).active(|d| d.bg(rgb(theme().hover)))
             .child(toggle(self.background, self.radii(), cx))
             .on_click(cx.listener(|chat, _, _, _| {
                 if chat.paired && chat.settings_idle(Page::Tab(Tab::Connection)) {
@@ -690,9 +693,9 @@ impl Chat {
             .role(Role::Button)
             .rounded(self.control_radius())
             .aria_label("Отвязать устройство")
-            .text_color(rgb(RED))
-            .active(|d| d.bg(rgb(HOVER)))
-            .child(icon("unlink", 16., RED))
+            .text_color(rgb(theme().danger))
+            .active(|d| d.bg(rgb(theme().hover)))
+            .child(icon("unlink", 16., theme().danger))
             .on_click(cx.listener(|chat, _, w, cx| {
                 if chat.paired && chat.settings_idle(Page::Tab(Tab::Connection)) {
                     chat.open(Panel::Forget, w, cx);
@@ -704,48 +707,127 @@ impl Chat {
             .child(cell(unpair, true)))
     }
 
-    fn settings_tabs(&self, width: Pixels, rem: Pixels, cx: &Context<Self>) -> Stateful<Div> {
+    // Desktop settings/nav.rs: the list contains sections only. The same
+    // list fills a compact screen or stays mounted beside the current page.
+    fn settings_list(&self, sidebar: bool, cx: &Context<Self>) -> Div {
         let owner = self.settings_nav.page;
-        let tabs = Tab::available(self.paired);
-        // Four natural-width tabs fit most phones. If they don't, split into
-        // two pairs instead of leaving Connection alone on a full-width row.
-        let paired_rows = self.paired && width < rem * 23.;
-        let half = ((width - rem).max(px(0.)) * 0.5).floor(); // px_2 on both sides
-        row()
-            .id("settings-tabs")
-            .role(Role::TabList)
-            .aria_label("Настройки")
-            .flex_none()
-            .flex_wrap()
+        let scroll = &self.settings_nav.index;
+        let list = col()
+            .id("settings-pages")
+            .role(Role::Navigation)
+            .aria_label("Разделы настроек")
+            .flex_1()
+            .min_h_0()
             .px_2()
-            .children(tabs.iter().map(|&tab| {
-                let active = owner.tab() == tab;
-                self.button(("settings-tab", tab as usize), tab.title())
-                    .role(Role::Tab)
-                    .aria_selected(active)
-                    .relative()
-                    .flex_auto()
-                    .min_w(px(52.))
-                    .when(paired_rows, |d| d.flex_basis(half))
-                    .max_w_full()
+            .pb_3()
+            .gap(px(metrics::COMPACT_ROW_GAP))
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .child(
+                div()
+                    .flex_none()
                     .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme().quiet))
+                    .child("Клиент"),
+            )
+            .children(Tab::available(self.paired).iter().map(|&tab| {
+                let selected = owner.tab() == Some(tab);
+                self.line(("settings-nav", tab as usize), tab.title())
+                    .aria_selected(selected)
+                    .w_full()
+                    .px_2()
+                    .gap_2()
+                    .border_1()
+                    .border_color(transparent_black())
                     .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if active { INK } else { QUIET }))
-                    .when(active, |d| {
-                        d.child(shared::tab_surface(self.control_radius()).bg(choice_fill()))
+                    .line_height(px(metrics::CAPTION_LINE))
+                    .text_color(rgb(theme().ink))
+                    .when(selected, |d| d.bg(rgb(theme().selected)))
+                    .when(!selected, |d| d.hover(|s| s.bg(rgb(theme().hover))))
+                    .child(icon(tab.icon(), 16., theme().quiet))
+                    .child(div().flex_1().min_w_0().truncate().child(tab.title()))
+                    .when(!sidebar, |d| {
+                        d.child(icon("chevron-right", metrics::CARET, theme().dim))
                     })
-                    .child(div().relative().min_w_0().text_center().child(tab.title()))
                     .on_click(cx.listener(move |chat, _, _, cx| {
-                        if chat.on_settings_page(owner) {
+                        if chat.settings_idle(owner) {
                             chat.settings_page(Page::Tab(tab), cx);
                         }
                     }))
-            }))
+            }));
+        col()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(list)
+            .child(fades::panel(scroll.clone(), theme().rail))
+    }
+
+    fn settings_header(&self, title: &'static str, cx: &Context<Self>) -> Div {
+        row()
+            .min_h(px(46.))
+            .flex_none()
+            .child(
+                self.button("back", "Назад")
+                    .child(icon("chevron-left", 20., theme().quiet))
+                    .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
     }
 
     pub(super) fn settings(&self, width: Pixels, rem: Pixels, cx: &Context<Self>) -> Div {
-        let (title, key, body) = match self.settings_nav.page {
+        // The caller already subtracted both safe insets. Leave at least
+        // 29rem for the form and cap both columns on tablet-sized windows.
+        let sidebar = (width >= rem * 42.).then(|| (width * 0.3).max(rem * 13.).min(rem * 17.));
+        let shell = col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .text_size(px(14.))
+            .line_height(px(20.));
+        let shell = if let Some(rail) = sidebar {
+            shell.flex_row().child(
+                col()
+                    .w(rail)
+                    .flex_none()
+                    .min_h_0()
+                    .child(self.settings_header("Настройки", cx))
+                    .child(self.settings_list(true, cx)),
+            )
+        } else {
+            shell
+        };
+        let (title, body) = match self.settings_nav.page {
+            Page::Index if sidebar.is_some() => {
+                return shell.child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .rounded_t(self.corners())
+                        .bg(rgb(theme().bg))
+                        .child(icon("settings", 24., theme().dim))
+                        .child(small().child("Выберите раздел")),
+                );
+            }
+            Page::Index => {
+                return shell
+                    .child(self.settings_header("Настройки", cx))
+                    .child(self.settings_list(false, cx));
+            }
             Page::Tab(tab) => {
                 let body = match tab {
                     Tab::Chat => self.chat_options(cx),
@@ -753,12 +835,10 @@ impl Chat {
                     Tab::Widgets => self.widget_options(cx),
                     Tab::Connection => self.connection_options(cx),
                 };
-                ("Настройки", tab.title(), body)
+                (tab.title(), body)
             }
-            Page::Widget(widget, _) => {
-                let name = widgets::name(widget);
-                (name, name, self.widget_preferences(widget, cx))
-            }
+            Page::Theme => ("Тема", self.theme_options(cx)),
+            Page::Widget(widget, _) => (widgets::name(widget), self.widget_preferences(widget, cx)),
         };
         let scroll = self.settings_nav.scroll();
         let content = col()
@@ -766,64 +846,44 @@ impl Chat {
             .max_w(px(752.))
             .flex_none()
             .p_4()
+            .when(sidebar.is_some(), |d| {
+                d.gap_5().child(
+                    div().text_xl().font_weight(FontWeight::SEMIBOLD).child(title),
+                )
+            })
             .child(body.flex_none());
-        col()
+        let pane = col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
-            .text_size(px(14.))
-            .line_height(px(20.))
-            .child(
-                row()
-                    .min_h(px(46.))
-                    .flex_none()
-                    .child(
-                        self.button("back", "Назад")
-                            .child(icon("chevron-left", 20., QUIET))
-                            .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    ),
-            )
-            .child(self.settings_tabs(width, rem, cx))
+            .relative()
+            .rounded_t(self.corners())
+            .overflow_hidden()
+            .bg(rgb(theme().bg))
             .child(
                 col()
-                    .flex_1()
+                    .id("settings-scroll")
+                    .role(Role::Region)
+                    .aria_label(title)
                     .min_h_0()
-                    .relative()
-                    .rounded_t(self.corners())
-                    .overflow_hidden()
-                    .bg(rgb(BG))
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
                     .child(
                         col()
-                            .id("settings-scroll")
-                            .role(Role::TabPanel)
-                            .aria_label(key)
-                            .min_h_0()
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .track_scroll(scroll)
-                            .child(
-                                col()
-                                    .flex_none()
-                                    .w_full()
-                                    .child(motion::PageTransition::new(
-                                        "settings-page",
-                                        key,
-                                        col()
-                                            .w_full()
-                                            .items_center()
-                                            .child(content)
-                                            .into_any_element(),
-                                    )),
-                            ),
-                    )
-                    .child(fades::panel(scroll.clone(), BG)),
+                            .flex_none()
+                            .w_full()
+                            .child(motion::PageTransition::new(
+                                "settings-page",
+                                title,
+                                col().w_full().items_center().child(content).into_any_element(),
+                            )),
+                    ),
             )
+            .child(fades::panel(scroll.clone(), theme().bg));
+        shell
+            .when(sidebar.is_none(), |d| d.child(self.settings_header(title, cx)))
+            .child(pane)
     }
 
     // Live values are sampled by the actual controls, not copied into a
@@ -845,6 +905,13 @@ impl Chat {
     fn numeric(&self, title: &'static str, control: Control, cx: &Context<Self>) -> Div {
         let defaults = Appearance::default();
         let (min, max, value, unit, changed) = match control {
+            Control::Interface => (
+                85,
+                130,
+                self.scrub(control).map_or(self.look.ui_percent as usize, |n| 85 + n * 5),
+                "%",
+                self.look.ui_percent != defaults.ui_percent,
+            ),
             Control::Font => (
                 12,
                 22,
@@ -880,23 +947,24 @@ impl Chat {
             )
         });
         let owner = self.settings_nav.page;
+        let stride = if control == Control::Interface { 5 } else { 1 };
         let step = |increase: bool| {
             let entity = cx.entity();
             move |_: Option<&accesskit::ActionData>, _: &mut Window, cx: &mut App| {
                 entity.update(cx, |chat, cx| {
                     if chat.settings_idle(owner) {
-                        let next = if increase { (value + 1).min(max) } else { value.saturating_sub(1).max(min) };
-                        chat.commit_size(control, Some(next - min));
+                        let next = if increase { (value + stride).min(max) } else { value.saturating_sub(stride).max(min) };
+                        chat.commit_size(control, Some((next - min) / stride));
                         cx.notify();
                     }
                 });
             }
         };
-        let track = self.track(control, Some(value - min), max - min + 1, cx)
+        let track = self.track(control, Some((value - min) / stride), (max - min) / stride + 1, cx)
             .w_full()
             .role(Role::Slider)
             .aria_label(title)
-            .aria_numeric_value_step(1.)
+            .aria_numeric_value_step(stride as f64)
             .on_a11y_action(AccessibleAction::Increment, step(true))
             .on_a11y_action(AccessibleAction::Decrement, step(false))
             .aria_min_numeric_value(min as f64)
@@ -920,7 +988,10 @@ impl Chat {
     fn commit_size(&mut self, key: Control, position: Option<usize>) {
         if write_size(&mut self.look, key, position) {
             self.persist();
-            if key == Control::Font {
+            if key == Control::Interface {
+                crate::host::set_ui_scale_percent(self.look.ui_percent);
+            }
+            if matches!(key, Control::Font | Control::Interface) {
                 self.list.remeasure();
             }
         }
@@ -1056,9 +1127,9 @@ impl Chat {
                             let rail = rems(4. / 16.).to_pixels(rem);
                             let marker = rems(3. / 16.).to_pixels(rem);
                             let thumb = rems(14. / 16.).to_pixels(rem);
-                            bar(b.left(), middle, b.size.width, rail, rail / 2., rgb(EDGE).into());
-                            bar(b.left(), middle, x - b.left(), rail, rail / 2., Hsla::from(rgb(INK)).opacity(0.6));
-                            bar(x - marker / 2., middle, marker, thumb, marker / 2., rgb(INK).into());
+                            bar(b.left(), middle, b.size.width, rail, rail / 2., rgb(theme().edge).into());
+                            bar(b.left(), middle, x - b.left(), rail, rail / 2., Hsla::from(rgb(theme().ink)).opacity(0.6));
+                            bar(x - marker / 2., middle, marker, thumb, marker / 2., rgb(theme().ink).into());
                         }
                         let clip = w.content_mask().bounds;
                         w.on_mouse_event(move |e: &TouchDragEvent, phase, w, cx| {

@@ -122,6 +122,24 @@ pub(crate) enum SessionLine {
 }
 
 impl SessionLayout {
+    // Inspect the visible folder only; activity changes do not rebuild the
+    // layout. A search must not reveal a run outside its matching rows.
+    pub(crate) fn folder_busy<T>(
+        &self, row: usize, groups: &[SessionGroup], cards: &[SessionEntry<T>],
+    ) -> bool {
+        let Ok(index) = self.sections.binary_search_by_key(&row, |section| section.row) else {
+            return false;
+        };
+        let section = &self.sections[index];
+        if section.open { return false; }
+        if self.hits.is_empty() {
+            groups[section.group].indexes().any(|i| cards[i].running)
+        } else {
+            self.hits[section.hits_start..section.hits_start + section.count]
+                .iter().any(|&i| cards[i].running)
+        }
+    }
+
     pub fn line(&self, row: usize, groups: &[SessionGroup]) -> Option<SessionLine> {
         if row >= self.len {
             return None;
@@ -473,6 +491,29 @@ mod drawer_tests {
             drawer.rows(&cards, &groups, "new", &folds).line(1, &groups),
             Some(Item(73))
         );
+    }
+
+    #[test]
+    fn collapsed_labels_follow_live_activity_without_moving_rows_or_leaking_search_hits() {
+        let mut cards = [entry(0, 1, "one"), entry(1, 2, "other"), entry(2, 1, "two")];
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let mut folds = HashSet::from([cards[0].project]);
+        let layout = drawer.rows(&cards, &groups, "", &folds);
+        assert!(!layout.folder_busy(0, &groups, &cards));
+        cards[2].running = true;
+        assert!(layout.folder_busy(0, &groups, &cards));
+        assert!(drawer.current(&layout));
+        assert_eq!(layout.line(2, &groups), Some(Item(1)));
+        let filtered = drawer.rows(&cards, &groups, "one", &folds);
+        assert!(!filtered.folder_busy(0, &groups, &cards));
+        drawer.toggle(cards[0].project, &mut folds);
+        let closed = drawer.rows(&cards, &groups, "one", &folds);
+        assert!(!closed.folder_busy(0, &groups, &cards));
+        cards[0].running = true;
+        assert!(closed.folder_busy(0, &groups, &cards));
+        cards[0].running = false;
+        assert!(!closed.folder_busy(0, &groups, &cards));
     }
 
     #[test]

@@ -117,7 +117,7 @@ impl Chat {
             content = content
                 .child(
                     self.line("root", "Проекты")
-                        .child(icon("chevron-left", 16., INK))
+                        .child(icon("chevron-left", 16., theme().ink))
                         .child("Проекты")
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             chat.browse_rendered_folder(revision, None, w, cx)
@@ -132,7 +132,7 @@ impl Chat {
             let id = f.id;
             let (entry, name) = self.labeled_line(("folder", i), &f.name);
             content = content.child(
-                entry.child(icon("folder", 16., QUIET))
+                entry.child(icon("folder", 16., theme().quiet))
                     .child(
                         col()
                             .min_w_0()
@@ -142,7 +142,7 @@ impl Chat {
                                 d.child(small().truncate().child(SharedString::from(s)))
                             }),
                     )
-                    .child(icon("chevron-right", 15., DIM))
+                    .child(icon("chevron-right", 15., theme().dim))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         chat.browse_rendered_folder(revision, Some(id), w, cx)
                     })),
@@ -191,7 +191,7 @@ impl Chat {
                 content = content.gap_2().child(title.clone()).child(
                     div()
                         .text_size(px(14.))
-                        .bg(rgb(BG))
+                        .bg(rgb(theme().bg))
                         .p(px(12.))
                         .rounded(self.control_radius())
                         .child(detail.clone()),
@@ -202,8 +202,8 @@ impl Chat {
                     content = content.child(
                         self.action(label, label)
                             .min_h(px(CONFIRM_TARGET))
-                            .bg(rgb(FIELD))
-                            .text_color(rgb(if decision { INK } else { RED }))
+                            .bg(rgb(theme().field))
+                            .text_color(rgb(if decision { theme().ink } else { theme().danger }))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.thread.request_id() == Some(id.as_str()) {
                                     chat.query(
@@ -274,11 +274,11 @@ impl Chat {
                                     .flex_1()
                                     .child(title)
                                     .when(!option.description.trim().is_empty(), |d| {
-                                        d.child(small().text_xs().text_color(rgb(QUIET))
+                                        d.child(small().text_xs().text_color(rgb(theme().quiet))
                                             .child(SharedString::from(&option.description)))
                                     }),
                             )
-                            .when(picked, |d| d.bg(choice_fill()).child(icon("check", metrics::CHECK, BLUE)))
+                            .when(picked, |d| d.bg(choice_fill()).child(icon("check", metrics::CHECK, theme().link)))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 let Some(q) = chat.current_question(&view) else {
                                     return;
@@ -312,7 +312,7 @@ impl Chat {
                 let free = q.is_other || q.options.is_empty();
                 if free {
                     content = content.child(
-                        shared::writing_surface(rgb(FIELD).into(), self.corners())
+                        shared::writing_surface(rgb(theme().field).into(), self.corners())
                             .child(if self.panel == Some(Panel::Request) {
                                 self.request_field(w, cx, view.clone())
                             } else {
@@ -464,10 +464,10 @@ impl Chat {
             }
             Panel::Attach => ("Добавить", col().gap(px(metrics::COMPACT_ROW_GAP))
                 .child(self.line("file", "Прикрепить файл")
-                    .child(icon("file", 17., INK)).child("Файл до 5 МБ")
+                    .child(icon("file", 17., theme().ink)).child("Файл до 5 МБ")
                     .on_click(cx.listener(|chat, _, w, cx| chat.pick(51, w, cx))))
                 .child(self.line("paste", "Вставить")
-                    .child(icon("clipboard-paste", 17., INK)).child("Вставить из буфера")
+                    .child(icon("clipboard-paste", 17., theme().ink)).child("Вставить из буфера")
                     .on_click(cx.listener(move |chat, _, w, cx| chat.paste_from_clipboard(visit, w, cx))))),
             Panel::Forget => ("Отвязать устройство?", col().gap_3()
                 .child("Черновики и ключ этого устройства будут удалены с телефона. Переписка останется на компьютере.")
@@ -478,7 +478,7 @@ impl Chat {
                 ))
                 .child(self.action("erase", "Удалить только на телефоне")
                     .min_h(px(CONFIRM_TARGET))
-                    .text_color(rgb(RED))
+                    .text_color(rgb(theme().danger))
                     .on_click(cx.listener(|chat, _, w, cx| chat.forget_local(w, cx))))),
         };
         let content = col()
@@ -490,7 +490,7 @@ impl Chat {
             .min_h_0()
             .gap(gap)
             .when_some(self.notice, |d, n| {
-                d.child(small().text_color(rgb(RED)).child(n))
+                d.child(small().text_color(rgb(theme().danger)).child(n))
             })
             .child(body.when(panel != Panel::Sessions, |d| d.flex_none()));
         let safe = safe_area(window);
@@ -512,9 +512,9 @@ impl Chat {
             .gap(gap)
             .rounded_t(self.corners())
             .bg(rgb(if panel == Panel::Sessions {
-                RAIL
+                theme().rail
             } else {
-                SURFACE
+                theme().surface
             }))
             .text_size(px(14.))
             .line_height(px(20.))
@@ -532,11 +532,11 @@ impl Chat {
                         }
                     })
                     .when(self.loading || self.pending, |d| {
-                        d.child(motion::spinner(17., DIM))
+                        d.child(motion::spinner(17., theme().dim))
                     })
                     .child(
                         self.sheet_control(button("close", "Закрыть"))
-                            .child(icon("x", 19., DIM))
+                            .child(icon("x", 19., theme().dim))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.panel == Some(panel) && chat.visit == visit {
                                     if panel == Panel::Sessions && chat.show_search {

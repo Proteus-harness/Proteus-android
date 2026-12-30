@@ -21,6 +21,9 @@ pub(crate) fn needs_tick(
 /// One 1.2 s turn, sampled at Desktop's 30 Hz. Keep full turns out of f32,
 /// and use absolute deadlines: a delayed frame skips ticks, never replays them.
 pub(crate) fn sweep(elapsed: Duration) -> (f32, Duration) {
+    #[cfg(target_os = "android")]
+    const PERIOD: u64 = crate::ui::motion::busy_indicator::PERIOD.as_nanos() as u64;
+    #[cfg(not(target_os = "android"))]
     const PERIOD: u64 = 1_200_000_000;
     const FRAMES: u64 = 36;
     let ns = (elapsed.as_nanos() % u128::from(PERIOD)) as u64;

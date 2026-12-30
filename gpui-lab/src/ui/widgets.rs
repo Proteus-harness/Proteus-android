@@ -259,13 +259,13 @@ impl Chat {
         let label: SharedString = match id {
             Widget::Model => {
                 if self.thread.deferred.is_some() {
-                    body = body.text_color(rgb(BLUE));
+                    body = body.text_color(rgb(theme().link));
                 }
                 self.thread.caption().into()
             }
             Widget::Usage => {
                 if matches!(self.look.indicators.usage, Usage::Icon | Usage::Title) {
-                    body = body.child(icon("chart-column", 14. * scale, QUIET));
+                    body = body.child(icon("chart-column", 14. * scale, theme().quiet));
                     if self.look.indicators.usage == Usage::Icon {
                         return body.size(px(22. * scale)).justify_center();
                     }
@@ -276,18 +276,18 @@ impl Chat {
             Widget::Context => {
                 let Some(usage) = self.thread.tail.context.as_ref() else {
                     return body.size(px(22. * scale)).justify_center()
-                        .child(icon("database", 14. * scale, QUIET));
+                        .child(icon("database", 14. * scale, theme().quiet));
                 };
                 if let Some(max) = usage.max.filter(|&n| n > 0) {
                     let color = match usage.trigger.filter(|&limit| limit > 0) {
-                        Some(limit) if usage.used >= limit => RED,
-                        Some(limit) if u64::from(usage.used) * 5 >= u64::from(limit) * 4 => 0xeab96a,
-                        _ => QUIET,
+                        Some(limit) if usage.used >= limit => theme().danger,
+                        Some(limit) if u64::from(usage.used) * 5 >= u64::from(limit) * 4 => theme().warning,
+                        _ => theme().quiet,
                     };
                     let fraction = usage.used as f64 / max as f64;
                     return body.child(metric::ring(fraction as f32, scale, color, self.look.indicators.context));
                 }
-                body = body.child(icon("database", 14. * scale, QUIET));
+                body = body.child(icon("database", 14. * scale, theme().quiet));
                 metric::count(usage.used).into()
             }
             Widget::Speed => self.look.indicators.speed(self.speed()).into(),
@@ -360,7 +360,7 @@ impl Chat {
                         self.dragging.as_ref().is_some_and(|drag| drag.widget == id),
                         |d| d.opacity(0.42),
                     )
-                    .active(|d| d.bg(rgb(HOVER)))
+                    .active(|d| d.bg(rgb(theme().hover)))
                     .rounded(self.control_radius())
                     .child(measure(self.geometry.badges[id as usize].clone()))
                     .child(face)
@@ -462,7 +462,7 @@ impl Chat {
                         .top(rect.top())
                         .h(rect.size.height)
                         .w(px(3.))
-                        .bg(rgb(BLUE)),
+                        .bg(rgb(theme().link)),
                 )
             })
             .child(
@@ -474,9 +474,9 @@ impl Chat {
                     .px_2()
                     .py_1p5()
                     .rounded(self.control_radius())
-                    .bg(rgb(HOVER))
+                    .bg(rgb(theme().hover))
                     .border_1()
-                    .border_color(rgb(if target.is_some() { BLUE } else { EDGE }))
+                    .border_color(rgb(if target.is_some() { theme().link } else { theme().edge }))
                     .child(self.badge_face(drag.widget, turn)),
             )
     }
@@ -532,7 +532,7 @@ impl Chat {
             .iter()
             .find(|f| f.id == "reasoning_effort");
         if model.is_none() && self.loading {
-            return body.child(row().min_h(px(36.)).justify_center().child(motion::spinner(14., QUIET)));
+            return body.child(row().min_h(px(36.)).justify_center().child(motion::spinner(14., theme().quiet)));
         }
         if let Some(f) = model {
             let name = self.thread.model_menu_label(f).unwrap_or("Модель");
@@ -542,12 +542,12 @@ impl Chat {
                     .child(
                         shared::selector_face(row(), self.control_radius())
                             .w_full()
-                            .bg(rgb(INPUT))
+                            .bg(rgb(theme().input))
                             .border_color(selector_border())
                             .child(div().flex_1().min_w_0().whitespace_nowrap().text_ellipsis().child(title))
-                            .child(icon("chevron-right", metrics::CARET, QUIET))
+                            .child(icon("chevron-right", metrics::CARET, theme().quiet))
                             .when(self.pending || self.loading, |d| {
-                                d.child(motion::spinner(14., QUIET))
+                                d.child(motion::spinner(14., theme().quiet))
                             }),
                     )
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::ModelList, w, cx))),
@@ -576,7 +576,7 @@ impl Chat {
                 .child(
                     small()
                         .text_center()
-                        .text_color(rgb(INK))
+                        .text_color(rgb(theme().ink))
                         .child(label.to_owned()),
                 )
                 .child(row().w_full().child(self.track(
@@ -590,7 +590,7 @@ impl Chat {
     }
     fn model_provider(&self, provider: &str) -> Div {
         row().flex_none().min_h(px(self.look.rows().picker)).px_2()
-            .child(small().min_w_0().text_color(rgb(QUIET)).child(provider.to_owned()))
+            .child(small().min_w_0().text_color(rgb(theme().quiet)).child(provider.to_owned()))
     }
 
     fn model_choice(&self, f: &wire::Setting, i: usize, view: OptionsView, cx: &Context<Self>) -> Stateful<Div> {
@@ -609,7 +609,7 @@ impl Chat {
                     .rounded(self.control_radius()).bg(choice_fill()),
             ))
             .child(div().flex_1().min_w_0().child(title))
-            .when(selected, |d| d.child(icon("check", metrics::CHECK, BLUE)))
+            .when(selected, |d| d.child(icon("check", metrics::CHECK, theme().link)))
             .on_click(cx.listener(move |chat, _, w, cx| chat.choose_option(view, "model", i, w, cx)))
     }
 
@@ -637,7 +637,7 @@ impl Chat {
             .flex_none()
             .child(
                 self.button("back-model", "Назад")
-                    .child(icon("chevron-left", 16., INK))
+                    .child(icon("chevron-left", 16., theme().ink))
                     .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
             )
             .child(self.catalog_header(Panel::ModelList, "Модель", w, cx));
@@ -783,14 +783,14 @@ impl Chat {
             .p(px(7.))
             .border_1()
             .border_color(selector_border())
-            .bg(rgb(POPOVER))
+            .bg(rgb(theme().popover))
             .rounded(self.corners())
             .text_size(px(14.))
             .line_height(px(20.))
             .occlude()
             .when(panel != Panel::ModelList && !map && !quota, |d| d.overflow_y_scroll())
             .when_some(self.notice, |d, n| {
-                d.child(small().text_color(rgb(RED)).child(n))
+                d.child(small().text_color(rgb(theme().danger)).child(n))
             })
             .child(
                 motion::PageTransition::new(

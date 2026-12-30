@@ -1,15 +1,16 @@
 {
   "repository": "https://github.com/Proteus-harness/Proteus-desktop",
-  "commit": "35d2defd4ce513c56f8e33022cf13c486ffc7e77",
+  "commit": "150435574d3dc78e06b0a552823ee1462e97cb47",
   "sha256": {
     "assets/icon.png": "bec15b3fa17df1f3fce610e17031d86d594af488bb663817b2eb29bf783b9340",
-    "src/ui/theme/proteus.json": "5affa94996d9f033f32215176e839d8ee1e26f868a800c83892c546f482524e8",
+    "src/ui/theme/palettes/phone.json": "33da413ae547f0abae8e3ae6f891bb19bc84b3e350f02b1305fee08e63829af8",
     "vendor/gpui-fast-wgpu/src/fast/colr_v1.rs": "66dad8c6c10af5541044cc2519e3193bad82a0b03320afc3bb8555bcdba34d4f",
     "src/ui/shared.rs": "5b83246008be8f912bf10d2898f6d38b31d70752115f9bea06ca62d91ea5e627",
     "src/ui/control_metrics.rs": "168c6fb4f0c9451a629fc06cc9db49c44811402af8b131418be6bebadc0c77d9",
     "src/turn_caption.rs": "00448fc40d85a78be3b1412dd81aee94deaeb8a6ea1fbc655edc87f53b27271c",
     "crates/remote/src/wire.rs": "e95f05cd06a559de5154a519231219588e7436273618f52df31b2c4b8dd36b6d",
     "src/transcript/tool_members.rs": "3118aadd32e484a348014224880d43319c255465daf99d37a7b8cd1ed73bbd89",
+    "src/ui/motion/busy_indicator.rs": "35c8f7e31e07f77c70277e13d1612c36511949d93828b3348c2621c913fe95c5",
     "src/ui/motion/reveal.rs": "87b3d9b2d96b9dbb640209f310e0febad8cd7d2beb3a5299763a7ae4e0f8d6a6",
     "src/ui/motion/transition.rs": "7ec96373124e44e5b2a1566e0c1caed78d8ec91426f73571be61ef54d8bb22c4",
     "src/ui/chat/spacing.rs": "ebfed664dfbe527ea954cc4f1fc6f78d05270fcf7fcb906af7545594d6468002",
@@ -24,9 +25,7 @@
     "tool_format.rs": "de0b1ba7d3ce4e70b8f1624ef49aee79791fbcd6b5dc34c0bce15518a2413279",
     "tool_preview.rs": "fdb48304e5152723a4fc43fa7d60925c20581dc6b5229c9ccbf1a5fa885b6e9a",
     "grid_template.rs": "ec12409ef81f8cdc22829a53ccba253da947a31cc8114dc1d082313994b24bf3",
-    "strength.rs": "85e4fcd779e2c1632e49a42f8e5d78fd4dca866e4254cb6fd99e225270f4c136",
     "wave_lift.rs": "6c934b1fdb602bf8dc8a42ef4c1b9bdbecfc6d4678ab119a845eb4ad79f8123a",
-    "caption_runs.rs": "c32696f9cb94c398756f659dbff9dc5ce7edd9098afce95c903188918a059e0c",
     "stepper.rs": "59d9dbbf08e65bdff909e36821037aca560f640bf4caeee1c25727d02b66ad9c",
     "timing.rs": "147b996d162cee5f61e32cbeac2b146bd6d962f274225372099422b9f53bee6a",
     "presence.rs": "a7e961723d1637464573990801944575cf5d6b7a0710df0f9125eeb8534cbc52"

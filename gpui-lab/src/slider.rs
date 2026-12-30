@@ -3,6 +3,7 @@ use crate::appearance::Appearance;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
+    Interface,
     Radius,
     Scale,
     Font,
@@ -12,6 +13,10 @@ pub(crate) enum Control {
 // None restores just this field, using the same commit path as a released drag.
 pub(crate) fn write_size(look: &mut Appearance, key: Control, position: Option<usize>) -> bool {
     match key {
+        Control::Interface => {
+            let value = position.map_or(100, |n| 85 + 5 * n.min(9) as u8);
+            std::mem::replace(&mut look.ui_percent, value) != value
+        }
         Control::Radius => {
             let value = position.map_or_else(|| Appearance::default().corners, |n| n as f32);
             std::mem::replace(&mut look.corners, value) != value
@@ -39,6 +44,12 @@ fn size_reset_is_local_and_idempotent() {
     assert!(write_size(&mut look, Control::Font, Some(10)));
     assert!(write_size(&mut look, Control::Radius, Some(0)));
     assert!(write_size(&mut look, Control::Scale, Some(45)));
+    assert!(write_size(&mut look, Control::Interface, Some(9)));
+    assert_eq!(look.ui_percent, 130);
+    assert!(write_size(&mut look, Control::Interface, Some(0)));
+    assert_eq!(look.ui_percent, 85);
+    assert!(write_size(&mut look, Control::Interface, None));
+    assert_eq!((look.ui_percent, look.scale), (100, 1.25));
     assert!(write_size(&mut look, Control::Font, None));
     assert!(!write_size(&mut look, Control::Font, None));
     assert_eq!(look.text_size, Appearance::default().text_size);

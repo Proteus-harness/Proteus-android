@@ -46,9 +46,7 @@ mod shell_syntax;
 mod markup;
 #[cfg(any(test, target_os = "android"))]
 #[cfg_attr(test, allow(dead_code))]
-mod palette {
-    include!(concat!(env!("OUT_DIR"), "/palette.rs"));
-}
+mod palette;
 #[cfg(target_os = "android")]
 mod platform;
 mod remote;

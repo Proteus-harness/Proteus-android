@@ -375,7 +375,7 @@ impl Chat {
                 .gap_2()
                 .child(
                     button("back-child", "Назад")
-                        .child(icon("chevron-left", 19., INK))
+                        .child(icon("chevron-left", 19., theme().ink))
                         .on_click(cx.listener(|chat, _, w, cx| chat.close_document(w, cx))),
                 )
                 .child(
@@ -384,14 +384,11 @@ impl Chat {
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(doc.handle.title.clone()),
+                        .child(transcript::activity_title(doc.handle.title.clone().into(), doc.active)),
                 )
-                .when(doc.active, |d| {
-                    d.child(div().size(px(6.)).rounded_full().bg(rgb(GREEN)))
-                })
                 .when(doc.retry, |d| d.child(
                     button("reload-child", "Повторить загрузку")
-                        .child(icon("rotate-cw", 17., DIM))
+                        .child(icon("rotate-cw", 17., theme().dim))
                         .on_click(cx.listener(|chat, _, w, cx| chat.read_document(None, w, cx))),
                 ))
                 .into_any_element()
@@ -401,7 +398,7 @@ impl Chat {
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .bg(rgb(BG))
+                .bg(rgb(theme().bg))
                 .rounded_t(self.corners())
                 .pb(bottom + px(8.))
                 .when_some(self.notice, |d, msg| d.child(self.banner(msg, false, cx)))

@@ -1,17 +1,13 @@
 use super::Chat;
 use crate::appearance::CornersFor;
 use gpui::{prelude::*, *};
-pub(super) use crate::palette::*;
-// Desktop Graphite tokens. The dock uses the same one-third blend as kit/frame.rs.
-pub(super) const GREEN: u32 = 0x40dc85;
-pub(super) const RED: u32 = 0xf68682;
-pub(super) const BLUE: u32 = LINK;
+pub(super) use crate::palette::theme;
 pub(super) fn choice_fill() -> Hsla {
-    // Graphite list.active.border, not the text link color (picker.rs).
-    Hsla::from(rgb(MARKED)).opacity(0.22)
+    // Desktop list.active.border, not the text link color (picker.rs).
+    Hsla::from(rgb(theme().marked)).opacity(0.22)
 }
 pub(super) fn selector_border() -> Hsla {
-    crate::shared::selector_border(rgb(INK).into())
+    crate::shared::selector_border(rgb(theme().ink).into())
 }
 pub(super) fn icon(name: &str, size: f32, color: u32) -> Svg {
     svg()
@@ -30,7 +26,7 @@ pub(super) fn small() -> Div {
     div()
         .text_size(px(13.))
         .line_height(px(18.))
-        .text_color(rgb(DIM))
+        .text_color(rgb(theme().dim))
 }
 // The bare target is transparent and has no independent corner policy.
 pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -42,7 +38,7 @@ pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -
         .justify_center()
         .min_h(px(42.))
         .min_w(px(42.))
-        .active(|d| d.bg(rgba(0xffffff16)))
+        .active(|d| d.bg(rgb(theme().ink).opacity(0.09)))
 }
 pub(super) fn action(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
     let label = SharedString::from(label);
@@ -55,9 +51,9 @@ pub(super) fn action(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
 }
 pub(super) fn primary(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
     action(id, label)
-        .bg(rgb(PRIMARY))
-        .text_color(rgb(ON_PRIMARY))
-        .active(|d| d.bg(Hsla::from(rgb(PRIMARY)).blend(rgb(BG).opacity(0.1).into())))
+        .bg(rgb(theme().primary))
+        .text_color(rgb(theme().on_primary))
+        .active(|d| d.bg(Hsla::from(rgb(theme().primary)).blend(rgb(theme().bg).opacity(0.1).into())))
         .font_weight(FontWeight::MEDIUM)
 }
 
@@ -99,7 +95,7 @@ impl Chat {
             .min_h(px(self.look.rows().picker))
             .rounded(self.control_radius())
             .px(px(10.))
-            .active(|el| el.bg(rgba(0xffffff14)))
+            .active(|el| el.bg(rgb(theme().ink).opacity(0.08)))
     }
 
     /// Keep the accessible name and the displayed text on the same allocation.

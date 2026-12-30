@@ -28,6 +28,12 @@ pub fn system_motion() -> bool {
     SYSTEM_MOTION.load(Ordering::Acquire)
 }
 
+/// Called by Chat on the GPUI thread, at launch and on committed changes.
+pub(crate) fn set_ui_scale_percent(percent: u8) {
+    let percent = (percent.clamp(85, 130) + 2) / 5 * 5;
+    host::set_ui_scale_percent(percent);
+}
+
 static CAN_GO_BACK: AtomicBool = AtomicBool::new(false);
 
 pub fn set_back_enabled(enabled: bool) {
@@ -55,7 +61,13 @@ pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_attach<'local>(
         let _ = gpui_wgpu::ANDROID_COLR_V1.set(crate::colr_v1::for_params);
         host::start_with_assets(crate::icons::Icons, move |cx| {
             cx.open_window(gpui::WindowOptions::default(), move |window, cx| {
-                cx.new(|cx| ui::Chat::new(os, window, cx))
+                let chat = cx.new(|cx| ui::Chat::new(os, window, cx));
+                // open_window draws synchronously, before the resize callback
+                // can look up this window. Include the saved scale in that draw.
+                if host::apply_ui_scale() {
+                    window.bounds_changed(cx);
+                }
+                chat
             })
             .expect("chat window");
         });

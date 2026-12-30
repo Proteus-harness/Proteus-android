@@ -11,7 +11,7 @@ struct Digits(SharedString, Pixels);
 
 impl RenderOnce for Digits {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        ring_label(self.0, self.1, rgb(INK).into(), window)
+        ring_label(self.0, self.1, rgb(theme().ink).into(), window)
     }
 }
 include!("../../../../branding/metric_count.rs");
@@ -70,7 +70,7 @@ pub(super) fn ring(fraction: f32, scale: f32, color: u32, display: Ring) -> Div 
 }
 
 fn shade(part: &crate::context_map::Part) -> u32 {
-    u32::from_str_radix(part.color.trim_start_matches('#'), 16).unwrap_or(QUIET)
+    u32::from_str_radix(part.color.trim_start_matches('#'), 16).unwrap_or(theme().quiet)
 }
 
 // One hit region, shared by all cells. Touch selects the nearest square;
@@ -81,7 +81,7 @@ fn grid(
     cx: &Context<Chat>,
 ) -> impl IntoElement + use<> {
     use crate::context_map::{CELLS, COLUMNS};
-    let mut colors = [QUIET; CELLS as usize];
+    let mut colors = [theme().quiet; CELLS as usize];
     let mut start = 0;
     for part in parts {
         let end = start + usize::from(part.cells);
@@ -136,7 +136,7 @@ fn grid(
 
 // Desktop declarative notes use small muted text, not chat secondary text.
 pub(super) fn note() -> Div {
-    small().min_w_0().text_xs().text_color(rgb(QUIET))
+    small().min_w_0().text_xs().text_color(rgb(theme().quiet))
 }
 
 use crate::context::percent_of;

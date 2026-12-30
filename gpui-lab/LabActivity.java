@@ -165,6 +165,30 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
         });
     }
     public byte[] identity(byte[] value) throws Exception {return Platform.identity(getApplicationContext(),value);}
+    // The GPUI window survives Activity recreation. Apply its current choice
+    // to the new decor as well, without parsing the Rust preference snapshot.
+    private static volatile boolean lightSurface;
+    public void barIcons(boolean light) {
+        lightSurface = light;
+        runOnUiThread(this::updateBarIcons);
+    }
+    @SuppressWarnings("deprecation")
+    private void updateBarIcons() {
+        if (isDestroyed() || isFinishing()) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController bars = getWindow().getInsetsController();
+            int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                     | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            if (bars != null) bars.setSystemBarsAppearance(lightSurface ? mask : 0, mask);
+        } else {
+            View decor = getWindow().getDecorView();
+            int mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            int flags = decor.getSystemUiVisibility();
+            decor.setSystemUiVisibility(lightSurface ? flags | mask : flags & ~mask);
+            getWindow().setStatusBarColor(lightSurface ? 0xffffffff : 0xff000000);
+            getWindow().setNavigationBarColor(lightSurface ? 0xffffffff : 0xff000000);
+        }
+    }
     public void preferences(String value) {getSharedPreferences("ui",MODE_PRIVATE).edit().putString("appearance",value).apply();}
     public String preferences() {return getSharedPreferences("ui",MODE_PRIVATE).getString("appearance","");}
     @Override protected void onActivityResult(int code,int result,Intent data) {
@@ -188,6 +212,7 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     }
     @Override protected void onResume() {
         super.onResume();
+        updateBarIcons();
         active(true, android.animation.ValueAnimator.areAnimatorsEnabled());
     }
     @Override protected void onPause() {

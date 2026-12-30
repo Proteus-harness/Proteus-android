@@ -12,11 +12,11 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "branding"
 LOCK = OUTPUT / "desktop.json"
-SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
+SOURCES = ("assets/icon.png", "src/ui/theme/palettes/phone.json",
            "vendor/gpui-fast-wgpu/src/fast/colr_v1.rs",
            "src/ui/shared.rs", "src/ui/control_metrics.rs", "src/turn_caption.rs", "crates/remote/src/wire.rs",
            "src/transcript/tool_members.rs",
-           "src/ui/motion/reveal.rs", "src/ui/motion/transition.rs",
+           "src/ui/motion/busy_indicator.rs", "src/ui/motion/reveal.rs", "src/ui/motion/transition.rs",
            "src/ui/chat/spacing.rs", "src/ui/wheel/fades/geometry.rs",
            "vendor/gpui-component/src/theme/contrast.rs")
 
@@ -45,12 +45,8 @@ PARTS = {
         ("fn more_label(hidden:", "pub(super) fn full_reveal_key")]),
     "grid_template.rs": ("vendor/gpui-fast/src/style.rs", [
         ("/// A simplified representation of the grid-template-* value", "/// The CSS styling")]),
-    "strength.rs": ("src/ui/motion/shimmer.rs", [
-        ("pub(in crate::ui) fn strength(", "    pub(in crate::ui) fn new(")]),
     "wave_lift.rs": ("src/ui/motion/wave_dots.rs", [
         ("((phase * std::f32::consts::TAU", "} else {")]),
-    "caption_runs.rs": ("src/ui/motion/shimmer.rs", [
-        ("fn caption_runs(", "#[cfg(test)]")]),
     "stepper.rs": ("src/ui/extensions/declarative/steps.rs", [
         ("/// Height of the track.", "impl Stepper {"),
         ("#[derive(Clone, Copy)]\nstruct Colors", "impl Colors {"),
