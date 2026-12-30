@@ -3,7 +3,7 @@
 use crate::session::{Row, Thread};
 use std::{
     collections::{HashMap, HashSet},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[path = "activity.rs"]
@@ -34,18 +34,15 @@ pub(crate) mod jump {
         }
     }
 
-    pub(crate) fn lift(phase: Option<f32>, index: usize) -> f32 {
-        let Some(phase) = phase else { return 0. };
-        include!("../../branding/wave_lift.rs")
-    }
+    pub(crate) use crate::primitives::motion::wave_lift as lift;
 }
 
-include!("../../branding/timing.rs");
-include!("../../branding/presence.rs");
-
-pub(crate) fn ease_enter(t: f32) -> f32 {
-    1. - (1. - t).powi(3)
-}
+pub(crate) use crate::primitives::motion::SLOW;
+use crate::primitives::motion::{BASE, Presence, destination, ease_enter};
+#[cfg(test)]
+use crate::primitives::motion::{FAST, Tween};
+#[cfg(test)]
+use std::time::Duration;
 
 /// The UI owns input and focus; this retains only a drawing key, never a
 /// popup tree, its event handlers or a second copy of the chat.
@@ -76,19 +73,8 @@ impl<T: Copy> Layer<T> {
         let value = current.or(self.mounted)?;
         let open = current.is_some();
         let target = destination(open);
-        let opacity = if play {
-            self.presence.target(open, now);
-            self.presence.sample(now)
-        } else {
-            // Snapping cannot use the discarded intermediate opacity.
-            // Still advance the clock anchor only on an open-state change.
-            if self.presence.open != open {
-                self.presence.open = open;
-                self.presence.at = now;
-            }
-            self.presence.from = target;
-            target
-        };
+        self.presence.target(open, now);
+        let opacity = self.presence.progress(now, play);
         if !open && opacity == 0. {
             self.mounted = None;
             return None;
@@ -177,26 +163,6 @@ struct Disclosure {
     clock: Presence,
     earliest_row: usize,
     exact: bool,
-    duration_secs: f32,
-}
-
-impl Disclosure {
-    fn sample(&self, now: Instant) -> f32 {
-        let target = destination(self.clock.open);
-        let distance = target - self.clock.from;
-        if distance == 0. {
-            return target;
-        }
-        // Match Presence's interpolation, including its rounded Duration.
-        // Only the duration conversion is moved out of the sampled frame.
-        let elapsed = now.saturating_duration_since(self.clock.at).as_secs_f32();
-        self.clock.from + distance * ease_enter((elapsed / self.duration_secs).min(1.))
-    }
-
-    fn refresh_duration(&mut self) {
-        let distance = (destination(self.clock.open) - self.clock.from).abs();
-        self.duration_secs = SLOW.mul_f32(distance).as_secs_f32();
-    }
 }
 
 #[derive(Default)]
@@ -238,13 +204,11 @@ impl Disclosures {
             entry.exact &= exact && entry.earliest_row == row;
             entry.earliest_row = entry.earliest_row.min(row);
             if entry.clock.target(open, now) {
-                if entry.clock.from == destination(open) {
+                if entry.clock.sample(now) == destination(open) {
                     // A reversal with no distance left needs no clock, but the
                     // last measured height still needs the usual invalidation.
                     self.settled.record(entry.earliest_row, entry.exact);
                     self.active.remove(id);
-                } else {
-                    entry.refresh_duration();
                 }
             }
             return;
@@ -252,14 +216,9 @@ impl Disclosures {
         self.active.insert(
             id.to_owned(),
             Disclosure {
-                clock: Presence {
-                    open,
-                    from: destination(!open),
-                    at: now,
-                },
+                clock: Presence::transition(open, now),
                 earliest_row: row,
                 exact,
-                duration_secs: SLOW.mul_f32(1.).as_secs_f32(),
             },
         );
     }
@@ -316,8 +275,8 @@ impl Disclosures {
     pub(crate) fn progress(&self, id: &str, open: bool, now: Instant) -> Option<f32> {
         self.active
             .get(id)
-            .filter(|entry| entry.clock.open == open)
-            .map(|entry| entry.sample(now))
+            .filter(|entry| entry.clock.is_open() == open)
+            .map(|entry| entry.clock.sample(now))
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -370,7 +329,7 @@ impl Disclosures {
 
     pub(crate) fn advance(&mut self, now: Instant, play: bool) -> bool {
         self.active.retain(|_, entry| {
-            let moving = play && entry.sample(now) != destination(entry.clock.open);
+            let moving = play && entry.clock.sample(now) != destination(entry.clock.is_open());
             if !moving {
                 // An offscreen row can still have an intermediate measured
                 // height. Include it at the next transcript invalidation.
@@ -463,10 +422,14 @@ mod tests {
         for (i, open) in [true, false, true, false, true].into_iter().enumerate() {
             let now = at + Duration::from_micros(33_321 * i as u64);
             d.toggle_at("detail", open, now, 12, true);
-            let entry = &d.active["detail"];
+            let layer_value = d.active["detail"].clock.sample(now);
+            let distance = destination(open) - layer_value;
+            let seconds = SLOW.mul_f32(distance.abs()).as_secs_f32();
             for delay in [0, 1, 13, 7_131_003, 128_000_000, 259_999_999, 260_000_000] {
                 let frame = now + Duration::from_nanos(delay);
-                assert_eq!(entry.sample(frame).to_bits(), entry.clock.sample(frame).to_bits());
+                let elapsed = frame.duration_since(now).as_secs_f32();
+                let expected = layer_value + distance * ease_enter((elapsed / seconds).min(1.));
+                assert_eq!(d.progress("detail", open, frame).unwrap().to_bits(), expected.to_bits());
             }
         }
     }

@@ -1,20 +1,16 @@
 //! Desktop layout and timing with GPUI Mobile's single-window lifecycle.
 use super::*;
-use crate::animation::{FAST, Frame, Layer, SLOW, Tween, ease_enter};
+use crate::animation::{Frame, Layer};
 use crate::appearance::Motion;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-#[path = "../../../branding/busy_indicator.rs"]
-pub(crate) mod busy_indicator;
+pub(crate) use super::surfaces::busy_indicator;
 
 #[path = "indicator_tick.rs"]
 mod indicator_tick;
 pub(super) use indicator_tick::{Ticking, frame_time, pause, phase};
 
-#[path = "../../../branding/reveal.rs"]
-mod reveal;
-use reveal::Reveal;
-include!("../../../branding/preview_reveal.rs");
+use super::surfaces::reveal::{self, preview_with_progress};
 
 pub(super) fn preview(
     key: SharedString,
@@ -25,9 +21,7 @@ pub(super) fn preview(
 ) -> AnyElement {
     preview_with_progress(key, open, progress, peek, full)
 }
-#[path = "../../../branding/transition.rs"]
-mod transition;
-pub(super) use transition::PageTransition;
+pub(super) use super::surfaces::transition::PageTransition;
 
 // gpui-pre requires an explicit conversion for custom elements, whereas
 // Desktop's gpui-fast provides this via a blanket implementation.
@@ -83,7 +77,7 @@ fn rotate_caret(
     glyph
         .with_spring(
             id,
-            SpringAnimation::new(SpringConfig::new(420., 34., 1.)).to(open),
+            SpringAnimation::new(super::surfaces::CARET_SPRING).to(open),
             move |svg, phase| rotate(svg, phase.interpolate(0., angle)),
         )
         .into_any_element()
@@ -136,7 +130,14 @@ pub(super) fn surface<E: Styled + ParentElement, T>(
     } else {
         0.
     };
-    let surface = surface.relative().top(px(offset)).opacity(frame.opacity);
+    shield(surface.relative().top(px(offset)).opacity(frame.opacity), frame)
+}
+
+pub(super) fn popup<E: Styled + ParentElement, T>(surface: E, frame: Frame<T>) -> E {
+    shield(shared::popup_fade(surface.relative(), frame.opacity), frame)
+}
+
+fn shield<E: ParentElement, T>(surface: E, frame: Frame<T>) -> E {
     if frame.closing {
         surface.child(div().absolute().inset_0().occlude())
     } else {

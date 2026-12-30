@@ -25,6 +25,9 @@
 ## Разработка
 
 - [Клиент, проверка и сборка с Forge](gpui-lab/README.md). В `native/` находится библиотека транспорта iroh.
+- [Примитивы интерфейса](vendor/proteus-ui/) импортируются из соседнего `Proteus-ui/kit` командой
+  `python3 ../Proteus-ui/sync.py --write`. Без `--write` она проверяет оба клиента.
+  Для обычной сборки соседние репозитории не требуются.
 - `python3 scripts/sync_desktop.py` проверяет снимок палитры, значка, общих функций интерфейса и протокола по `branding/desktop.json`.
 - Для проверки связи запустите в Desktop тест `tests::android_interop` из пакета `proteus-remote`
   с `--ignored --exact` и абсолютным `PROTEUS_TEST_PAIRING_FILE` в пустом приватном каталоге.

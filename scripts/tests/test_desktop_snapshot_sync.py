@@ -91,12 +91,12 @@ class DesktopSnapshotSync(unittest.TestCase):
             # Refuse a destination collision before updating another resource.
             (branding / "icon.png").unlink()
             (branding / "icon.png").mkdir()
-            (checkout / "src" / "ui" / "shared.rs").write_text("new shared", encoding="utf-8")
+            (checkout / "src" / "turn_caption.rs").write_text("new caption", encoding="utf-8")
             git("add", ".")
             git(*args, "commit", "-qm", "change shared source")
             with self.assertRaises(subprocess.CalledProcessError):
                 refresh()
-            self.assertEqual((branding / "shared.rs").read_text(), "src/ui/shared.rs")
+            self.assertEqual((branding / "turn_caption.rs").read_text(), "src/turn_caption.rs")
 
 
 if __name__ == "__main__":

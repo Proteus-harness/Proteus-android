@@ -1,15 +1,9 @@
 //! The Android viewport has no desktop scrollbar gutter. Paint the same
 //! gradients after the list, but before its floating controls.
 use super::*;
-use crate::geometry::{self, Edges};
-
-mod prefs {
-    pub(super) fn scaled(value: f32) -> gpui::Rems {
-        gpui::rems(value / 16.)
-    }
-}
-include!("../../../branding/scroll_fades.rs");
-include!("../../../branding/bottom_fade.rs");
+use crate::primitives::geometry::Edges;
+use super::surfaces::fades::{CHAT, PANEL, paint};
+pub(super) use super::surfaces::fades::bottom;
 
 pub(super) fn chat(list: ListState) -> impl IntoElement {
     canvas(

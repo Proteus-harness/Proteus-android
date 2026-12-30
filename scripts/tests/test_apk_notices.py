@@ -17,7 +17,8 @@ class NoticeReceiptTests(unittest.TestCase):
             lab = root / "gpui-lab"
             (lab / "assets").mkdir(parents=True)
             (lab / "assets" / "OpenCode-Mobile-MIT.txt").write_text("MIT fallback")
-            (lab / "assets" / "LICENSE-LUCIDE").write_text("Lucide text")
+            (root / "vendor" / "proteus-ui").mkdir(parents=True)
+            (root / "vendor" / "proteus-ui" / "LICENSE-LUCIDE").write_text("Lucide text")
             (root / "LICENSE-APACHE").write_text("Apache fallback")
             mobile = root / "gpui-mobile"
             (mobile / "legal").mkdir(parents=True)

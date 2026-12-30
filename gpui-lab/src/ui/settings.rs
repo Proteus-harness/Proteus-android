@@ -554,7 +554,9 @@ impl Chat {
         let (width, left, height, offset, up) = fit_menu(preferred, anchor, size, safe);
         let inner = self.control_radius();
         let hover = px(self.radii().menu_hover());
-        let menu = col()
+        let menu = shared::popup(
+            col(), rgb(theme().popover).into(), selector_border(), self.corners(),
+        )
             .id(("settings-options", key))
             .role(Role::Menu)
             .aria_label(field.title())
@@ -563,12 +565,8 @@ impl Chat {
             .min_w_0()
             .max_h(height.min(scaled(metrics::MENU_MAX_HEIGHT) + frame_edges))
             .overflow_y_scroll()
-            .rounded(self.corners())
             .p(pad)
             .gap(gap)
-            .border_1()
-            .border_color(selector_border())
-            .bg(rgb(theme().popover))
             .text_sm()
             .line_height(px(20.))
             .occlude()
@@ -621,7 +619,7 @@ impl Chat {
                     })))
             })
             .when(width > px(0.) && height > px(0.), |d| {
-                d.child(motion::surface(menu, frame, 0., cx))
+                d.child(motion::popup(menu, frame))
             })
     }
     pub(super) fn on_settings_page(&self, page: Page) -> bool {

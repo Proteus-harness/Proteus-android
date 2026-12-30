@@ -3,8 +3,7 @@ use crate::appearance::CornersFor;
 use gpui::{prelude::*, *};
 pub(super) use crate::palette::theme;
 pub(super) fn choice_fill() -> Hsla {
-    // Desktop list.active.border, not the text link color (picker.rs).
-    Hsla::from(rgb(theme().marked)).opacity(0.22)
+    crate::shared::choice_fill(rgb(theme().marked).into())
 }
 pub(super) fn selector_border() -> Hsla {
     crate::shared::selector_border(rgb(theme().ink).into())

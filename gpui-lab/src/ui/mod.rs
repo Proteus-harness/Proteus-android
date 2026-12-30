@@ -1,4 +1,6 @@
 //! Mobile chrome over the same GPUI chat surfaces and data as Desktop.
+#[path = "../../../vendor/proteus-ui/gpui/mod.rs"]
+pub(crate) mod surfaces;
 mod child;
 mod components;
 mod composer;

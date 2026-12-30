@@ -219,9 +219,14 @@ rustup toolchain install 1.100.1 --profile minimal --component llvm-tools --targ
 - `compat.py` готовит локальные копии зависимостей в `build/<target>/`, не
   правит кэш Cargo. Для `gpui-pre` он добавляет поддержку дробной высоты строки
   сетки из Desktop: при раскрытии высота зависит от реального содержимого.
-  Переходы, отрисовка Effort и блика берутся из той же версии Desktop через
+  Отрисовка Effort и данные палитры пока приходят из Desktop через
   `scripts/sync_desktop.py`. Проверка из корня: `python3 scripts/sync_desktop.py`.
-  Расчёт карты и подписи токенов обновляются отдельно из репозитория расширений:
+- Общие значки, размеры, анимации и поверхности — [Proteus-ui](../vendor/proteus-ui/).
+  Для меню и виджетов используйте `shared::popup` и `motion::popup`, для раскрытия —
+  `motion::preview`. Область касания, клавиатура и системная настройка движения
+  остаются на стороне Android. Правьте оригинал в `Proteus-ui/kit`, не `vendor`.
+  Импорт из корня Android: `python3 ../Proteus-ui/sync.py --write`.
+- Расчёт карты и подписи токенов обновляются отдельно из репозитория расширений:
   `python3 scripts/sync_desktop.py --from-extensions ../Proteus-desktop-extensions`.
   Для Android системные шрифты регистрируются по файлам
   с устранением дублирующихся путей вместо копирования в память. Для эмодзи

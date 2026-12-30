@@ -774,17 +774,15 @@ impl Chat {
             Panel::ModelList => "list",
             _ => "metrics",
         };
-        let popup = col()
+        let popup = shared::popup(
+            col(), rgb(theme().popover).into(), selector_border(), self.corners(),
+        )
             .id("widget-popup")
             .on_mouse_down(MouseButton::Left, preserve_editor)
             .min_h_0()
             .max_h(limit)
             .w(width)
             .p(px(7.))
-            .border_1()
-            .border_color(selector_border())
-            .bg(rgb(theme().popover))
-            .rounded(self.corners())
             .text_size(px(14.))
             .line_height(px(20.))
             .occlude()
@@ -821,7 +819,7 @@ impl Chat {
                     .occlude()
                     .on_click(cx.listener(|chat, _, w, cx| chat.dismiss_popup(w, cx))),
             ))
-            .child(motion::surface(popup, frame, 0., cx))
+            .child(motion::popup(popup, frame))
             .into_any_element()
     }
 }

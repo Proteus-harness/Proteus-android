@@ -14,10 +14,8 @@ OUTPUT = ROOT / "branding"
 LOCK = OUTPUT / "desktop.json"
 SOURCES = ("assets/icon.png", "src/ui/theme/palettes/phone.json",
            "vendor/gpui-fast-wgpu/src/fast/colr_v1.rs",
-           "src/ui/shared.rs", "src/ui/control_metrics.rs", "src/turn_caption.rs", "crates/remote/src/wire.rs",
+           "src/turn_caption.rs", "crates/remote/src/wire.rs",
            "src/transcript/tool_members.rs",
-           "src/ui/motion/busy_indicator.rs", "src/ui/motion/reveal.rs", "src/ui/motion/transition.rs",
-           "src/ui/chat/spacing.rs", "src/ui/wheel/fades/geometry.rs",
            "vendor/gpui-component/src/theme/contrast.rs")
 
 # Extract only the GPUI-only portions of files whose other items require
@@ -31,12 +29,6 @@ PARTS = {
         ("// Shared GPUI label:", "#[cfg(test)]")]),
     "metric_count.rs": ("src/ui/extensions/declarative/badge/metric.rs", [
         ("/// Keep the narrow rail label", "#[derive(Clone, Copy, Debug,")]),
-    "scroll_fades.rs": ("src/ui/wheel/fades.rs", [
-        ("pub(in crate::ui) const PANEL", "/// Preserve the child's own layout ID.")]),
-    "bottom_fade.rs": ("src/ui/fade.rs", [
-        ("/// A cut multi-line preview", "/// A label clipped at its right edge")]),
-    "preview_reveal.rs": ("src/ui/motion/disclosure.rs", [
-        ("fn preview_with_progress<", "/// Whether `toggled` is animating")]),
     "tool_format.rs": ("src/ui/format.rs", [
         ("/// The first lines of `text`", "const PREVIEW_LINES:"),
         ("/// Russian noun form.", "pub(super) fn plural(")]),
@@ -45,17 +37,10 @@ PARTS = {
         ("fn more_label(hidden:", "pub(super) fn full_reveal_key")]),
     "grid_template.rs": ("vendor/gpui-fast/src/style.rs", [
         ("/// A simplified representation of the grid-template-* value", "/// The CSS styling")]),
-    "wave_lift.rs": ("src/ui/motion/wave_dots.rs", [
-        ("((phase * std::f32::consts::TAU", "} else {")]),
     "stepper.rs": ("src/ui/extensions/declarative/steps.rs", [
         ("/// Height of the track.", "impl Stepper {"),
         ("#[derive(Clone, Copy)]\nstruct Colors", "impl Colors {"),
         ("/// Where the thumb is drawn:", "#[cfg(test)]")]),
-    "timing.rs": ("src/ui/motion/mod.rs", [
-        ("/// Hover-sized changes:", "/// A held pointer"),
-        ("/// A transition started at a moment;", "/// Keys that changed")]),
-    "presence.rs": ("src/ui/motion/popup.rs", [
-        ("fn destination(open: bool)", "pub(in crate::ui) struct Popup<T>")]),
 }
 
 

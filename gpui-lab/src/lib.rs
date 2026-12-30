@@ -30,11 +30,13 @@ mod progress;
 #[cfg(any(test, target_os = "android"))]
 mod layout;
 #[cfg(any(test, target_os = "android"))]
-#[path = "../../branding/spacing.rs"]
-mod spacing;
+#[cfg_attr(test, allow(dead_code))]
+#[path = "../../vendor/proteus-ui/mod.rs"]
+mod primitives;
 #[cfg(any(test, target_os = "android"))]
-#[path = "../../branding/geometry.rs"]
-mod geometry;
+use primitives::control_metrics;
+#[cfg(target_os = "android")]
+use primitives::spacing;
 #[cfg(any(test, target_os = "android"))]
 #[path = "../../branding/tool_members.rs"]
 mod tool_members;
@@ -59,17 +61,12 @@ mod slider;
 #[cfg(any(test, target_os = "android"))]
 mod transcript_actions;
 #[cfg(any(test, target_os = "android"))]
-#[cfg_attr(test, allow(dead_code))]
-#[path = "../../branding/control_metrics.rs"]
-mod control_metrics;
-#[cfg(target_os = "android")]
-#[path = "../../branding/shared.rs"]
-mod shared;
-#[cfg(any(test, target_os = "android"))]
 #[path = "../../branding/turn_caption.rs"]
 mod turn_caption;
 #[cfg(target_os = "android")]
 mod ui;
+#[cfg(target_os = "android")]
+use ui::surfaces::controls as shared;
 #[path = "../../branding/wire.rs"]
 mod wire;
 

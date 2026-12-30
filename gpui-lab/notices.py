@@ -33,7 +33,7 @@ def main():
     print(Path(mobile['manifest_path']).parent)
     terms = defaultdict(list)
     mit = Path('assets/OpenCode-Mobile-MIT.txt').read_text()
-    terms[Path("assets/LICENSE-LUCIDE").read_text()].append("Lucide icons via gpui-kit-assets 0.13.0")
+    terms[Path("../vendor/proteus-ui/LICENSE-LUCIDE").read_text()].append("Lucide icons via gpui-kit-assets 0.13.0")
     terms[Path('../LICENSE-APACHE').read_text()].append('ZXing core 3.5.4, ZXing authors')
     terms[mit].append('OpenCode Mobile (visual reference)')
     terms[Path('../LICENSE-APACHE').read_text()].append(
