@@ -354,8 +354,7 @@ impl Chat {
                     let text = chat.request_draft.text.trim();
                     let add_free = free && !text.is_empty() && !selected.iter().any(|a| a == text);
                     if selected.is_empty() && !add_free {
-                        chat.notice = Some("Выберите или введите ответ");
-                        cx.notify();
+                        chat.show_action("Выберите или введите ответ", cx);
                         return;
                     }
                     if !last && !add_free {
@@ -412,6 +411,7 @@ impl Chat {
             self.editor_epoch = self.editor_epoch.wrapping_add(1);
         }
         self.question = index;
+        self.receipts.clear();
         self.root.focus(w, cx);
         self.notice = None;
         cx.notify();
@@ -426,13 +426,10 @@ impl Chat {
             .and_then(take_paste_text)
             .filter(|text| !text.is_empty())
         else {
-            self.notice = Some(NO_CLIPBOARD_TEXT);
-            cx.notify();
+            self.show_action(NO_CLIPBOARD_TEXT, cx);
             return;
         };
-        if self.notice == Some(NO_CLIPBOARD_TEXT) {
-            self.notice = None;
-        }
+        self.receipts.clear_if(&[NO_CLIPBOARD_TEXT]);
         self.editor.paste(text);
         self.changed(w, cx);
         self.dismiss(w, cx);
@@ -489,9 +486,7 @@ impl Chat {
             .when(panel == Panel::Sessions, |d| d.overflow_hidden())
             .min_h_0()
             .gap(gap)
-            .when_some(self.notice, |d, n| {
-                d.child(small().text_color(rgb(theme().danger)).child(n))
-            })
+            .when(self.panel == Some(panel), |d| d.children(self.problem(cx)).children(self.receipt(cx)))
             .child(body.when(panel != Panel::Sessions, |d| d.flex_none()));
         let safe = safe_area(window);
         let inset = px(gpui_mobile::keyboard_height() / window.scale_factor()).max(safe.bottom);

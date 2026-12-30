@@ -318,8 +318,7 @@ impl Chat {
             return;
         }
         if let Err(error) = validate_send_size(&self.editor.text, self.attachment.as_deref()) {
-            self.notice = Some(error.label());
-            cx.notify();
+            self.show_action(error.label(), cx);
             return;
         }
         self.submit_editor(w, cx);

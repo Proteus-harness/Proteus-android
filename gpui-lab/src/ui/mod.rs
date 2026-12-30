@@ -5,6 +5,7 @@ mod child;
 mod components;
 mod composer;
 mod fades;
+mod feedback;
 mod link;
 pub(crate) mod motion;
 mod panels;
@@ -126,6 +127,7 @@ pub struct Chat {
     retry: u8,
     retry_deadline: Option<Instant>,
     notice: Option<&'static str>,
+    receipts: feedback::Receipts,
     visit: u64,
     link: Option<Arc<Link>>,
     watch: Option<link::Watch>,
@@ -253,6 +255,7 @@ impl Chat {
             retry: 0,
             retry_deadline: None,
             notice: None,
+            receipts: Default::default(),
             visit: 0,
             link: None,
             watch: None,
@@ -514,6 +517,7 @@ impl Chat {
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(s) = this.selected.take() {
                                 this.copy(s.text[s.range].to_owned(), s.target, false, cx);
+                                this.show_action(crate::primitives::feedback::COPIED, cx);
                             }
                         })),
                 )
@@ -635,6 +639,7 @@ impl Chat {
         if self.picking || self.connecting {
             return;
         }
+        self.receipts.reset();
         self.demo = true;
         self.notice = None;
         self.dismiss(w, cx);
@@ -678,6 +683,7 @@ impl Render for Chat {
         // Follow its actual bottom edge on the way down as well as up.
         let bottom = ime.max(safe.bottom);
         self.advance_glide(w, cx);
+        self.receipts.sample(w, cx);
         let panel = motion::frame(&mut self.panel_layer, self.panel, w, cx);
         if panel.is_none_or(|frame| frame.value != Panel::ModelList) {
             *self.model_viewport.get_mut() = Default::default();
@@ -753,44 +759,15 @@ impl Render for Chat {
                                 .bg(rgb(theme().bg))
                                 .rounded_t(self.corners())
                                 .pb(bottom + px(9.))
-                                .when_some(self.notice, |d, n| d.child(self.banner(n, false, cx)))
-                                .when(self.unconfirmed, |d| {
-                                    d.child(self.banner(
-                                        "Нет подтверждения. Сверьте переписку перед повтором.",
-                                        true,
-                                        cx,
-                                    ))
-                                })
-                                .when_some(self.waiting_for_chat(), |d, status| {
-                                    d.child(
-                                        row()
-                                            .px(px(14.))
-                                            .gap(px(12.))
-                                            .child(small().child(status.label()))
-                                            .when(status == ChatWait::Offline, |r| {
-                                                r.child(
-                                                    action("retry-link", "Подключиться").on_click(
-                                                        cx.listener(|chat, _, w, cx| {
-                                                            chat.connect(None, w, cx)
-                                                        }),
-                                                    ),
-                                                )
-                                            })
-                                            .when(status == ChatWait::Unavailable, |r| {
-                                                r.child(
-                                                    action("choose-session", "Открыть сессии")
-                                                        .on_click(cx.listener(|chat, _, w, cx| {
-                                                            chat.show_sessions(w, cx)
-                                                        })),
-                                                )
-                                            }),
-                                    )
-                                })
+                                .when(self.panel.is_none(), |d| d.children(self.connection_status(cx)))
+                                .when(self.unconfirmed, |d| d.child(self.delivery_status(cx)))
                                 .map(|body| {
                                     if self.active.is_some() || self.demo {
-                                        body.child(self.transcript(jump, cx)).child(self.composer(w, turn, cx))
+                                        body.child(self.transcript(jump, cx))
+                                            .when(self.panel.is_none(), |d| d.children(self.receipt(cx)))
+                                            .child(self.composer(w, turn, cx))
                                     } else {
-                                        body.child(self.welcome(cx))
+                                        body.child(self.welcome(cx)).when(self.panel.is_none(), |d| d.children(self.receipt(cx)))
                                     }
                                 }),
                         )
@@ -821,26 +798,6 @@ impl Render for Chat {
     }
 }
 impl Chat {
-    fn banner(&self, text: &'static str, uncertain: bool, cx: &Context<Self>) -> Stateful<Div> {
-        row()
-            .id(if uncertain { "uncertain" } else { "notice" })
-            .px(px(12.))
-            .flex_none()
-            .bg(rgb(theme().surface))
-            .child(small().flex_1().text_color(rgb(theme().ink)).child(text))
-            .child(
-                button("hide", "Закрыть")
-                    .child(icon("x", 16., theme().dim))
-                    .on_click(cx.listener(move |chat, _, _, cx| {
-                        if uncertain {
-                            chat.unconfirmed = false;
-                        } else {
-                            chat.notice = None;
-                        }
-                        cx.notify();
-                    })),
-            )
-    }
     fn system_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         // If Android delivered Back to GPUI while the IME is still visible,
         // hide only the keyboard. A later Back can close the sheet or search.

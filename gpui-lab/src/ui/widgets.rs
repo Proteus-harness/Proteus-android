@@ -788,9 +788,7 @@ impl Chat {
             .line_height(px(20.))
             .occlude()
             .when(panel != Panel::ModelList && !map && !quota, |d| d.overflow_y_scroll())
-            .when_some(self.notice, |d, n| {
-                d.child(small().text_color(rgb(theme().danger)).child(n))
-            })
+            .when(self.panel == Some(panel), |d| d.children(self.problem(cx)).children(self.receipt(cx)))
             .child(
                 motion::PageTransition::new(
                     "widget-page",

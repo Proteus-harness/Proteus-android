@@ -1,6 +1,7 @@
 //! Desktop's activity rules for the part of a run exposed by the phone wire.
 use crate::{
     appearance::Motion,
+    primitives::feedback::{Clock, MODEL_WAIT, THINKING},
     session::ToolStatus,
     wire::{Message, Role},
 };
@@ -31,14 +32,33 @@ pub(crate) fn sweep(elapsed: Duration) -> (f32, Duration) {
     (phase, Duration::from_nanos(next - ns))
 }
 
-pub(crate) fn run_seconds(start: Instant, frame: Instant) -> (u64, Instant) {
-    let seconds = frame.saturating_duration_since(start).as_secs();
-    (seconds, start + Duration::from_secs(seconds + 1))
+#[derive(Clone, Copy)]
+pub(crate) struct Stopwatch {
+    observed: Instant,
+    initial: Duration,
+    clock: Clock,
+}
+
+impl Stopwatch {
+    pub fn run(now: Instant) -> Self {
+        Self { observed: now, initial: Duration::ZERO, clock: Clock::Run }
+    }
+
+    pub fn delayed(ms: u64, now: Instant) -> Self {
+        Self { observed: now, initial: Duration::from_millis(ms), clock: Clock::Delayed }
+    }
+
+    pub fn sample(self, frame: Instant) -> (Option<String>, Instant) {
+        let age = self.initial + frame.saturating_duration_since(self.observed);
+        // Only add a bounded delay to a local Instant, never a remote timestamp.
+        let next = frame.max(self.observed) + self.clock.next_update(age).saturating_sub(age);
+        (self.clock.label(age), next)
+    }
 }
 
 /// Called on a snapshot, never on animation frames. Summary prose is not
 /// a tool name or an authoritative phase of a run.
-pub(crate) fn caption(live: &[Message]) -> (&str, bool) {
+pub(crate) fn caption(live: &[Message], wait_ms: Option<u64>) -> (&str, bool, Option<u64>) {
     let mut last = true;
     for row in live.iter().rev().filter(|m| !m.id.starts_with("queued-")) {
         if matches!(row.role, Role::Tool)
@@ -46,11 +66,14 @@ pub(crate) fn caption(live: &[Message]) -> (&str, bool) {
             && let Some(name) = row.tool_name.as_deref().filter(|s| !s.is_empty())
         {
             let text = if name == "code_mode" { "Code Mode" } else { name };
-            return (text, last && row.child.is_none());
+            return (text, last && row.child.is_none(), None);
         }
         last = false;
     }
-    ("Думаю", false)
+    match wait_ms {
+        Some(age) => (MODEL_WAIT, false, Some(age)),
+        None => (THINKING, false, None),
+    }
 }
 
 /// Exactly one owner for the caption. The stopwatch belongs only to a live
@@ -92,12 +115,26 @@ mod tests {
                 "id": "queued-9", "role": "user", "text": "В очереди · Дальше", "streaming": false
             })).unwrap(),
         ];
-        assert_eq!(caption(&rows), ("Code Mode", true));
+        assert_eq!(caption(&rows, Some(1000)), ("Code Mode", true, None));
         rows[1].tool_status = Some("failed".into());
-        assert_eq!(caption(&rows), ("read_file", false));
+        assert_eq!(caption(&rows, Some(1000)), ("read_file", false, None));
         rows[0].tool_status = Some("interrupted".into());
-        assert_eq!(caption(&rows), ("Думаю", false));
-        assert_eq!(caption(&[]), ("Думаю", false));
+        assert_eq!(caption(&rows, None), ("Думаю", false, None));
+        assert_eq!(caption(&[], None), ("Думаю", false, None));
+    }
+
+    #[test]
+    fn delayed_timer_uses_desktop_age_not_the_phone_wall_clock() {
+        let start = Instant::now();
+        assert_eq!(caption(&[], Some(2700)), ("Ожидаю модель…", false, Some(2700)));
+        let watch = Stopwatch::delayed(2700, start);
+        let first = start + Duration::from_millis(300);
+        assert_eq!(watch.sample(start), (None, first));
+        assert_eq!(watch.sample(first), (Some("3 с".into()), first + Duration::from_secs(1)));
+        let late = start + Duration::from_secs(40);
+        assert_eq!(watch.sample(late).0, Some("42 с".into()));
+        assert_eq!(Stopwatch::delayed(42700, late).sample(late), watch.sample(late));
+        assert!(Stopwatch::delayed(u64::MAX, late).sample(late).1 > late);
     }
 
     #[test]
@@ -119,8 +156,9 @@ mod tests {
         thread.replace(state.clone());
         assert!(thread.thinking());
         let sec = Duration::from_secs(1);
-        assert_eq!(run_seconds(start, start), (0, start + sec));
-        assert_eq!(run_seconds(start, start + sec - Duration::from_nanos(1)), (0, start + sec));
+        let run = Stopwatch::run(start);
+        assert_eq!(run.sample(start), (Some("0 с".into()), start + sec));
+        assert_eq!(run.sample(start + sec - Duration::from_nanos(1)), (Some("0 с".into()), start + sec));
         state.messages.push(serde_json::from_value(serde_json::json!({
             "id": "reply", "role": "assistant", "text": "Ответ", "streaming": true
         })).unwrap());
@@ -130,8 +168,8 @@ mod tests {
         thread.replace(state);
         assert!(thread.thinking());
         let resumed = start + Duration::from_millis(12_450);
-        assert_eq!(run_seconds(start, resumed), (12, start + sec * 13));
-        assert_eq!(run_seconds(start, start + sec * 13), (13, start + sec * 14));
+        assert_eq!(run.sample(resumed), (Some("12 с".into()), start + sec * 13));
+        assert_eq!(run.sample(start + sec * 13), (Some("13 с".into()), start + sec * 14));
     }
 
     #[test]

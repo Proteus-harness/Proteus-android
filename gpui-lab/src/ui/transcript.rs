@@ -1180,6 +1180,21 @@ impl Chat {
                             _ => {
                                 let text = if matches!(m.role, Role::Assistant) {
                                     self.answer(m, cx)
+                                } else if matches!(m.role, Role::System) {
+                                    let text = SharedString::from(m.text.as_str());
+                                    let visit = self.visit;
+                                    surfaces::feedback::system_note(rgb(theme().dim).into())
+                                        .text_size(px(13.)).line_height(px(18.))
+                                        .child(div().id(("system-note", k)).role(gpui::Role::Button)
+                                            .aria_label("Скопировать системное сообщение")
+                                            .child(self.selectable(k, text.clone(), vec![], cx))
+                                            .on_click(cx.listener(move |chat, _, _, cx| {
+                                                if chat.visit == visit && chat.selected.is_none() && chat.panel.is_none() {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                                                    chat.show_action(crate::primitives::feedback::COPIED, cx);
+                                                }
+                                            })))
                                 } else {
                                     small().child(self.selectable(k, m.text.as_str(), vec![], cx))
                                 };
@@ -1466,6 +1481,10 @@ impl Chat {
             let heading = self.tool_line(("tool", k), name.clone())
                 .child(status_glyph(glyph, color))
                 .child(activity.name(&m.id, name))
+                .when(self.ready && self.document.is_none() && self.thread.busy()
+                    && ToolStatus::for_message(m) == ToolStatus::Running
+                    && matches!(m.tool_name.as_deref(), Some("exec_command" | "shell" | "write_stdin")),
+                    |d| d.child(activity::CommandTimer))
                 .when_some(layout.and_then(|l| l.patch), |d, (a, b)| {
                     d.child(small().text_color(rgb(theme().success)).child(format!("+{a}")))
                         .child(small().text_color(rgb(theme().danger)).child(format!("−{b}")))
@@ -1649,18 +1668,15 @@ impl Chat {
 
         let (text, partial) = self.thread.answer_with_coverage(end);
         if text.is_empty() {
-            self.notice = Some(if !partial {
+            self.show_action(if !partial {
                 EMPTY
             } else if self.thread.previous().is_some() {
                 LOAD
             } else {
                 UNAVAILABLE
-            });
-            cx.notify();
+            }, cx);
         } else {
-            if matches!(self.notice, Some(LOAD | UNAVAILABLE | EMPTY)) {
-                self.notice = None;
-            }
+            self.receipts.clear_if(&[LOAD, UNAVAILABLE, EMPTY]);
             self.copy(text, key(id, usize::MAX), partial, cx);
         }
     }

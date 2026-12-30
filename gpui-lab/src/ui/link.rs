@@ -76,7 +76,7 @@ impl Chat {
         }
         self.dismiss(w, cx);
         let Ok(rx) = self.os.pick(kind) else {
-            self.notice = Some("Не удалось открыть приложение Android");
+            self.show_action("Не удалось открыть приложение Android", cx);
             return;
         };
         self.picking = true;
@@ -104,15 +104,15 @@ impl Chat {
                         chat.attachment = Some(Arc::new(file))
                     }
                     Ok(Pick::Error(Failure::TooLarge)) => {
-                        chat.notice = Some("Выберите файл меньше 5 МБ")
+                        chat.show_action("Выберите файл меньше 5 МБ", cx)
                     }
                     Ok(Pick::Cancel) => {}
                     _ => {
-                        chat.notice = Some(if kind == 51 {
+                        chat.show_action(if kind == 51 {
                             "Не удалось прочитать файл"
                         } else {
                             "Не удалось прочитать QR-код. Можно вставить ссылку."
-                        })
+                        }, cx)
                     }
                 }
                 cx.notify();
@@ -124,7 +124,7 @@ impl Chat {
         match Ticket::parse(&s) {
             Ok(ticket) => self.connect(Some(ticket), w, cx),
             Err(e) => {
-                self.notice = Some(e.label());
+                self.show_action(e.label(), cx);
                 cx.notify();
             }
         }
@@ -369,6 +369,7 @@ impl Chat {
     }
 
     fn stop_visit(&mut self) {
+        self.receipts.reset();
         if let Some(link) = &self.link {
             link.stop_prefetch();
         }
@@ -1025,6 +1026,12 @@ impl Chat {
                         if let Some(cursor) = history {
                             chat.pager.failed = Some(cursor);
                             chat.pager.stale = e == Failure::Stale;
+                        } else if write {
+                            // An uncertain delivery owns a persistent acknowledgement
+                            // instead of a second temporary send error.
+                            if !chat.unconfirmed {
+                                chat.show_action(e.label(), cx);
+                            }
                         } else if !tool_detail || chat.notice.is_none() {
                             chat.notice = Some(e.label());
                         }

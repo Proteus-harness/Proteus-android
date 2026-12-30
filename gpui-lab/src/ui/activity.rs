@@ -1,7 +1,7 @@
 //! The run survives streaming, prompts and virtual-list unmounts; its painted
 //! caption and stopwatch subscribe independently, only where actually shown.
 use super::*;
-use crate::animation::activity::{self as model, Placement};
+use crate::animation::activity::{self as model, Placement, Stopwatch};
 
 use crate::ui::motion::busy_indicator::caption_runs;
 
@@ -55,6 +55,7 @@ pub(in crate::ui) struct Activity {
     inline: bool,
     queued: usize,
     elapsed: Entity<Elapsed>,
+    model_elapsed: Option<Entity<Elapsed>>,
 }
 
 impl Activity {
@@ -69,22 +70,42 @@ impl Activity {
 
 impl Render for Activity {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().flex_initial().min_w_0().max_w_full().truncate()
+        surfaces::feedback::activity().flex_initial().max_w_full().truncate()
             .text_size(px(14.)).line_height(px(20.))
             .child(sweep(&self.text, w, cx))
     }
 }
 
-struct Elapsed(Instant);
+struct Elapsed(Stopwatch);
 
 impl Render for Elapsed {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (age, next) = model::run_seconds(self.0, motion::frame_time(cx));
-        motion::Ticking {
-            child: div().flex_none().text_size(px(14.)).line_height(px(20.))
-                .text_color(rgb(theme().dim)).child(format!("{age} с")),
-            second: Some(next),
-        }
+        let (text, next) = self.0.sample(motion::frame_time(cx));
+        let timer = surfaces::feedback::timer(rgb(theme().dim).into())
+            .text_size(px(14.)).line_height(px(20.));
+        // The paint-only subscription needs a nonzero, visible anchor even
+        // before the first delayed tick. Offscreen timers never keep it alive.
+        let child = match text {
+            Some(label) => timer.child(label),
+            None => timer.size(px(1.)),
+        };
+        motion::Ticking { child, second: Some(next) }
+    }
+}
+
+// Start at first observed execution, never at approval or at a timestamp
+// from a different device's wall clock. The enclosing tool row supplies its ID.
+#[derive(IntoElement)]
+pub(super) struct CommandTimer;
+
+impl RenderOnce for CommandTimer {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        w.with_global_id("command-elapsed".into(), |id, w| {
+            w.with_element_state(id, |old: Option<Entity<Elapsed>>, _| {
+                let view = old.unwrap_or_else(|| cx.new(|_| Elapsed(Stopwatch::delayed(0, Instant::now()))));
+                (view.clone(), view)
+            })
+        })
     }
 }
 
@@ -110,12 +131,22 @@ impl Chat {
             self.thinking = None;
             return;
         }
-        let (text, inline) = model::caption(&state.messages);
+        let (text, inline, age) = model::caption(&state.messages, state.model_wait_ms);
+        let now = Instant::now();
+        let waiting = age.map(|ms| Stopwatch::delayed(ms, now));
         let queued = state.messages.iter().rev().take_while(|m| m.id.starts_with("queued-")).count();
         if !reset && self.thread.tail.run_id == state.run_id && let Some(view) = &self.thinking {
             view.update(cx, |view, cx| {
                 view.queued = queued;
                 view.inline = inline;
+                match (waiting, &view.model_elapsed) {
+                    (Some(timer), Some(entity)) => entity.update(cx, |elapsed, cx| {
+                        elapsed.0 = timer;
+                        cx.notify();
+                    }),
+                    (Some(timer), None) => view.model_elapsed = Some(cx.new(|_| Elapsed(timer))),
+                    (None, _) => view.model_elapsed = None,
+                }
                 if view.text.as_ref() != text {
                     view.text = text.into();
                     cx.notify();
@@ -124,8 +155,9 @@ impl Chat {
         } else {
             // The wire has a run ID but no start timestamp. Anchor on first
             // observation even if the first snapshot already streams text.
-            let elapsed = cx.new(|_| Elapsed(Instant::now()));
-            self.thinking = Some(cx.new(|_| Activity { text: text.into(), inline, queued, elapsed }));
+            let elapsed = cx.new(|_| Elapsed(Stopwatch::run(now)));
+            let model_elapsed = waiting.map(|timer| cx.new(|_| Elapsed(timer)));
+            self.thinking = Some(cx.new(|_| Activity { text: text.into(), inline, queued, elapsed, model_elapsed }));
         }
     }
 
@@ -163,13 +195,15 @@ impl Chat {
     pub(super) fn activity_footer(&self, index: usize, cx: &App) -> Div {
         // Reserve the same 24px timestamp line when the caption moves into a
         // tool. No hidden view, no extra remeasurement on a chain toggle.
-        let line = row().h(px(24.)).min_w_0();
+        let line = surfaces::feedback::activity().h(px(24.));
         let Some(caption) = &self.thinking else { return line };
         let (placement, chain) = self.activity_placement(index, caption.read(cx));
         if placement != Placement::Footer {
             return line;
         }
+        // Compact chains already own a root-run timer in their header.
         line.when(chain, |line| line.pl_4()).child(caption.clone())
+            .when(!chain, |line| line.gap_2().children(caption.read(cx).model_elapsed.clone()))
     }
 }
 

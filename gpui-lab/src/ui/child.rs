@@ -401,7 +401,8 @@ impl Chat {
                 .bg(rgb(theme().bg))
                 .rounded_t(self.corners())
                 .pb(bottom + px(8.))
-                .when_some(self.notice, |d, msg| d.child(self.banner(msg, false, cx)))
+                .children(self.problem(cx))
+                .children(self.receipt(cx))
                 .when(self.items.is_empty() && self.notice.is_none(), |d| {
                     d.child(small().p_4().child(if self.ready {
                         "Нет сообщений"

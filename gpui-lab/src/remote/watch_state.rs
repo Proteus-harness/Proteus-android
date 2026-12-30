@@ -22,6 +22,7 @@ enum Field {
     Chat,
     Title,
     RunId,
+    ModelWaitMs,
     Context,
     LiveUsage,
     Quota,
@@ -69,6 +70,7 @@ impl<'de, M: MapAccess<'de>> MapAccess<'de> for Body<'_, M> {
                 Some(Field::Chat) => "chat",
                 Some(Field::Title) => "title",
                 Some(Field::RunId) => "run_id",
+                Some(Field::ModelWaitMs) => "model_wait_ms",
                 Some(Field::Context) => "context",
                 Some(Field::LiveUsage) => "live_usage",
                 Some(Field::Quota) => {
@@ -139,6 +141,21 @@ mod tests {
             serde_json::to_vec(&a).unwrap(),
             serde_json::to_vec(&b).unwrap()
         );
+    }
+
+    #[test]
+    fn model_wait_does_not_disable_direct_watch_or_require_an_updated_host() {
+        let mut frame = json!({"type":"state", "chat":"a", "title":"", "requests":[],
+            "run_id":"r", "truncated":false, "messages":[]});
+        for age in [None, Some(0), Some(9400)] {
+            if let Some(ms) = age {
+                frame["model_wait_ms"] = json!(ms);
+            }
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            let state = serde_json::from_slice::<WatchState>(&bytes).unwrap().0;
+            assert_eq!(state.model_wait_ms, age);
+            direct_and_previous(&bytes);
+        }
     }
 
     #[test]
