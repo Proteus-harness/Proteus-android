@@ -75,7 +75,9 @@ fn replace_virtual_rows(
             // If the old Activity cuts off a fully stable prefix, none of
             // those earlier rows can acquire a queue marker. Revisit its
             // last content row just like any other boundary, not raw zero.
-            let first = if had_activity && first == prefix.len() && first >= 512 {
+            let first = if had_activity && first == prefix.len()
+                && (first >= 512 || prefix.last().is_some_and(|row| matches!(row, Row::Tools(range, _) if range.len() >= 512)))
+            {
                 first - 1
             } else {
                 first
@@ -264,6 +266,54 @@ fn stable_rows_before_existing_activity_keep_their_group_measurements() {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stable_wide_tool_group_before_activity_keeps_its_projection() {
+    use crate::wire::{HistoryCursor, HistoryPage, Message, Role, State, ToolLayout};
+    use uuid::Uuid;
+
+    let cursor = |before| HistoryCursor {
+        before, text_end: None, watch: Uuid::from_u128(1), epoch: Uuid::from_u128(2),
+    };
+    const N: usize = 5000;
+    let row = |i| Message {
+        id: if i > N { format!("queued-{i}") } else { format!("row-{i}") },
+        text: format!("content {i}"),
+        role: if i <= N { Role::Tool } else { Role::User },
+        streaming: false, outside_context: false, tool_name: None, tool_status: None,
+        prefix: None, timestamp_ms: None, child: None, turn: None,
+        tool_layout: (i <= N).then(|| ToolLayout {
+            chain: Some("wide-chain".into()), parent: None, watch: None, calls: None, lines: None, patch: None,
+        }),
+    };
+    let mut thread = Thread::default();
+    let mut next = State {
+        chat: "archive".into(), messages: (N + 1..N + 3).map(row).collect(),
+        older: Some(cursor(N + 1)), run_id: Some("run".into()), ..State::default()
+    };
+    thread.replace_and_measure(next.clone(), true);
+    for start in (1..N + 1).step_by(100).rev() {
+        assert!(thread.prepend(cursor(start + 100), HistoryPage {
+            messages: (start..start + 100).map(row).collect(), older: Some(cursor(start)), clipped: false,
+        }));
+    }
+    let mut old = Vec::new();
+    thread.for_each_display_row_from(0, true, true, None, |row| old.push(row));
+    let activity = old.iter().position(|row| matches!(row, Row::Activity)).unwrap();
+    assert!(matches!(&old[activity - 1], Row::Tools(range, _) if range.start == 0 && range.end == N));
+    if let Row::Tools(_, status) = &old[activity - 1] {
+        status.set(Default::default()).unwrap();
+    }
+    next.messages[1].text = "updated queued text".into();
+    let stable = thread.replace_and_measure(next, true).stable_rows;
+    assert!(stable > N);
+    let mut fresh = Vec::new();
+    thread.for_each_display_row_from(0, thread.thinking(), true, None, |row| fresh.push(row));
+    assert_eq!(replace_virtual_rows(&thread, &mut old, stable, true, true), activity);
+    assert_eq!(old, fresh);
+    assert!(matches!(&old[activity - 1], Row::Tools(_, status) if status.get().is_some()));
 }
 
 #[cfg(test)]

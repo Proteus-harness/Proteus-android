@@ -110,23 +110,65 @@ struct CaptionCache {
 /// in exceptionally long archives where extra exact scans would add up.
 const COMPACT_ARCHIVE_ROWS: usize = 128 * 1024;
 
+// Only already-keyed fingerprints use this table hasher. RandomState
+// still hashes raw (possibly untrusted) message IDs and is independently
+// seeded for every index. Repeat compact bits before multiplying so both
+// 32- and 64-bit hashbrown tags have entropy.
+#[derive(Default)]
+struct FingerprintHasher(u64);
+
+impl std::hash::Hasher for FingerprintHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        let value = u64::from(value);
+        self.write_u64((value << 32) | value);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = self.0.rotate_left(19) ^ value.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+struct FingerprintIndex<K> {
+    raw: std::hash::RandomState,
+    values: HashSet<K, std::hash::BuildHasherDefault<FingerprintHasher>>,
+}
+
+impl<K: Eq + std::hash::Hash> FingerprintIndex<K> {
+    fn with_capacity(rows: usize) -> Self {
+        Self {
+            raw: std::hash::RandomState::new(),
+            values: HashSet::with_capacity_and_hasher(rows, Default::default()),
+        }
+    }
+}
+
 enum ArchiveIds {
-    Compact(HashSet<u32>),
-    Full(HashSet<u64>),
+    Compact(FingerprintIndex<u32>),
+    Full(FingerprintIndex<u64>),
 }
 
 impl ArchiveIds {
     fn with_capacity(rows: usize) -> Self {
         if rows <= COMPACT_ARCHIVE_ROWS {
-            Self::Compact(HashSet::with_capacity(rows))
+            Self::Compact(FingerprintIndex::with_capacity(rows))
         } else {
-            Self::Full(HashSet::with_capacity(rows))
+            Self::Full(FingerprintIndex::with_capacity(rows))
         }
     }
 
     fn build<'a>(rows: impl ExactSizeIterator<Item = &'a Message>, full: bool) -> Self {
         let mut index = if full {
-            Self::Full(HashSet::with_capacity(rows.len()))
+            Self::Full(FingerprintIndex::with_capacity(rows.len()))
         } else {
             Self::with_capacity(rows.len())
         };
@@ -137,29 +179,29 @@ impl ArchiveIds {
 
     fn hasher(&self) -> &std::hash::RandomState {
         match self {
-            Self::Compact(index) => index.hasher(),
-            Self::Full(index) => index.hasher(),
+            Self::Compact(index) => &index.raw,
+            Self::Full(index) => &index.raw,
         }
     }
 
     fn contains(&self, hash: u64) -> bool {
         match self {
-            Self::Compact(index) => index.contains(&(hash as u32)),
-            Self::Full(index) => index.contains(&hash),
+            Self::Compact(index) => index.values.contains(&(hash as u32)),
+            Self::Full(index) => index.values.contains(&hash),
         }
     }
 
     fn might_overlap(&self, ids: &HashSet<&str>) -> bool {
         match self {
-            Self::Compact(index) => ids.iter().any(|id| index.contains(&(index.hasher().hash_one(*id) as u32))),
-            Self::Full(index) => ids.iter().any(|id| index.contains(&index.hasher().hash_one(*id))),
+            Self::Compact(index) => ids.iter().any(|id| index.values.contains(&(index.raw.hash_one(*id) as u32))),
+            Self::Full(index) => ids.iter().any(|id| index.values.contains(&index.raw.hash_one(*id))),
         }
     }
 
     fn extend(&mut self, hashes: impl Iterator<Item = u64>) {
         match self {
-            Self::Compact(index) => index.extend(hashes.map(|hash| hash as u32)),
-            Self::Full(index) => index.extend(hashes),
+            Self::Compact(index) => index.values.extend(hashes.map(|hash| hash as u32)),
+            Self::Full(index) => index.values.extend(hashes),
         }
     }
 
@@ -176,6 +218,77 @@ mod archive_tests;
 // Bound both many small rows and a few very large answer fragments.
 const PREFETCH_ARCHIVE_ROWS: usize = 4096;
 const PREFETCH_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(test)]
+#[test]
+fn fingerprint_table_preserves_keyed_membership_and_compact_collisions() {
+    for capacity in [20, COMPACT_ARCHIVE_ROWS + 1] {
+        let mut index = ArchiveIds::with_capacity(capacity);
+        let raw = index.hasher().clone();
+        let full = capacity > COMPACT_ARCHIVE_ROWS;
+        let present: Vec<_> = (0..1000).map(|i| format!("row-{i}")).collect();
+        let hashes: HashSet<_> = present.iter().map(|id| raw.hash_one(id.as_str())).collect();
+        index.extend(hashes.iter().copied());
+        let compact: HashSet<_> = hashes.iter().map(|hash| *hash as u32).collect();
+        for n in 0..2000 {
+            let id = format!("row-{n}");
+            let hash = raw.hash_one(id.as_str());
+            let expected = if full { hashes.contains(&hash) } else { compact.contains(&(hash as u32)) };
+            assert_eq!(index.contains(hash), expected);
+            assert_eq!(index.might_overlap(&HashSet::from([id.as_str()])), expected);
+        }
+    }
+
+    // A positive compact match is still only a candidate; the caller owns
+    // the exact ID comparison and promotion to the full index.
+    let mut compact = ArchiveIds::with_capacity(1);
+    compact.insert(0x1234_5678_0000_0137);
+    assert!(compact.contains(0x9876_5432_0000_0137));
+    let mut full = ArchiveIds::with_capacity(COMPACT_ARCHIVE_ROWS + 1);
+    full.insert(0x1234_5678_0000_0137);
+    assert!(!full.contains(0x9876_5432_0000_0137));
+}
+
+// Only the existing warm, bounded history page admission uses this table.
+// 0 denotes empty; 1..=100 denotes the input row index plus one.
+fn page_id_slot(
+    slots: &[u8; 256],
+    fingerprints: &[u64],
+    rows: &[Message],
+    id: &str,
+    hash: u64,
+) -> Result<(), u8> {
+    let mut slot = hash as u8;
+    loop {
+        let entry = slots[usize::from(slot)];
+        if entry == 0 {
+            return Err(slot);
+        }
+        let index = usize::from(entry) - 1;
+        if fingerprints[index] == hash && rows[index].id == id {
+            return Ok(());
+        }
+        slot = slot.wrapping_add(1);
+    }
+}
+
+fn page_id_slots(
+    rows: &[Message],
+    fingerprints: &mut [u64],
+    raw: &std::hash::RandomState,
+) -> Option<[u8; 256]> {
+    debug_assert!(rows.len() <= 100 && rows.len() == fingerprints.len());
+    let mut slots = [0; 256];
+    for (index, row) in rows.iter().enumerate() {
+        let hash = raw.hash_one(row.id.as_str());
+        let Err(slot) = page_id_slot(&slots, fingerprints, rows, &row.id, hash) else {
+            return None;
+        };
+        fingerprints[index] = hash;
+        slots[usize::from(slot)] = (index + 1) as u8;
+    }
+    Some(slots)
+}
 
 #[derive(Default)]
 pub struct Thread {
@@ -963,24 +1076,28 @@ impl Thread {
     // committed rather than hashing all the IDs again to insert them.
     #[inline(never)]
     fn prepend_indexed_page(&mut self, page: HistoryPage) -> bool {
-        let ids: HashSet<_> = page.messages.iter().map(|m| m.id.as_str()).collect();
         let count = page.messages.len();
-        if ids.len() != count || self.duplicates_live_rows(&ids) {
-            return false;
-        }
         let index = self.archived_ids.as_ref().expect("initialized archive index");
         let mut fingerprints = [0; Self::PREHASHED_PAGE_ROWS];
         let fingerprints = &mut fingerprints[..count];
-        let seen = fingerprints.iter_mut().zip(&page.messages).any(|(slot, row)| {
-            *slot = index.hasher().hash_one(row.id.as_str());
-            index.contains(*slot)
-        });
-        // A positive still needs exact comparison. The regular path upgrades
-        // a compact index on a false positive, so discard the old hashes.
-        if seen && self.duplicates_archived_rows(&ids) {
+        let Some(slots) = page_id_slots(&page.messages, fingerprints, index.hasher()) else {
+            return false;
+        };
+        if self.rows.range(self.start..).any(|row| {
+            let hash = index.hasher().hash_one(row.id.as_str());
+            page_id_slot(&slots, fingerprints, &page.messages, &row.id, hash).is_ok()
+        }) {
             return false;
         }
-        drop(ids);
+        let seen = fingerprints.iter().any(|&hash| index.contains(hash));
+        // The negative path uses only stack storage. Positive fingerprints
+        // still require the existing exact comparison and possible rekey.
+        if seen {
+            let ids: HashSet<_> = page.messages.iter().map(|m| m.id.as_str()).collect();
+            if self.duplicates_archived_rows(&ids) {
+                return false;
+            }
+        }
         self.commit_prepend(page, true, (!seen).then_some(fingerprints))
     }
 
@@ -2200,30 +2317,60 @@ impl ToolGroup {
     }
 }
 
-/// There is at most one tool group crossing the archive boundary. Cache
-/// only its immutable prefix, not one digest for every transcript row.
+/// Cache the immutable crossing prefix and one recently observed completed
+/// archive group, not one digest for every transcript row.
 #[derive(Default)]
-pub(crate) struct ArchivedToolStatus(std::cell::Cell<Option<(usize, usize, ToolGroup)>>);
+pub(crate) struct ArchivedToolStatus(
+    std::cell::Cell<Option<(usize, usize, ToolGroup)>>,
+    std::cell::Cell<Option<(usize, usize, ToolGroup)>>,
+);
 
 impl ArchivedToolStatus {
     pub(crate) fn retain_prefix(&self, stable: usize) {
-        if stable == 0 || self.0.get().is_some_and(|(_, end, _)| end > stable) {
-            self.0.set(None);
+        for memo in [&self.0, &self.1] {
+            if stable == 0 || memo.get().is_some_and(|(_, end, _)| end > stable) {
+                memo.set(None);
+            }
         }
     }
 
     /// A successful history prepend adds rows before the entire old window;
     /// it doesn't edit the old archived rows that this digest represents.
     pub(crate) fn shift_after_prepend(&self, added: usize, archive_end: usize) {
-        self.0.set(self.0.get().and_then(|(start, end, status)| {
-            let shifted_end = end.checked_add(added)?;
-            (shifted_end <= archive_end).then_some((start + added, shifted_end, status))
-        }));
+        for memo in [&self.0, &self.1] {
+            memo.set(memo.get().and_then(|(start, end, status)| {
+                let shifted_end = end.checked_add(added)?;
+                (shifted_end <= archive_end).then_some((start + added, shifted_end, status))
+            }));
+        }
+    }
+
+    #[inline(never)]
+    fn completed(&self, thread: &Thread, range: std::ops::Range<usize>) -> ToolGroup {
+        let digest = match self.1.get() {
+            Some((start, end, mut status)) if range.start <= start && end <= range.end => {
+                if range.start < start {
+                    status = status.extend(thread.rows.range(range.start..start));
+                }
+                if end < range.end {
+                    status = status.extend(thread.rows.range(end..range.end));
+                }
+                status
+            }
+            _ => ToolGroup::collect(thread.rows.range(range.clone())),
+        };
+        self.1.set(Some((range.start, range.end, digest)));
+        digest
     }
 
     pub(crate) fn status(&self, thread: &Thread, range: std::ops::Range<usize>) -> ToolGroup {
         let boundary = thread.retained_history_rows();
         if range.start >= boundary || range.end <= boundary {
+            // Only the oldest projected group can grow repeatedly at the
+            // prepend seam. Other archived groups keep the ordinary route.
+            if range.start == 0 && range.end <= boundary && range.len() >= 128 {
+                return self.completed(thread, range);
+            }
             return ToolGroup::collect(thread.rows.range(range));
         }
         let archived = match self.0.get() {
@@ -3657,6 +3804,34 @@ mod tests {
     }
 
     #[test]
+    fn bounded_page_fingerprints_verify_raw_ids_even_with_colliding_hashes() {
+        let raw = std::hash::RandomState::new();
+        let mut rows = [
+            text("first", Role::User, ""),
+            text("second", Role::User, ""),
+        ];
+        let mut fingerprints = [0; 2];
+        let slots = page_id_slots(&rows, &mut fingerprints, &raw).unwrap();
+        for (row, &hash) in rows.iter().zip(&fingerprints) {
+            assert_eq!(page_id_slot(&slots, &fingerprints, &rows, &row.id, hash), Ok(()));
+        }
+        assert_eq!(fingerprints[0], raw.hash_one("first"));
+        assert_eq!(fingerprints[1], raw.hash_one("second"));
+
+        let colliding = [7, 7];
+        let mut slots = [0u8; 256];
+        slots[7] = 1;
+        // A full hash collision of distinct raw IDs must not reject the page.
+        assert_eq!(page_id_slot(&slots, &colliding, &rows, "second", 7), Err(8));
+        slots[8] = 2;
+        assert_eq!(page_id_slot(&slots, &colliding, &rows, "second", 7), Ok(()));
+        assert_eq!(page_id_slot(&slots, &colliding, &rows, "absent", 7), Err(9));
+
+        rows[1].id = rows[0].id.clone();
+        assert!(page_id_slots(&rows, &mut fingerprints, &raw).is_none());
+    }
+
+    #[test]
     fn long_history_rejects_duplicates_in_archive_and_live_tail() {
         let mut thread = Thread::default();
         thread.replace(page(1200));
@@ -4345,6 +4520,36 @@ mod tests {
             });
             row
         }).collect()
+    }
+
+    #[test]
+    fn archived_completed_tool_digest_reuses_prepended_pages_and_invalidates() {
+        let mut thread = Thread::default();
+        let mut tail = page(300);
+        tail.messages = vec![text("row-1", Role::Assistant, "done")];
+        thread.replace(tail);
+        let memo = ArchivedToolStatus::default();
+        for (start, end) in [(200, 300), (100, 200), (0, 100)] {
+            let mut messages = saved_run(start, 75, 25);
+            messages[0].tool_status = Some(if start == 100 { "failed" } else { "done" }.into());
+            messages[1].outside_context = start == 0;
+            assert!(thread.prepend(cursor(end), HistoryPage {
+                messages, older: (start != 0).then(|| cursor(start)), clipped: false,
+            }));
+            memo.shift_after_prepend(100, thread.retained_history_rows());
+            let range = 0..300 - start;
+            assert_eq!(memo.status(&thread, range.clone()),
+                ToolGroup::collect(thread.rows.range(range)));
+        }
+        assert_eq!(thread.display_rows(), [Row::tools(0..300), Row::Message(300)]);
+        // A smaller subset must not reuse the larger aggregate.
+        let range = 101..229;
+        assert_eq!(memo.status(&thread, range.clone()),
+            ToolGroup::collect(thread.rows.range(range)));
+        memo.retain_prefix(100);
+        assert!(memo.1.get().is_none());
+        memo.retain_prefix(0);
+        assert!(memo.0.get().is_none());
     }
 
     #[test]
