@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "branding"
 LOCK = OUTPUT / "desktop.json"
 SOURCES = ("assets/icon.png", "src/ui/theme/proteus.json",
+           "vendor/gpui-fast-wgpu/src/fast/colr_v1.rs",
            "src/ui/shared.rs", "src/ui/control_metrics.rs", "src/turn_caption.rs", "crates/remote/src/wire.rs",
            "src/transcript/tool_members.rs",
            "src/ui/motion/reveal.rs", "src/ui/motion/transition.rs",

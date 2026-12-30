@@ -1,5 +1,8 @@
 #[cfg(target_os = "android")]
 extern crate gpui as gpui_kit;
+#[cfg(target_os = "android")]
+#[path = "../../branding/colr_v1.rs"]
+mod colr_v1;
 #[cfg(any(test, target_os = "android"))]
 mod animation;
 #[cfg(any(test, target_os = "android"))]

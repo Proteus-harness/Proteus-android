@@ -351,10 +351,16 @@ impl Chat {
         .detach();
     }
     pub(super) fn prefetch_history(&self) {
+        let Some(link) = &self.link else { return };
         if self.ready && self.child.is_none() && !self.pager.stale
-            && let Some(link) = &self.link
+            && let Some(cursor) = self.thread.prefetch_cursor()
+            && self.pager.failed != Some(cursor)
         {
-            link.prefetch(&self.thread.tail.chat, self.thread.previous(), self.thread.older);
+            link.prefetch(&self.thread.tail.chat, Some(cursor), self.thread.older);
+        } else {
+            // A foreground hit may already have credited the next pages.
+            // Retire the whole speculative window, not the reader's Thread.
+            link.stop_prefetch();
         }
     }
 
@@ -809,7 +815,7 @@ impl Chat {
             None
         };
         let write = matches!(q, Query::Do(_));
-        // A speculative page owns a single independent read slot. It must
+        // Foreground paging owns a single independent read slot. It must
         // never swallow a tap on the model picker or clear a send error.
         let history = if let Query::History(cursor) = &q {
             Some(*cursor)
@@ -926,7 +932,6 @@ impl Chat {
                         let added = page.messages.len();
                         let anchor = (added != 0).then(|| chat.anchor_after_prepend(added)).flatten();
                         if chat.thread.prepend(cursor, page) {
-                            chat.prefetch_history();
                             if added == 0 {
                                 chat.refresh_empty_history_page(manual_history);
                             } else {
@@ -1012,6 +1017,9 @@ impl Chat {
                         }
                     }
                     _ => unreachable!(),
+                }
+                if history.is_some() {
+                    chat.prefetch_history();
                 }
                 chat.apply_deferred(w, cx);
                 chat.apply_tool_detail(w, cx);

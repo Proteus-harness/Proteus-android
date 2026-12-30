@@ -426,7 +426,7 @@ mod document_row_tests {
         Message {
             id: index.to_string(), role: Role::Assistant, text: "x 🦀".into(), streaming: true,
             outside_context: false, prefix: None, child: None, timestamp_ms: None,
-            tool_name: None, tool_status: None, tool_layout: None, turn: None,
+            tool_name: None, tool_status: None, tool_span: None, tool_layout: None, turn: None,
         }
     }
 

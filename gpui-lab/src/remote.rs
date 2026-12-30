@@ -315,6 +315,7 @@ fn validate_reply(frame: Reply) -> Result<Reply> {
         }
         Reply::Child { chat, watch, id, before, page } => {
             if !valid(chat) || watch.is_nil() || id.is_nil() || !valid_rows(&page.messages)
+                || !crate::history::valid_spans(&page.messages, page.older.unwrap_or(0), *before)
                 || page.older == Some(0)
                 || before.is_some_and(|n| {
                     let start = page.older.unwrap_or(0);
@@ -1133,6 +1134,7 @@ fn decode_child_rows<'de, D: serde::Deserializer<'de>>(
         tool_name: Option<String>,
         tool_status: Option<String>,
         tool_layout: Option<Metadata<ToolLayout>>,
+        tool_span: Option<Metadata<std::ops::Range<usize>>>,
         turn: Option<Metadata<TurnInfo>>,
         #[serde(flatten)]
         _extra: BTreeMap<String, serde::de::IgnoredAny>,
@@ -1151,6 +1153,7 @@ fn decode_child_rows<'de, D: serde::Deserializer<'de>>(
         tool_name: row.tool_name,
         tool_status: row.tool_status,
         tool_layout: row.tool_layout.map(Metadata::value),
+        tool_span: row.tool_span.map(Metadata::value),
         turn: row.turn.map(Metadata::value),
     })?;
     rows.shrink_to_fit();
@@ -1181,7 +1184,8 @@ fn recent_child_pages_match_bulk_decoding_and_keep_their_exact_row_slots() {
     let id = Uuid::from_u128(2);
     let rows: Vec<_> = (0..43).map(|row| serde_json::json!({
         "id": format!("reply-{row}"),
-        "role": "assistant",
+        "role": "tool",
+        "tool_span": {"start": 200 + row, "end": 201 + row},
         "text": "tool result: \"code\"\nфайл отчёта\t".repeat(37),
         "streaming": false,
         "annotation": {"display": true},

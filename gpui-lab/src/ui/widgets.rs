@@ -535,15 +535,7 @@ impl Chat {
             return body.child(row().min_h(px(36.)).justify_center().child(motion::spinner(14., QUIET)));
         }
         if let Some(f) = model {
-            let name = if f.options.is_empty() {
-                "Модель"
-            } else {
-                let selected = self.thread.selected(f);
-                f.options
-                    .iter()
-                    .find(|item| item.value == selected)
-                    .map_or("Модель", |v| v.name.as_str())
-            };
+            let name = self.thread.model_menu_label(f).unwrap_or("Модель");
             let (entry, title) = self.labeled_line("choose-model", name);
             body = body.child(
                 entry.px_0().min_h(px(self.look.rows().setting))

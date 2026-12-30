@@ -80,6 +80,18 @@ fn replace_virtual_rows(
             } else {
                 first
             };
+            // Several independent summaries may gain their first call in
+            // the new suffix. Revisit the whole contiguous candidate, not
+            // just the last previously unfolded summary.
+            let mut first = first;
+            if compact_tools {
+                while first > 0 && let Some(Row::Tools(range, _)) = prefix.get(first)
+                    && range.len() == 1 && range.start > 0
+                    && thread.rows[range.start - 1].continues_tool_run(&thread.rows[range.start])
+                {
+                    first -= 1;
+                }
+            }
             match prefix.get(first) {
                 Some(Row::Message(raw)) if *raw > 0 => (first, *raw, None),
                 Some(Row::Tools(range, _)) => (
@@ -143,7 +155,7 @@ fn new_activity_keeps_measured_rows_before_an_archived_queue() {
                 role: if (510..540).contains(&i) { Role::Tool } else { Role::User },
                 streaming: false, outside_context: false, tool_name: None, tool_status: None,
                 prefix: None, timestamp_ms: None, child: None, turn: None,
-                tool_layout: (510..540).contains(&i).then(|| ToolLayout {
+                tool_span: None, tool_layout: (510..540).contains(&i).then(|| ToolLayout {
                     chain: Some("spanning".into()), parent: None, watch: None,
                     calls: None, lines: None, patch: None,
                 }),
@@ -203,7 +215,7 @@ fn stable_rows_before_existing_activity_keep_their_group_measurements() {
                 role: if (764..786).contains(&i) { Role::Tool } else { Role::User },
                 streaming: false, outside_context: false, tool_name: None, tool_status: None,
                 prefix: None, timestamp_ms: None, child: None, turn: None,
-                tool_layout: (764..786).contains(&i).then(|| ToolLayout {
+                tool_span: None, tool_layout: (764..786).contains(&i).then(|| ToolLayout {
                     chain: Some("before-queue".into()), parent: None, watch: None,
                     calls: None, lines: None, patch: None,
                 }),
@@ -307,6 +319,26 @@ mod tool_projection_seam_tests {
         assert_eq!(items, fresh, "incremental ungrouped projection drifted");
         replace_virtual_rows(&thread, &mut items, 0, false, true);
         assert_eq!(items, thread.display_rows(), "return to compact preserves tool order");
+    }
+
+    #[test]
+    fn new_call_joins_stable_summary_rows_and_unfolds_them_when_it_leaves() {
+        let mut thread = Thread::default();
+        let mut state = state(1, "unused");
+        state.messages.truncate(4);
+        for (i, m) in state.messages.iter_mut().enumerate() {
+            m.role = crate::wire::Role::Reasoning;
+            m.tool_layout = None;
+            m.tool_span = Some(i + 1..i + 2);
+        }
+        thread.replace(state.clone());
+        let mut items = thread.display_rows();
+        for role in [crate::wire::Role::Tool, crate::wire::Role::Reasoning] {
+            state.messages[3].role = role;
+            let change = thread.replace_and_measure(state.clone(), true);
+            replace_virtual_rows(&thread, &mut items, change.stable_rows, false, true);
+            assert_eq!(items, thread.display_rows());
+        }
     }
 
     #[test]
@@ -588,6 +620,8 @@ impl Chat {
         // The list queues this work outside its own borrow. A newer gesture,
         // transcript reset or explicit jump may have superseded the trigger.
         if self.scroll_revision.get() == revision {
+            // A real gesture can still page near the edge even when passive
+            // overdraw and the background worker have stopped.
             self.pager.scrolled();
             self.preload(w, cx);
         }
@@ -933,12 +967,14 @@ impl Chat {
                     && chat.panel.is_none()
                     && chat.selected.is_none()
                     && let Some(cursor) =
-                        chat.thread.previous().filter(|c| chat.pager.automatic(*c))
+                        chat.thread.prefetch_cursor().filter(|c| chat.pager.automatic(*c))
                 {
                     let view = cx.weak_entity();
                     w.defer(cx, move |w, cx| {
                         let _ = view.update(cx, |chat, cx| {
-                            if chat.thread.previous() == Some(cursor) {
+                            // A live slide can grow the archive without
+                            // changing its oldest cursor between these calls.
+                            if chat.thread.prefetch_cursor() == Some(cursor) {
                                 chat.preload(w, cx);
                             }
                         });
@@ -1116,7 +1152,10 @@ impl Chat {
             let id = message.id.clone();
             let k = key(&id, usize::MAX);
             let visit = self.visit;
-            let copyable = self.thread.has_answer(end);
+            let copyable = match item {
+                Row::Tools(range, _) => self.thread.tools_footer_has_answer(range),
+                _ => self.thread.has_answer(end),
+            };
             if copyable || !caption.is_empty() {
                 body = body.child(
                     row()

@@ -24,7 +24,13 @@ fn public_heading_deltas_stay_inline_but_long_markdown_is_disclosed() {
 // Projection already resolved the chain (including legacy child links).
 // Don't rescan a clipped range for its original call on every paint or tap.
 pub(crate) fn tool_header<'a>(thread: &'a Thread, range: &Range<usize>) -> Option<&'a str> {
-    show_chain_header(range.len()).then(|| tool_chain(&thread.rows[range.start]))
+    show_chain_header(range.len()).then(|| {
+        // A prepend can supply an earlier call, even before a summary-only
+        // page. Keep the existing page's disclosure ID without rewriting
+        // any of its messages or granting a detail handle to a child.
+        let first = &thread.rows[range.start];
+        tool_chain(if first.tool_span.is_some() { &thread.rows[range.end - 1] } else { first })
+    })
 }
 
 #[derive(Clone, Copy)]

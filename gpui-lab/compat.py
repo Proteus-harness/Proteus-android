@@ -147,6 +147,33 @@ def replace_once(text, needle, replacement):
 
 
 def file_fonts(text):
+    # Only touch the glyph raster step, not shaping, line measurement or
+    # atlas caching. The callback lets the app supply the pinned Desktop
+    # renderer without changing the dependency graph of the patched crate.
+    text = replace_once(text, 'impl CosmicTextSystem {', '''pub type ColorGlyphRenderer = fn(
+    &cosmic_text::Font, &cosmic_text::fontdb::Database, &RenderGlyphParams,
+) -> Option<swash::scale::image::Image>;
+pub static ANDROID_COLR_V1: std::sync::OnceLock<ColorGlyphRenderer> = std::sync::OnceLock::new();
+
+impl CosmicTextSystem {''')
+    text = replace_once(text, 'postscript_name == "NotoColorEmoji"',
+                        'postscript_name.contains("Emoji")')
+    needle = '        let mut scaler = self\n            .swash_scale_context'
+    text = replace_once(text, needle, '''        if params.is_emoji
+            && let Some(render) = ANDROID_COLR_V1.get()
+            && let Some(image) = render(&loaded_font.font, self.font_system.db(), params)
+        {
+            return Ok(image);
+        }
+
+''' + needle)
+    # A plain outline in a color face still needs four bytes per atlas texel.
+    needle = '            swash::scale::image::Content::Mask => {'
+    text = replace_once(text, needle, needle + '''
+                if params.is_emoji {
+                    let rgba = image.data.iter().flat_map(|&a| [255, 255, 255, a]).collect();
+                    return Ok((bitmap_size, rgba));
+                }''')
     needle = '    pub fn new_without_system_fonts('
     return replace_once(text, needle, '''    // Proteus: Android's read-only system fonts can be mapped on demand.
     // Only called at platform startup, before any family lookups.
@@ -170,12 +197,23 @@ def file_fonts(text):
 
 
 def android_fonts(text):
-    # Keep upstream's full fallback list and separate CBDT emoji detection.
-    start = text.index('            for path in font_paths {')
-    end = text.index('            // ── Emoji font:', start)
-    text = text[:start] + '            text_system.register_android_fonts(font_paths);\n\n' + text[end:]
-    return replace_once(text, 'log::warn!("no system fonts found in /system/fonts/");',
-                        'log::debug!("no additional in-memory fonts");')
+    # Android 10+ can tell us the actual font files, including OEM or
+    # updated faces. Some builds store country flags in a separate face.
+    # Avoid upstream's CBDT-only filter and NativeActivity-only asset path.
+    helpers = text.index('/// Check whether a TrueType/OpenType font file contains CBDT')
+    text = text[:helpers] + text[text.index('impl AndroidPlatform {', helpers):]
+    flags = text.index('                // Emoji fonts —')
+    text = text[:flags] + text[text.index('                // Serif (fallback)', flags):]
+    start = text.index('            let mut font_data:')
+    end = text.index('        }\n\n        let displays = if headless', start)
+    return text[:start] + '''            let mut matcher = ndk::font::FontMatcher::new();
+            let emoji = matcher.match_font(c"sans-serif", &"😀".encode_utf16().collect::<Vec<_>>(), None);
+            let flags = matcher.match_font(c"sans-serif", &"🇯🇵".encode_utf16().collect::<Vec<_>>(), None);
+            let mut paths = font_paths.to_vec();
+            paths.push(emoji.path().to_str().unwrap_or("/system/fonts/NotoColorEmoji.ttf"));
+            paths.push(flags.path().to_str().unwrap_or("/system/fonts/NotoColorEmojiFlags.ttf"));
+            text_system.register_android_fonts(&paths);
+''' + text[end:]
 
 
 def goldfish(text):

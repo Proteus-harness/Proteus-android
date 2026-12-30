@@ -12,10 +12,12 @@ use std::{
 };
 
 const GAP: Duration = Duration::from_millis(500);
-const MAX_PAGES: usize = 64;
+// Even earned credit is speculative: keep a short runway, not another
+// archive if the reader stops scrolling. Reserve one full frame per RPC.
+const MAX_PAGES: usize = 8;
 const INITIAL_CREDIT: usize = 2;
 const CREDIT_PER_READ: usize = 2;
-const MAX_BYTES: usize = 4 * MAX_FRAME;
+const MAX_BYTES: usize = 2 * MAX_FRAME;
 
 // A text prefix temporarily takes precedence over the row cursor. The last
 // fragment has no `older` of its own; resume the saved row cursor then.
@@ -69,15 +71,17 @@ impl BufferedPage {
     }
 }
 
-fn fits_decoded_page(chat: &String, page: &HistoryPage, charged_bytes: usize) -> bool {
-    fn optional(value: &Option<String>) -> usize {
-        value.as_ref().map_or(0, String::capacity)
-    }
-    let row_bytes = |row: &Message| {
+impl Message {
+    // Both a prepared head and Thread's archive own these allocations.
+    // Their inline storage is charged separately (Vec capacity vs. rows).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        fn optional(value: &Option<String>) -> usize {
+            value.as_ref().map_or(0, String::capacity)
+        }
         let Message {
-            id, text, child, tool_name, tool_status, tool_layout, turn,
+            id, text, child, tool_name, tool_status, tool_layout, tool_span: _, turn,
             role: _, streaming: _, outside_context: _, prefix: _, timestamp_ms: _,
-        } = row;
+        } = self;
         let layout = tool_layout.as_ref().map_or(0, |layout| {
             let ToolLayout { chain, parent, watch: _, calls: _, patch: _, lines: _ } = layout;
             optional(chain) + optional(parent)
@@ -91,14 +95,17 @@ fn fits_decoded_page(chat: &String, page: &HistoryPage, charged_bytes: usize) ->
             model.capacity()
         });
         id.capacity() + text.capacity() + optional(tool_name) + optional(tool_status) + layout + child + turn
-    };
+    }
+}
+
+fn fits_decoded_page(chat: &String, page: &HistoryPage, charged_bytes: usize) -> bool {
     // The same decoder bounds the input bytes and row count before this
     // accounting; the Vec backing includes all inline optional metadata.
     let inline = std::mem::size_of::<Reply>() + chat.capacity()
         + page.messages.capacity() * std::mem::size_of::<Message>();
     charged_bytes.checked_sub(inline).is_some_and(|after_inline| {
         page.messages.iter().try_fold(after_inline, |remaining, row| {
-            remaining.checked_sub(row_bytes(row))
+            remaining.checked_sub(row.heap_bytes())
         }).is_some()
     })
 }

@@ -169,6 +169,14 @@ impl ArchiveIds {
     }
 }
 
+#[cfg(test)]
+mod archive_tests;
+
+// Soft limits for speculation, not for pages the reader can navigate to.
+// Bound both many small rows and a few very large answer fragments.
+const PREFETCH_ARCHIVE_ROWS: usize = 4096;
+const PREFETCH_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct Thread {
     pub tail: State,
@@ -181,6 +189,8 @@ pub struct Thread {
     archived_answer_edge: Cell<ArchivedAnswerEdge>,
     last_active_offset: Option<usize>,
     start: usize,
+    // Owned string capacities in rows[..start]. No charge for the live tail.
+    archived_heap_bytes: usize,
     archived_ids: Option<ArchiveIds>,
     first_archived_queue: Option<usize>,
     reading: bool,
@@ -464,6 +474,7 @@ impl Thread {
                 let old_start = self.start.min(at);
                 let mut answer_marker = self.archived_answer_edge.get();
                 for (offset, r) in self.rows.range_mut(old_start..at).enumerate() {
+                    self.archived_heap_bytes += r.heap_bytes();
                     if self.first_archived_queue.is_none() && r.id.starts_with("queued-") {
                         self.first_archived_queue = Some(old_start + offset);
                     }
@@ -481,6 +492,13 @@ impl Thread {
                 }
                 if at < self.start {
                     rewound = true;
+                    // Count the shorter side before the old suffix is replaced.
+                    if at < self.start - at {
+                        self.archived_heap_bytes = self.rows.range(..at).map(Message::heap_bytes).sum();
+                    } else {
+                        self.archived_heap_bytes -= self.rows.range(at..self.start)
+                            .map(Message::heap_bytes).sum::<usize>();
+                    }
                     self.archived_ids = None;
                     self.first_archived_queue = self.first_archived_queue.filter(|&row| row < at);
                     if self.last_archived_turn.is_some_and(|row| row >= at) {
@@ -567,6 +585,7 @@ impl Thread {
             self.last_archived_turn = None;
             self.archived_answer_edge.set(ArchivedAnswerEdge::Unchecked);
             self.start = 0;
+            self.archived_heap_bytes = 0;
             self.archived_ids = None;
             self.first_archived_queue = None;
             self.older = state.older;
@@ -621,9 +640,10 @@ impl Thread {
 
     #[inline(never)]
     fn archive_accepts_suffix(&mut self, messages: &[Message], shared: usize) -> bool {
-        // Exactly matching live rows already belonged to this archive.
+        // An empty suffix cannot overlap the archive. Exactly matching live
+        // rows already belonged to this archive.
         let incoming = &messages[shared..];
-        if (shared != 0 && incoming.is_empty())
+        if incoming.is_empty()
             || self.rows.range(self.start + shared..).map(|m| &m.id)
                 .eq(incoming.iter().map(|m| &m.id))
         {
@@ -820,6 +840,17 @@ impl Thread {
     pub fn previous(&self) -> Option<HistoryCursor> {
         self.rows.front().and_then(|m| m.prefix).or(self.older)
     }
+
+    /// Background read-ahead and unprompted viewport fill only. Scrolls,
+    /// taps and validation of outstanding reads always use `previous`.
+    pub(crate) fn prefetch_cursor(&self) -> Option<HistoryCursor> {
+        let bytes = self.archived_heap_bytes + self.start * std::mem::size_of::<Message>();
+        if self.start >= PREFETCH_ARCHIVE_ROWS || bytes >= PREFETCH_ARCHIVE_BYTES {
+            return None;
+        }
+        self.previous()
+    }
+
     fn duplicates_live_rows(&self, ids: &HashSet<&str>) -> bool {
         self.rows.range(self.start..).any(|m| ids.contains(m.id.as_str()))
     }
@@ -933,7 +964,11 @@ impl Thread {
         if whole_rows {
             // The cursor and the page's disjoint IDs have both been verified.
             if let Some((cursor, head)) = self.older.zip(self.rows.front()) {
-                stitch_archive_chain(&mut page.messages, cursor.before, head);
+                // Old peers expose only local keys. Never guess across a
+                // typed boundary, even when just one side has a span.
+                if head.tool_span.is_none() && page.messages.last().is_some_and(|m| m.tool_span.is_none()) {
+                    stitch_archive_chain(&mut page.messages, cursor.before, head);
+                }
             }
             self.older = page.older;
             self.clipped |= page.clipped && !page.messages.iter().any(|m| m.prefix.is_some());
@@ -957,6 +992,7 @@ impl Thread {
             Found { index, answer } => Found { index: index + count, answer },
         });
         self.last_turn_index = self.last_turn_index.map(|at| at + count).or(self.last_archived_turn);
+        self.archived_heap_bytes += page.messages.iter().map(Message::heap_bytes).sum::<usize>();
         self.start += count;
         self.reading = true;
         // Keep the existing history in place. Only the new prefix moves
@@ -1283,6 +1319,7 @@ impl Thread {
         self.last_archived_turn = None;
         self.archived_answer_edge.set(ArchivedAnswerEdge::Unchecked);
         self.start = 0;
+        self.archived_heap_bytes = 0;
         self.archived_ids = None;
         self.first_archived_queue = None;
         self.reading = false;
@@ -1350,6 +1387,23 @@ impl Thread {
             .filter(|(k, _)| k == &field.id)
             .map_or(field.value.as_str(), |(_, v)| v)
     }
+    pub(crate) fn model_menu_label<'a>(&self, field: &'a Setting) -> Option<&'a str> {
+        // The menu passes the same current model field used by caption().
+        let selected = self.selected(field);
+        if field.options.len() >= 128 {
+            let cache = self.caption_cache.borrow();
+            if cache.missing[0].as_deref() == Some(selected) {
+                return None;
+            }
+            if let Some(choice) = cache.choices[0].and_then(|index| field.options.get(index))
+                && choice.value == selected
+            {
+                return Some(choice.name.as_str());
+            }
+        }
+        field.options.iter().find(|choice| choice.value == selected).map(|choice| choice.name.as_str())
+    }
+
     pub fn caption(&self) -> Arc<str> {
         let mut cache = self.caption_cache.borrow_mut();
         let mut choices = [None; 2];
@@ -1399,6 +1453,20 @@ impl Thread {
     pub fn last_turn(&self) -> Option<&TurnInfo> {
         self.rows.get(self.last_turn_index?)?.turn.as_ref()
     }
+    /// Projected Tool/Reasoning rows cannot contain an answer edge. For a
+    /// long, fully archived run before the cached edge, skip it rather than
+    /// rescanning every member on each paint of the footer.
+    pub(crate) fn tools_footer_has_answer(&self, range: &std::ops::Range<usize>) -> bool {
+        let end = range.end - 1;
+        if range.len() >= 128
+            && range.end <= self.start
+            && matches!(self.archived_answer_edge.get(), ArchivedAnswerEdge::Found { index, .. } if index > end)
+        {
+            return range.start.checked_sub(1).is_some_and(|before| self.has_answer(before));
+        }
+        self.has_answer(end)
+    }
+
     /// The copy action is only useful when this particular block contains
     /// answer text. Never walk back into a previous turn or allocate a copy.
     pub fn has_answer(&self, end: usize) -> bool {
@@ -1758,8 +1826,9 @@ impl Thread {
         if compact_tools
             && let Some(Row::Tools(range, _)) = prefix.last()
             && self.rows[added - 1].turn.is_none()
-            && let Some(chain) = run_key(&self.rows[range.start])
-            && run_key(&self.rows[added]) == Some(chain)
+            && (self.rows[added - 1].continues_tool_run(&self.rows[added])
+                || (self.rows[added - 1].tool_span.is_none() && self.rows[added].tool_span.is_none()
+                    && run_key(&self.rows[range.start]) == run_key(&self.rows[added])))
         {
             return false;
         }
@@ -1805,7 +1874,25 @@ impl Thread {
                 queue_from = end;
             }
             if matches!(row.role, Role::Tool | Role::Reasoning) {
-                if compact_tools
+                if compact_tools && row.tool_span.is_some() {
+                    // The stored projection is valid only through the unchanged
+                    // prefix. Recheck the seam on every live tail replacement.
+                    at = tool_end.unwrap_or(at).clamp(at, end);
+                    while at < end && self.rows[at - 1].continues_tool_run(&self.rows[at]) {
+                        at += 1;
+                    }
+                    // Summaries alone are not a disclosure. A clipped summary
+                    // with an authoritative chain key has a call off screen.
+                    if at > start + 1 && !self.rows.range(start..at).any(|member| {
+                        matches!(member.role, Role::Tool)
+                            || member.tool_layout.as_ref().is_some_and(|layout| layout.chain.is_some())
+                    }) {
+                        for n in start..at {
+                            emit(Row::tools(n..n + 1));
+                        }
+                        continue;
+                    }
+                } else if compact_tools
                     && let Some(id) = run_key(row)
                 {
                     // The preceding projection certified these first members
@@ -1813,7 +1900,7 @@ impl Thread {
                     let certified = tool_end.unwrap_or(at).clamp(at, end);
                     let last = if certified == at { row } else { &self.rows[certified - 1] };
                     at = certified;
-                    let same_chain = |next: &Message| run_key(next).as_ref() == Some(&id);
+                    let same_chain = |next: &Message| next.tool_span.is_none() && run_key(next).as_ref() == Some(&id);
                     if at < end && last.turn.is_none() {
                         let next = &self.rows[at];
                         if same_chain(next) {
@@ -1926,12 +2013,17 @@ pub(crate) fn inline_tool_body(m: &Message) -> bool {
             m.tool_status.as_deref() == Some(status)
         });
     };
-    m.text != name && !m.text.split_once(" · ").is_some_and(|(label, status)| {
-        name == label && m.tool_status.as_deref() == Some(status)
+    const SEPARATOR: &str = " · ";
+    m.text != name && !m.tool_status.as_deref().is_some_and(|status| {
+        // A status label must account for the whole text. Do not search
+        // through a possibly long inline tool result to find its separator.
+        m.text.len().checked_sub(status.len()) == Some(name.len().saturating_add(SEPARATOR.len()))
+            && m.text.strip_prefix(name).and_then(|tail| tail.strip_prefix(SEPARATOR)) == Some(status)
+            && !name.contains(SEPARATOR)
     })
 }
 
-/// Desktop folds each saved page in a fresh transcript, using its first
+/// Compatibility only: older Desktops fold each saved page using its first
 /// available call as the chain key. At an exact archive seam, alias only
 /// the incoming suffix to the already visible disclosure. Keep the actual
 /// row IDs, parents, detail handles and live snapshot untouched.
@@ -1963,7 +2055,8 @@ fn stitch_archive_chain(older: &mut [Message], before: usize, head: &Message) {
         return;
     }
     let count = older.iter().rev().take_while(|m| {
-        member(m) && m.turn.is_none() && m.tool_layout.as_ref().and_then(|l| l.chain.as_deref()) == source
+        m.tool_span.is_none() && member(m) && m.turn.is_none()
+            && m.tool_layout.as_ref().and_then(|l| l.chain.as_deref()) == source
     }).count();
     let key = target.unwrap_or(&head.id);
     for row in older.iter_mut().rev().take(count) {
@@ -2337,7 +2430,7 @@ mod tests {
                     outside_context: false,
                     child: None,
                     tool_status: None,
-                    tool_layout: Some(ToolLayout {
+                    tool_span: None, tool_layout: Some(ToolLayout {
                         chain: Some("one".into()),
                         ..Default::default()
                     }),
@@ -3054,6 +3147,56 @@ mod tests {
     }
 
     #[test]
+    fn wide_tool_footer_preserves_answer_and_cached_edge_across_the_ring_seam() {
+        fn cached(edge: ArchivedAnswerEdge) -> (usize, bool) {
+            match edge {
+                ArchivedAnswerEdge::Unchecked => (usize::MAX, false),
+                ArchivedAnswerEdge::Absent => (usize::MAX, true),
+                ArchivedAnswerEdge::Found { index, answer } => (index, answer),
+            }
+        }
+
+        for (first, answer_role, answer, warm, start) in [
+            (6, Role::Assistant, " \u{2003} reply", true, 49_500),
+            (6, Role::Assistant, "\u{2003}", true, 49_500),
+            (6, Role::User, "next question", true, 49_500),
+            (0, Role::Tool, "", true, 49_500),
+            (6, Role::Assistant, "reply", false, 49_500),
+            (6, Role::Assistant, "reply", true, 500),
+        ] {
+            let mut rows: VecDeque<_> = (0..50_000)
+                .map(|i| {
+                    let role = if i % 2 == 0 { Role::Tool } else { Role::Reasoning };
+                    text(&format!("tool-{i}"), role, "")
+                })
+                .collect();
+            for _ in 0..9000 {
+                let row = rows.pop_front().unwrap();
+                rows.push_back(row);
+            }
+            if first != 0 {
+                rows[3] = text("user", Role::User, "question");
+                rows[5] = text("reply", answer_role, answer);
+            }
+            rows[49_400] = text("later", Role::User, "new question");
+            let thread = Thread { rows, start, ..Thread::default() };
+            if warm {
+                thread.has_answer(start - 1);
+            }
+            for len in [1, 127, 128, 1000, 10_000] {
+                let range = first..first + len;
+                let before = thread.archived_answer_edge.get();
+                let expected = thread.has_answer(range.end - 1);
+                let expected_edge = cached(thread.archived_answer_edge.get());
+                thread.archived_answer_edge.set(before);
+                assert_eq!(thread.tools_footer_has_answer(&range), expected, "{first} {len} {start}");
+                assert_eq!(cached(thread.archived_answer_edge.get()), expected_edge);
+                thread.archived_answer_edge.set(before);
+            }
+        }
+    }
+
+    #[test]
     fn historical_footer_uses_only_its_own_prefix_across_the_ring_seam() {
         for (count, wrap) in [(24, 0), (560, 0), (560, 101), (8192, 1007)] {
             let mut rows = VecDeque::with_capacity(count);
@@ -3572,7 +3715,7 @@ mod tests {
             outside_context: false,
             child: None,
             tool_status: None,
-            tool_layout: None,
+            tool_span: None, tool_layout: None,
             turn: None,
         }
     }
@@ -4450,6 +4593,39 @@ mod tests {
     }
 
     #[test]
+    fn menu_caption_hint_uses_the_current_model_and_first_duplicate() {
+        let mut model = effort_catalog().pop().unwrap();
+        model.id = "model".into();
+        model.options = (0..160).map(|i| SettingChoice {
+            name: format!("Model {i}"),
+            value: format!("m-{i}"),
+            group: None,
+            description: None,
+        }).collect();
+        model.value = "m-159".into();
+        let mut thread = Thread::default();
+        thread.options(vec![model.clone()]);
+        assert_eq!(thread.caption().as_ref(), "Model 159");
+        assert_eq!(thread.model_menu_label(&thread.settings[0]), Some("Model 159"));
+
+        assert!(thread.choose_at("model", 1, false));
+        assert_eq!(thread.model_menu_label(&thread.settings[0]), Some("Model 1"));
+
+        model.value = "omitted".into();
+        thread.options(vec![model.clone()]);
+        thread.deferred = None;
+        let _ = thread.caption();
+        assert_eq!(thread.model_menu_label(&thread.settings[0]), None);
+
+        model.value = "m-159".into();
+        model.options[0].value = "m-159".into();
+        model.options[0].name = "First match".into();
+        thread.options(vec![model]);
+        assert_eq!(thread.model_menu_label(&thread.settings[0]), Some("First match"));
+        assert_eq!(thread.caption().as_ref(), "First match");
+    }
+
+    #[test]
     fn selection_uses_opaque_ids_not_titles_and_can_be_undone() {
         let mut s = Thread::default();
         s.options(vec![Setting {
@@ -4473,6 +4649,22 @@ mod tests {
         assert!(!s.choose_at("model", 2, false));
         assert!(s.deferred.is_none());
     }
+    #[test]
+    fn an_empty_live_suffix_does_not_build_the_archive_index() {
+        let mut thread = Thread::default();
+        thread.rows.extend((0..700).map(|i| text(&format!("archived-{i}"), Role::Assistant, "reply")));
+        thread.start = thread.rows.len();
+        thread.rows.push_back(text("live-old", Role::Assistant, "tail"));
+
+        assert!(thread.archive_accepts_suffix(&[], 0));
+        assert!(thread.archived_ids.is_none());
+        assert_eq!(thread.rows.len(), 701);
+
+        let overlapping = [text("archived-699", Role::Assistant, "replaced live tail")];
+        assert!(!thread.archive_accepts_suffix(&overlapping, 0));
+        assert!(thread.archived_ids.is_some());
+    }
+
     #[test]
     fn returning_to_live_after_an_empty_page_keeps_the_existing_tail() {
         let mut thread = Thread::default();
@@ -4570,6 +4762,26 @@ mod sparse_clipboard_tests {
     }
 
     #[test]
+    fn inline_tool_output_requires_more_than_the_exact_status_label() {
+        let mut tool = row("call".into(), "tool", "shell · completed");
+        tool.tool_name = Some("shell".into());
+        tool.tool_status = Some("completed".into());
+        assert!(!super::inline_tool_body(&tool));
+
+        tool.text = "x".repeat(64 * 1024);
+        tool.text.push_str(" · completed");
+        assert!(super::inline_tool_body(&tool));
+
+        tool.tool_name = Some("shell · nested".into());
+        tool.text = "shell · nested · completed".into();
+        assert!(super::inline_tool_body(&tool));
+
+        tool.tool_name = Some("shell".into());
+        tool.tool_status = Some("nested · completed".into());
+        assert!(!super::inline_tool_body(&tool));
+    }
+
+    #[test]
     fn sparse_tool_heavy_turn_preserves_fragments_and_excludes_prior_answers() {
         let mut thread = Thread::default();
         thread.rows.push_back(row("older".into(), "assistant", "wrong"));
@@ -4647,7 +4859,7 @@ fn restoring_wide_projected_suffix_keeps_exact_anchor_order_across_the_ring() {
         timestamp_ms: None,
         tool_name: None,
         tool_status: None,
-        tool_layout: (raw % 13 < 3).then(|| ToolLayout {
+        tool_span: None, tool_layout: (raw % 13 < 3).then(|| ToolLayout {
             chain: Some(format!("tools-{}", raw / 13)),
             ..Default::default()
         }),
@@ -4698,7 +4910,7 @@ fn moved_history_cursor_retires_only_the_unusable_display_prefix() {
     let message = |id: &str, role, text: &str| Message {
         id: id.into(), role, text: text.into(), streaming: false, outside_context: false,
         prefix: None, child: None, timestamp_ms: None, tool_name: None, tool_status: None,
-        tool_layout: None, turn: None,
+        tool_span: None, tool_layout: None, turn: None,
     };
     let mut state = State {
         chat: "same-chat".into(),

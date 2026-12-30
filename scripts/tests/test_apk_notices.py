@@ -45,6 +45,7 @@ class NoticeReceiptTests(unittest.TestCase):
     def test_declared_license_filename_is_included_once(self):
         text = self.render_receipt("legal/terms.txt")
         self.assertEqual(text.count("Declared package terms"), 1)
+        self.assertIn("gpui-fast-wgpu 0.1.24 (colr_v1.rs)", text)
         self.assertEqual(text.count("Conventional package notice"), 1)
 
     def test_nonlocal_or_missing_declared_license_keeps_conventional_notice(self):

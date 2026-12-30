@@ -17,6 +17,13 @@ fn valid(c: HistoryCursor) -> bool {
 /// Desktop splits a row only when it exhausted a fresh page. The prefix
 /// addresses that row, not the next older one (hidden rows can intervene).
 pub fn valid_prefixes(rows: &[Message], older: Option<HistoryCursor>) -> bool {
+    valid_projection(rows, older, None)
+}
+
+fn valid_projection(rows: &[Message], older: Option<HistoryCursor>, end: Option<usize>) -> bool {
+    if !valid_spans(rows, older.map_or(0, |c| c.before), end) {
+        return false;
+    }
     rows.iter().enumerate().all(|(i, m)| {
         m.prefix.is_none_or(|p| {
             i == 0
@@ -29,8 +36,25 @@ pub fn valid_prefixes(rows: &[Message], older: Option<HistoryCursor>) -> bool {
     })
 }
 
+/// The raw range is defined by the authenticated cursor rather than by
+/// rendered row counts: omissions can leave gaps but not overlaps.
+pub(crate) fn valid_spans(rows: &[Message], start: usize, end: Option<usize>) -> bool {
+    let mut after = start;
+    for row in rows {
+        if let Some(span) = &row.tool_span {
+            if span.is_empty() || span.start < after || row.prefix.is_some()
+                || !matches!(row.role, Role::Tool | Role::Reasoning)
+            {
+                return false;
+            }
+            after = span.end;
+        }
+    }
+    end.is_none_or(|limit| after <= limit)
+}
+
 pub fn valid_page(cursor: HistoryCursor, page: &HistoryPage) -> bool {
-    if !valid(cursor) || !valid_prefixes(&page.messages, page.older) {
+    if !valid(cursor) || !valid_projection(&page.messages, page.older, Some(cursor.before)) {
         return false;
     }
     if let Some(end) = cursor.text_end {
@@ -43,6 +67,7 @@ pub fn valid_page(cursor: HistoryCursor, page: &HistoryPage) -> bool {
         return !part.text.is_empty()
             && !matches!(part.role, Role::Tool)
             && page.older.is_none()
+            && part.tool_span.is_none()
             && part.tool_layout.is_none()
             && part.turn.is_none()
             && page.clipped == (left != 0)

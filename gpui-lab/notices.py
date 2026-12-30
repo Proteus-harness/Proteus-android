@@ -36,6 +36,8 @@ def main():
     terms[Path("assets/LICENSE-LUCIDE").read_text()].append("Lucide icons via gpui-kit-assets 0.13.0")
     terms[Path('../LICENSE-APACHE').read_text()].append('ZXing core 3.5.4, ZXing authors')
     terms[mit].append('OpenCode Mobile (visual reference)')
+    terms[Path('../LICENSE-APACHE').read_text()].append(
+        'gpui-fast-wgpu 0.1.24 (colr_v1.rs), Copyright 2022 - 2025 Zed Industries, Inc., Copyright 2026 Longbridge.')
     for pkg in packages:
         ident = pkg['name'] + '-' + pkg['version']
         folder = Path(pkg['manifest_path']).parent

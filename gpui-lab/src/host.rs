@@ -51,6 +51,8 @@ pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_attach<'local>(
             .map_err(|_| jni::errors::Error::NullPtr("Android host activity"))?;
         ACTIVITY.fetch_add(1, Ordering::Release);
         let os = Platform::attach(env, &activity, &context)?;
+        // All Activity instances share this renderer, not a font or glyph cache.
+        let _ = gpui_wgpu::ANDROID_COLR_V1.set(crate::colr_v1::for_params);
         host::start_with_assets(crate::icons::Icons, move |cx| {
             cx.open_window(gpui::WindowOptions::default(), move |window, cx| {
                 cx.new(|cx| ui::Chat::new(os, window, cx))

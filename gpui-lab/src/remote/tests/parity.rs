@@ -18,21 +18,22 @@ pub(super) fn history(client: &Arc<Link>, id: &str, idle: State) -> Thread {
         // authorizes the third; don't race the worker by checking immediately.
         let expected = if start == 0 { 1 } else { 2 };
         while client.prefetched_pages() != expected {
-            assert!(Instant::now() < deadline, "waiting for history at saved-{start}");
+            assert!(Instant::now() < deadline, "waiting for history at step:{start}");
             std::thread::sleep(Duration::from_millis(30));
         }
         let cursor = thread.previous().expect("missing Desktop history cursor");
         assert_eq!(cursor.before, start + 100);
         let Reply::History { page, .. } = client.query(id, &Query::History(cursor)).unwrap() else {
-            panic!("expected history at saved-{start}");
+            panic!("expected history at step:{start}");
         };
         assert_eq!(page.messages.len(), 100);
         assert!(!page.clipped);
-        let key = format!("saved-{start}");
+        let key = format!("section:{start}");
         for (i, row) in page.messages.iter().enumerate() {
-            assert_eq!(row.id, format!("saved-{}", start + i));
+            assert_eq!(row.id, format!("step:{}", start + i));
             assert!(matches!(row.role, Role::Tool));
             assert_eq!(row.tool_layout.as_ref().unwrap().chain.as_ref(), Some(&key));
+            assert_eq!(row.tool_span, Some(start + i..start + i + 1));
             assert_eq!(row.turn.is_some(), start + i == 299);
         }
         assert!(thread.prepend(cursor, page));
@@ -58,9 +59,9 @@ fn check_projection(thread: &Thread, count: usize, status: ToolStatus) {
     assert_eq!(calls, &(0..count));
     assert_eq!(next, &(count..count + 1));
     for (i, row) in thread.rows.range(calls.clone()).enumerate() {
-        assert_eq!(row.id, format!("saved-{}", 300 - count + i));
+        assert_eq!(row.id, format!("step:{}", 300 - count + i));
     }
-    assert_eq!(tool_header(thread, calls), Some("saved-200"));
+    assert_eq!(tool_header(thread, calls), Some("section:200"));
     assert_eq!(tool_header(thread, next), None);
     let group = ArchivedToolStatus::default().status(thread, calls.clone());
     assert_eq!(group.members(calls.len()).calls(), count);
