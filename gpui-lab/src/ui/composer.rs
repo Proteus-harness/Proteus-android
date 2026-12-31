@@ -96,15 +96,13 @@ pub(super) fn draft_display(text: &str, empty: &'static str) -> SharedString {
 
 // Desktop Textarea: Medium input_px/input_py inside shared::input_body.
 // Allow extra leading for Android's larger chat fonts rather than clipping them.
-fn chat_field<T: Styled>(field: T, font: f32, single_line: bool) -> T {
+fn chat_field<T: Styled>(field: T, font: f32) -> T {
     let line = (font * 1.25).max(20.);
-    let field = field.px(px(10.)).py(px(8.)).line_height(px(line));
-    if single_line {
-        field.h(px(line + 16.))
-    } else {
-        field.min_h(px(line + 16.))
-    }
+    field.px(px(10.)).py_2().line_height(px(line)).min_h(px(line + 16.))
 }
+
+const CHAT_HINT: &str = "Сообщение для Proteus";
+const DRAFT_HEIGHT: f32 = 90.;
 
 fn has_send_text(text: &str) -> bool {
     // A non-whitespace scalar at either edge is enough. Do not walk
@@ -409,7 +407,7 @@ impl Chat {
         let input = self.input();
         let empty = input.text.is_empty();
         let label = match target {
-            InputTarget::Chat => "Сообщение для Proteus",
+            InputTarget::Chat => CHAT_HINT,
             InputTarget::Request => "Свой ответ",
             InputTarget::Search if self.panel == Some(Panel::Sessions) => "Чат или проект",
             InputTarget::Search => "Model",
@@ -430,13 +428,13 @@ impl Chat {
         let entity = cx.entity();
         let editor_epoch = self.editor_epoch;
         let panel = self.panel;
-        let model_search = target == InputTarget::Search && panel == Some(Panel::ModelList);
+        let search = target == InputTarget::Search;
         let revision = input.text_revision();
         let cursor = input.head();
         let editor = div()
             .relative()
             .w_full()
-            .when(target != InputTarget::Chat, |d| d.min_h(px(if model_search { 20. } else { 24. })))
+            .when(target != InputTarget::Chat, |d| d.min_h(px(if search { 20. } else { 24. })))
             .child(styled)
             .child(
                 canvas(
@@ -470,12 +468,12 @@ impl Chat {
             .track_focus(&self.focus)
             .aria_label(label)
             .map(|d| match target {
-                InputTarget::Chat => chat_field(d, self.chat_size(), false),
-                InputTarget::Search if model_search => {
+                InputTarget::Chat => chat_field(d, self.chat_size()),
+                InputTarget::Search => {
                     let height = self.look.rows().picker;
                     d.h(px(height)).px_2().py(px((height - 20.) * 0.5)).line_height(px(20.))
                 }
-                _ => d.px(px(9.)).pt(px(10.)).pb(px(4.)).min_h(px(42.)),
+                InputTarget::Request => d.px_2().py_2().min_h(px(self.look.rows().setting)),
             })
             .when(empty, |d| {
                 let alpha = if target == InputTarget::Chat { 0.65 } else { 1. };
@@ -489,7 +487,7 @@ impl Chat {
                             .id(("draft-scroll", target as usize))
                             .track_scroll(self.active_field_scroll())
                             .overflow_y_scroll()
-                            .max_h(px(if model_search { 20. } else if target == InputTarget::Search { 24. } else { 90. }))
+                            .max_h(px(if search { 20. } else { DRAFT_HEIGHT }))
                             .child(editor),
                     )
                     .when(target == InputTarget::Chat, |frame| {
@@ -656,9 +654,6 @@ impl Chat {
             || dock_start.is_some() || dock_end.is_some();
         let dock = shared::activity_strip()
             .relative()
-            // Each widget slot already owns half the horizontal interval.
-            .gap_x_0()
-            .min_h(px(bar.badge_slot_height + 8.))
             .children(dock_start)
             .children(dock_end.map(|d| d.ml_auto()))
             .when(blocked || action.is_some(), |d| {
@@ -667,13 +662,16 @@ impl Chat {
                     .when_some(action, |r, a| r.child(row().min_w_0().max_w_full().ml_auto().child(a))))
             });
 
+        let (reach_x, reach_y) = bar.button_reach();
         let slot = |id: &'static str, label: &'static str| {
-            button(id, label)
-                .min_w(px(bar.button_width))
-                .min_h(px(bar.button_height))
-                .rounded(self.control_radius())
+            row().id(id).role(Role::Button).aria_label(label)
+                .group("composer-action").flex_none().justify_center()
+                .w(px(bar.button_width)).h(px(bar.button_height))
+                .mx(px(-reach_x)).my(px(-reach_y))
         };
-        let face = || row().size(px(bar.button)).justify_center().rounded(self.control_radius());
+        let face = || row().id("face").size(px(bar.button)).justify_center()
+            .rounded(self.control_radius())
+            .group_active("composer-action", |d| d.opacity(0.7));
         let start = self.badge_strip(Lane::Controls, false, turn, cx);
         let end = self.badge_strip(Lane::Controls, true, turn, cx);
         let paired = start.is_some() && end.is_some();
@@ -698,7 +696,7 @@ impl Chat {
             .children(start);
         let actions = row()
             .flex_none()
-            .gap(px(2.))
+            .gap_2()
             .when_some(self.thread.tail.run_id.clone(), |el, run| {
                 el.child(
                     slot("stop", "Остановить")
@@ -731,24 +729,34 @@ impl Chat {
                         .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx))),
                 )
             });
-        let trailing = row()
-            .ml_auto()
-            .min_w_0()
-            .max_w_full()
+        let trailing = shared::trailing_controls()
             .when(end.is_none(), |d| d.flex_none())
-            .gap_2()
             .children(end)
             .child(actions);
-        let controls = row()
+        let controls = shared::input_controls()
             .relative()
             .w_full()
             .min_w_0()
             .when(paired, |d| d.flex_wrap())
-            .when(!paired, |d| d.gap_x_2())
-            .gap_y_1()
             .child(leading)
             .child(trailing);
         let input = shared::input_body()
+            .when(self.submissions.has_retained(), |el| {
+                el.child(col().id("unsent").max_h(px(96.)).overflow_y_scroll().gap_1()
+                    .children(self.submissions.drafts().map(|(id, caption)| {
+                        let label = SharedString::from(caption);
+                        row().id(SharedString::from(id.to_string())).flex_none().min_h(px(36.)).gap_2()
+                            .child(small().text_color(rgb(theme().link)).child("Черновик"))
+                            .child(small().min_w_0().truncate().child(label))
+                            .on_click(cx.listener(move |chat, _, w, cx| {
+                                if chat.visit == visit && !chat.pending && !chat.picking {
+                                    chat.submissions.restore(id, &mut chat.editor, &mut chat.attachment);
+                                    chat.focus.focus(w, cx);
+                                    chat.changed(w, cx);
+                                }
+                            }))
+                    })))
+            })
             .when_some(self.attachment.as_ref(), |d, file| {
                 // The old button must not remove a replacement with the same
                 // name, or keep the previous upload's bytes alive.
@@ -767,17 +775,19 @@ impl Chat {
                 )
             })
             .map(|body| {
-                if self.demo {
+                if self.demo || self.panel == Some(Panel::Request) || self.show_search {
+                    // Another field owns the keyboard. Keep the same line breaks,
+                    // placeholder and scroll offset behind it, but no input handler.
+                    let text = if self.demo { "" } else { self.editor.text.as_str() };
                     body.child(
-                        chat_field(div(), self.chat_size(), false)
-                            .text_color(Hsla::from(rgb(theme().quiet)).opacity(0.65))
-                            .child("Сообщение для Proteus"),
-                    )
-                } else if self.panel == Some(Panel::Request) || self.show_search {
-                    body.child(
-                        chat_field(div(), self.chat_size(), true)
-                            .truncate()
-                            .child(draft_display(&self.editor.text, "")),
+                        chat_field(div(), self.chat_size())
+                            .when(text.is_empty(), |d| {
+                                d.text_color(Hsla::from(rgb(theme().quiet)).opacity(0.65))
+                            })
+                            .child(div().id("passive-draft")
+                                .track_scroll(&self.field_scroll[InputTarget::Chat as usize])
+                                .overflow_y_scroll().max_h(px(DRAFT_HEIGHT))
+                                .child(StyledText::new(draft_display(text, CHAT_HINT)))),
                     )
                 } else {
                     body.child(self.field(w, cx))
@@ -786,31 +796,16 @@ impl Chat {
             .child(controls);
         let bg: Hsla = rgb(theme().bg).into();
         let field: Hsla = rgb(theme().field).into();
-        col()
-            .flex_none()
-            .px(px(12.))
+        let column = col()
+            .w_full()
+            .min_w_0()
             .text_size(px(self.chat_size()))
             .line_height(px(self.chat_size() * 1.5))
-            .when(self.submissions.has_retained(), |el| {
-                el.child(col().id("unsent").max_h(px(96.)).overflow_y_scroll()
-                    .children(self.submissions.drafts().map(|(id, caption)| {
-                        let label = SharedString::from(caption);
-                        row().id(SharedString::from(id.to_string())).flex_none().min_h(px(36.)).gap_2()
-                            .child(small().text_color(rgb(theme().link)).child("Черновик"))
-                            .child(small().min_w_0().truncate().child(label))
-                            .on_click(cx.listener(move |chat, _, w, cx| {
-                                if chat.visit == visit && !chat.pending && !chat.picking {
-                                    chat.submissions.restore(id, &mut chat.editor, &mut chat.attachment);
-                                    chat.focus.focus(w, cx);
-                                    chat.changed(w, cx);
-                                }
-                            }))
-                    })))
-            })
             .when(has_dock, |el| {
                 el.child(shared::dock(shared::dock_color(bg, field), self.corners()).child(dock))
             })
-            .child(shared::writing_surface(field, self.corners()).child(input))
+            .child(shared::writing_surface(field, self.corners()).child(input));
+        shared::composer_frame(w).flex_none().child(column)
     }
 }
 impl EntityInputHandler for Chat {

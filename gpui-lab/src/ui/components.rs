@@ -43,9 +43,9 @@ pub(super) fn action(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
     let label = SharedString::from(label);
     button(id, &label)
         .max_w_full()
-        .px(px(12.))
+        .px_3()
         .py_1()
-        .gap(px(8.))
+        .gap_2()
         .child(div().min_w_0().text_center().child(label))
 }
 pub(super) fn primary(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
@@ -69,6 +69,17 @@ impl Chat {
         button(id, label).rounded(self.control_radius()).min_h(px(44.)).min_w(px(44.))
     }
 
+    // A standalone button may be taller than the tab strip. Do not let it
+    // steal taps from the transcript or draw a pressed edge across the bar.
+    pub(super) fn header_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+    ) -> Stateful<Div> {
+        button(id, label).min_h_0().h_full().rounded(self.control_radius())
+            .when(self.look.large_rows, |d| d.min_w(px(self.look.rows().picker)))
+    }
+
     // Override both minima on the bare target, not the toolbar's button policy.
     pub(super) fn sheet_control(&self, target: Stateful<Div>) -> Stateful<Div> {
         let slot = px(self.look.rows().picker);
@@ -88,12 +99,12 @@ impl Chat {
             .id(id)
             .role(Role::Button)
             .aria_label(name)
-            .gap(px(8.))
+            .gap_2()
             .flex_none()
             .min_w_0()
             .min_h(px(self.look.rows().picker))
             .rounded(self.control_radius())
-            .px(px(10.))
+            .px_2()
             .active(|el| el.bg(rgb(theme().ink).opacity(0.08)))
     }
 

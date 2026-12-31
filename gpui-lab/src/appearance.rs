@@ -148,8 +148,8 @@ impl Appearance {
         Rows {
             setting: m::SETTING_HEIGHT.max(minimum),
             option: m::OPTION_HEIGHT.max(minimum),
-            // Use the Desktop rhythm with room for a finger on phone displays.
-            session: (m::COMPACT_ROW_HEIGHT + m::COMPACT_ROW_GAP).max(40.).max(minimum),
+            // UniformList owns the separator; navigation uses the same gap outside its rows.
+            session: (m::COMPACT_ROW_HEIGHT + m::COMPACT_ROW_GAP).max(minimum),
             picker: m::COMPACT_ROW_HEIGHT.max(minimum),
             disclosure: m::CAPTION_LINE.max(minimum),
         }
@@ -356,7 +356,7 @@ mod tests {
     fn desktop_row_spacing_and_large_touch_targets_survive_upgrade() {
         let mut look = Appearance::load(r#"{"corners":7,"compact_tools":false}"#);
         let pitch = |r: Rows| (r.session, r.option, r.setting, r.picker, r.disclosure);
-        assert_eq!(pitch(look.rows()), (40., 26., 35., 28., 23.));
+        assert_eq!(pitch(look.rows()), (30., 26., 35., 28., 23.));
         look.large_rows = true;
         let saved = serde_json::to_string(&look).unwrap();
         assert!(serde_json::from_str::<SavedAppearance>(&saved).is_ok());

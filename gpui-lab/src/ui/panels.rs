@@ -10,6 +10,13 @@ mod session_list;
 // Keep authorization and irreversible device actions easy to hit even in compact mode.
 const CONFIRM_TARGET: f32 = 44.;
 
+// Leave at least one caption above a tall landscape keyboard. A short
+// sheet may use the picker's height instead of the normal 40px panel bar.
+fn header_height(look: &Appearance, height: Pixels) -> Pixels {
+    let room = height - sheet_gap(look) - px(8. + metrics::CAPTION_LINE);
+    room.min(px(40.)).max(px(look.rows().picker))
+}
+
 fn sheet_gap(look: &Appearance) -> Pixels {
     px(if look.large_rows { 8. } else { 4. })
 }
@@ -123,7 +130,7 @@ impl Chat {
                             chat.browse_rendered_folder(revision, None, w, cx)
                         })),
                 )
-                .child(div().pl(px(10.)).child(here.name.clone()))
+                .child(div().pl_2().child(here.name.clone()))
                 .child(self.primary("start", "Создать чат здесь").on_click(cx.listener(
                     move |chat, _, w, cx| chat.create_in_folder(id, revision, w, cx),
                 )));
@@ -501,8 +508,6 @@ impl Chat {
             // Only the virtual rows change; keep both header and search in place.
             .when(panel == Panel::Sessions, |d| d.h(sheet_height))
             .overflow_hidden()
-            .px_3()
-            .pt_1()
             .pb_2()
             .gap(gap)
             .rounded_t(self.corners())
@@ -515,15 +520,14 @@ impl Chat {
             .line_height(px(20.))
             .occlude()
             .child(
-                row()
-                    .flex_none()
-                    .pl(px(8.))
+                shared::panel_header()
+                    .h(header_height(&self.look, sheet_height))
                     .map(|d| {
                         if panel == Panel::Sessions {
                             d.child(self.catalog_header(panel, title, window, cx))
                         } else {
                             d.child(div().flex_1().font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(18.)).child(title))
+                                .text_sm().child(title))
                         }
                     })
                     .when(self.loading || self.pending, |d| {
@@ -543,7 +547,7 @@ impl Chat {
                             })),
                     ),
             )
-            .child(content);
+            .child(content.px_2());
         div()
             .absolute()
             .inset_0()
@@ -583,13 +587,13 @@ mod sheet_geometry_tests {
     #[test]
     fn compact_sheet_controls_leave_room_for_the_body_above_the_ime() {
         let mut look = Appearance::default();
-        let header = |look: &Appearance| px(look.rows().picker) + sheet_gap(look);
         let (_, height) = fit_sheet(px(320.), px(24.), px(230.));
-        // Header, gap and the sheet's 4px top / 8px bottom padding.
-        assert!(height - header(&look) - px(12.) >= px(20.));
-        assert_eq!(header(&look), px(32.));
+        assert_eq!(header_height(&look, px(240.)), px(40.));
+        let header = header_height(&look, height);
+        assert!(header >= px(look.rows().picker));
+        assert!(height - header - sheet_gap(&look) - px(8.) >= px(metrics::CAPTION_LINE));
         look.large_rows = true;
-        assert_eq!(header(&look), px(52.));
+        assert_eq!(header_height(&look, height), px(44.));
         assert!(CONFIRM_TARGET >= look.rows().picker);
     }
 

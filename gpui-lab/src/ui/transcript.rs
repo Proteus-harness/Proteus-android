@@ -961,7 +961,11 @@ impl Chat {
         // Known tool positions in the unchanged prefix only invalidate
         // their own slots. Rebuilt rows still invalidate a whole suffix.
         let list = &self.list;
-        let measure_at = self.disclosures.remeasure(start, |row| list.remeasure_items(row..row + 1));
+        let mut measure_at = self.disclosures.remeasure(start, |row| list.remeasure_items(row..row + 1));
+        // Even a retained suffix boundary can gain or lose the reading gap.
+        if old != size {
+            measure_at = measure_at.min(old.min(size).saturating_sub(1));
+        }
         if measure_at > 0 && matches!(self.items.first(), Some(Row::Earlier)) {
             // Its loading/retry label is independent of the message rows.
             self.list.remeasure_items(0..1);
@@ -1013,10 +1017,10 @@ impl Chat {
         }
     }
 
-    pub(super) fn transcript(&self, jump_frame: Option<Frame<()>>, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn transcript(&self, jump_frame: Option<Frame<()>>, w: &Window, cx: &Context<Self>) -> AnyElement {
         let transcript = list(
             self.list.clone(),
-            cx.processor(|chat, i, _, cx| chat.render_row(i, cx)),
+            cx.processor(|chat, i, w, cx| chat.render_row(i, w, cx)),
         )
         .flex_1()
         .min_h_0()
@@ -1086,9 +1090,14 @@ impl Chat {
                         .child(motion::surface(jump, frame, 5., cx)),
                 )
             })
+            .when(self.panel.is_none(), |d| {
+                d.children(self.receipt(cx).map(|note| {
+                    shared::chat_toast(w).child(note.w_full().p_0())
+                }))
+            })
             .into_any_element()
     }
-    fn render_row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
+    fn render_row(&self, i: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
         let item = &self.items[i];
         let raw = item.first_raw();
         let after_user = raw.and_then(|n| n.checked_sub(1))
@@ -1102,13 +1111,12 @@ impl Chat {
             },
             _ => spacing::NOTE_SPACING,
         }.after_user(after_user);
-        let mut body = col()
+        let tail_gap = if i + 1 == self.items.len() { spacing::INPUT_GAP } else { 0. };
+        let mut body = shared::chat_column(col(), w)
             .text_size(px(self.chat_size()))
             .line_height(px(self.chat_size() * 1.5))
-            .w_full()
-            .px(px(15.))
             .pt(px(spacing.top_px(i == 0 && !self.thread.has_earlier_row())))
-            .pb(px(spacing.bottom_px()));
+            .pb(px(spacing.bottom_px() + tail_gap));
         let end =
             match item {
                 Row::Earlier => {
@@ -1187,7 +1195,7 @@ impl Chat {
                                     let text = SharedString::from(m.text.as_str());
                                     let visit = self.visit;
                                     surfaces::feedback::system_note(rgb(theme().dim).into())
-                                        .text_size(px(13.)).line_height(px(18.))
+                                        .line_height(px(18.))
                                         .child(div().id(("system-note", k)).role(gpui::Role::Button)
                                             .aria_label("Скопировать системное сообщение")
                                             .child(self.selectable(k, text.clone(), vec![], cx))
@@ -1222,10 +1230,10 @@ impl Chat {
             };
             if copyable || !caption.is_empty() {
                 body = body.child(
-                    row()
-                        .mt(px(1.))
-                        .when(copyable, |d| d.ml(px(-10.)).child(
-                            self.copy_button(("copy", k), "Скопировать текст ответа")
+                    self.turn_line()
+                        .mt_1()
+                        .when(copyable, |d| d.child(
+                            self.turn_copy_button(("copy", k), "Скопировать текст ответа")
                                 .child(if self.copied.is_some_and(|(id, _)| id == k) {
                                     icon("check", 16., theme().success)
                                 } else {
@@ -1235,7 +1243,7 @@ impl Chat {
                                     chat.copy_visible_answer(visit, end, &id, cx);
                                 })),
                         ))
-                        .child(small().text_xs().flex_1().min_w_0().child(if self.copied == Some((k, true)) {
+                        .child(small().text_xs().px_1().min_w_0().truncate().child(if self.copied == Some((k, true)) {
                             "Скопирована часть ответа".to_owned()
                         } else {
                             caption
@@ -1245,6 +1253,16 @@ impl Chat {
         }
         body.into_any_element()
     }
+    fn turn_line(&self) -> Div {
+        shared::turn_line().when(self.look.large_rows, |d| d.h(px(self.look.rows().picker)))
+    }
+
+    // A 20px icon cell with a wider clipboard hit target. Do not collapse
+    // neighbouring queue actions or the controls inside code blocks.
+    fn turn_copy_button(&self, id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+        self.copy_button(id, label).when(!self.look.large_rows, |d| d.mx(px(-11.)))
+    }
+
     // Keep the clipboard hitbox wide without forcing the whole footer
     // to the height of a toolbar button.
     fn copy_button(&self, id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
@@ -1291,11 +1309,11 @@ impl Chat {
             return None;
         }
         let visit = self.visit;
-        Some(row().w_full().min_w_0().justify_end()
+        Some(self.turn_line().w_full().min_w_0().justify_end()
             .when(copyable, |footer| {
                 let id = m.id.clone();
                 footer.child(
-                    self.copy_button(("copy-user", k), "Копировать сообщение")
+                    self.turn_copy_button(("copy-user", k), "Копировать сообщение")
                         .child(if self.copied.is_some_and(|(id, _)| id == k) {
                             icon("check", 16., theme().success)
                         } else {
@@ -1511,7 +1529,7 @@ impl Chat {
             let mounted = expanded || progress.is_some();
             let detail = if mounted { self.thread.tool_detail_body(&m.id) } else { None };
             if mounted && (inline || detail.is_some()) {
-                let mut details = col().min_w_0().w_full().pt_1();
+                let mut details = shared::tool_details().pt_1();
                 let shell = matches!(m.tool_name.as_deref(), Some("exec_command" | "shell"));
                 if let Some(detail) = detail {
                     if !detail.subject.is_empty() {
@@ -1552,7 +1570,7 @@ impl Chat {
         cx: &Context<Self>,
     ) -> Div {
         let k = key(&message.id, usize::from(!subject));
-        let surface = col().w_full().min_w_0().mb(px(6.)).rounded(self.corners()).bg(rgb(theme().surface))
+        let surface = col().w_full().min_w_0().rounded(self.corners()).bg(rgb(theme().surface))
             .when(!subject && matches!(message.tool_status.as_deref(), Some("failed" | "denied")), |d| {
                 d.border_1().border_color(Hsla::from(rgb(theme().danger)).opacity(0.5))
             });
@@ -1603,7 +1621,8 @@ impl Chat {
             .child(content)
             .child(
                 row()
-                    .px_1()
+                    .px_3()
+                    .pb_1()
                     .child(
                         row()
                             .id(("more", k))
@@ -1612,7 +1631,6 @@ impl Chat {
                             .flex_1()
                             .min_w_0()
                             .gap_1()
-                            .px_2()
                             .text_color(rgb(theme().quiet))
                             .text_size(px(13.))
                             .child(motion::chevron("more-chevron", open, 13., cx))
@@ -1837,16 +1855,12 @@ impl Chat {
     ) -> Div {
         // The copy button shares the rendered buffer until it is clicked.
         let clipboard = rendered.clone();
-        col()
+        shared::card(self.corners())
             .bg(rgb(theme().surface))
-            .px(px(12.))
-            .pb(px(10.))
-            .mb(px(6.))
-            .rounded(self.corners())
+            .gap_0p5()
             .child(
-                row()
-                    .justify_between()
-                    .child(small().flex_1().truncate().child(language.to_owned()))
+                shared::code_header()
+                    .child(small().text_xs().flex_1().truncate().child(language.to_owned()))
                     .child(
                         self.copy_button(("copy-block", k), "Скопировать блок")
                             .child(if self.copied.is_some_and(|(id, _)| id == k) {
@@ -1862,10 +1876,12 @@ impl Chat {
                     ),
             )
             .child(
-                self.selectable(k, rendered, vec![], cx)
-                    .text_size(px(13.))
-                    .line_height(px(19.))
-                    .when_some(self.mono.clone(), |d, f| d.font_family(f)),
+                shared::code_body().child(
+                    self.selectable(k, rendered, vec![], cx)
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .when_some(self.mono.clone(), |d, f| d.font_family(f)),
+                ),
             )
     }
     fn set_text_selection(

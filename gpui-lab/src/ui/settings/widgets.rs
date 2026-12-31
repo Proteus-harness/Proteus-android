@@ -23,7 +23,7 @@ impl Chat {
                 .line_height(px(16.))
                 .text_color(rgb(theme().quiet))
                 .child(placement.location());
-            let caption = shared::setting_title().py_1().flex_1().min_w_0().child(
+            let caption = shared::setting_title().flex_1().min_w_0().child(
                 shared::package_heading(
                     shared::package_icon(icon(glyph, metrics::PACKAGE_ICON, theme().quiet))
                         .when(compact, |d| d.size(px(metrics::PACKAGE_ICON))),
@@ -97,8 +97,8 @@ impl Chat {
                     }
                 }));
             rows = rows.child(cell(
-                form_line(height)
-                    .py_1()
+                shared::setting_line()
+                    .min_h(height)
                     .child(caption)
                     .child(shared::item_controls().flex_none().child(pin).child(switch)),
                 widget != Widget::Model,

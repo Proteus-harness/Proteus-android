@@ -68,11 +68,11 @@ impl Chat {
             self.control_radius(),
         )
         .w_full()
-        .text_size(px(13.))
         .line_height(px(18.))
+        .occlude()
         .child(div().flex_1().min_w_0().whitespace_normal().child(text))
         .child(
-            self.button("close-action", "Закрыть")
+            self.sheet_control(button("close-action", "Закрыть"))
                 .child(icon("x", 15., theme().dim))
                 .on_click(cx.listener(move |chat, _, _, cx| {
                     if chat.receipts.serial == serial {
@@ -93,8 +93,6 @@ impl Chat {
 
     fn status_line(text: &'static str) -> Div {
         status(rgb(theme().dim).into())
-            .pt_1()
-            .text_size(px(13.))
             .line_height(px(18.))
             .child(div().flex_1().min_w_0().whitespace_normal().child(text))
     }
@@ -103,7 +101,7 @@ impl Chat {
         let text = self.notice?;
         Some(
             Self::status_line(text).child(
-                self.button("dismiss-status", "Закрыть")
+                self.sheet_control(button("dismiss-status", "Закрыть"))
                     .child(icon("x", 15., theme().dim))
                     .on_click(cx.listener(move |chat, _, _, cx| {
                         if chat.notice == Some(text) {
