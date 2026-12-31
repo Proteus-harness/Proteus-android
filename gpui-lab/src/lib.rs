@@ -59,6 +59,8 @@ mod session;
 #[cfg(any(test, target_os = "android"))]
 mod session_catalog;
 #[cfg(any(test, target_os = "android"))]
+mod scroll;
+#[cfg(any(test, target_os = "android"))]
 mod slider;
 #[cfg(any(test, target_os = "android"))]
 mod transcript_actions;

@@ -150,7 +150,8 @@ pub struct Chat {
     show_jump: bool,
     jump_layer: Layer<()>,
     glide: Option<Glide>,
-    scroll_revision: Rc<Cell<u64>>,
+    scroll_revision: Cell<u64>,
+    pan: Cell<crate::scroll::Pan>,
     field_scroll: [ScrollHandle; 3],
     selected: Option<Selection>,
     panel: Option<Panel>,
@@ -205,23 +206,8 @@ impl Chat {
     fn view(os: Arc<Platform>, look: Appearance, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = cx.focus_handle();
         root.focus(window, cx);
-        let list = ListState::new(0, ListAlignment::Top, px(220.));
+        let list = ListState::new(0, ListAlignment::Top, px(crate::scroll::OVERDRAW));
         list.set_follow_mode(FollowMode::Tail);
-        // GPUI calls this with the ListState mutably borrowed. Read the
-        // *new* offset after the gesture, not the event's previous range.
-        let chat = cx.weak_entity();
-        let scroll_revision = Rc::new(Cell::new(0u64));
-        let gestures = scroll_revision.clone();
-        list.set_scroll_handler(move |_, w, cx| {
-            let revision = gestures.get().wrapping_add(1);
-            gestures.set(revision);
-            let chat = chat.clone();
-            w.defer(cx, move |w, cx| {
-                let _ = chat.update(cx, |chat, cx| {
-                    chat.preload_after_scroll(revision, w, cx);
-                });
-            });
-        });
         // The IME/search handlers reset the same scroll offset as the virtual list.
         let session_viewport = UniformListScrollHandle::new();
         let sessions_scroll = session_viewport.0.borrow().base_handle.clone();
@@ -282,7 +268,8 @@ impl Chat {
             show_jump: false,
             jump_layer: Layer::default(),
             glide: None,
-            scroll_revision,
+            scroll_revision: Cell::default(),
+            pan: Cell::default(),
             field_scroll: Default::default(),
             selected: None,
             panel: None,
@@ -674,6 +661,9 @@ impl Chat {
 }
 impl Render for Chat {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.child.is_some() || self.panel.is_some() {
+            self.pan.take();
+        }
         if let Some(child) = &self.child {
             self.context_chart.clear();
             crate::host::set_back_enabled(true);
