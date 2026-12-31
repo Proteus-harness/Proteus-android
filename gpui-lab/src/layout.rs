@@ -177,8 +177,6 @@ pub(crate) struct ModelMenu<'a> {
 
 impl<'a> ModelMenu<'a> {
     pub const WIDTH: f32 = 332.;
-    pub const PAD: f32 = 6.;
-    pub const VISIBLE: usize = 8;
 
     pub fn new(settings: &'a [crate::wire::Setting], queued: Option<&'a str>, blocked: bool) -> Self {
         let model = settings.iter().find(|f| f.id == "model" && !f.options.is_empty());
@@ -186,7 +184,13 @@ impl<'a> ModelMenu<'a> {
         let effort = if blocked || queued == Some("model") {
             None
         } else {
-            settings.iter().find(|f| f.id == "reasoning_effort" && f.options.len() > 1)
+            // Filtering can leave exactly one replacement for a hidden level.
+            // A naturally fixed, already selected effort needs no control.
+            settings.iter().find(|f| f.id == "reasoning_effort" && match f.options.as_slice() {
+                [] => false,
+                [only] => only.value != f.value,
+                _ => true,
+            })
         };
         Self { model, effort, queued: if blocked { None } else { queued } }
     }
@@ -197,9 +201,9 @@ impl<'a> ModelMenu<'a> {
 
     pub fn empty_label(self) -> &'static str {
         if self.model.is_some() {
-            "Подходящих моделей нет"
+            "Подходящих Model нет"
         } else {
-            "Нет доступных моделей. Откройте Настройки → Провайдеры."
+            "Выбор модели недоступен"
         }
     }
 }
@@ -255,15 +259,17 @@ mod tests {
         let blocked = ModelMenu::new(&fields, Some("reasoning_effort"), true);
         assert!(!blocked.summary() && blocked.model.is_some());
         fields[1].options.truncate(1);
+        assert!(ModelMenu::new(&fields, None, false).summary());
+        fields[1].value = fields[1].options[0].value.clone();
         assert!(!ModelMenu::new(&fields, None, false).summary());
         assert!(ModelMenu::new(&fields, Some("reasoning_effort"), false).summary());
         let direct = ModelMenu::new(&fields[..1], None, false);
         assert!(!direct.summary());
-        assert_eq!(direct.empty_label(), "Подходящих моделей нет");
+        assert_eq!(direct.empty_label(), "Подходящих Model нет");
         fields[0].options.clear();
         let empty = ModelMenu::new(&fields, None, true);
         assert!(empty.model.is_none() && !empty.summary());
-        assert!(empty.empty_label().contains("Провайдеры"));
+        assert_eq!(empty.empty_label(), "Выбор модели недоступен");
         assert_eq!(empty.empty_label(), ModelMenu::new(&[], None, false).empty_label());
     }
 

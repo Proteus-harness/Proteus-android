@@ -114,9 +114,9 @@ src = raw.decode()
 a = src.index('    private final class InputProxy')
 b = src.index('    private static native void nativeIme', a)
 src = src[:a] + """
-    public void gpuiSyncEditor(long token, String text, int anchor, int head, int start, int end) {
+    public void gpuiSyncEditor(long token, String text, int anchor, int head, int start, int end, boolean picker) {
         runOnUiThread(() -> {
-            if (!isDestroyed()) proxy().sync(token, text, anchor, head, start, end);
+            if (!isDestroyed()) proxy().sync(token, text, anchor, head, start, end, picker);
         });
     }
 

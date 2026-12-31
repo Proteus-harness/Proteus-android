@@ -106,6 +106,44 @@ impl<'a> CatalogFilter<'a> {
     }
 }
 
+// Session and provider search keep literal substring semantics. For models
+// preserve that optimized scan for one word, but allow terms to span a model
+// name and its group, just like the Desktop picker.
+enum ModelFilter<'a> {
+    Literal(CatalogFilter<'a>),
+    Words {
+        terms: Vec<String>,
+        ascii: String,
+        group: Option<(&'a str, String)>,
+    },
+}
+
+impl<'a> ModelFilter<'a> {
+    fn new(query: &str) -> Self {
+        if query.split_whitespace().nth(1).is_none() {
+            return Self::Literal(CatalogFilter::new(query));
+        }
+        Self::Words {
+            terms: query.split_whitespace().map(str::to_lowercase).collect(),
+            ascii: String::new(),
+            group: None,
+        }
+    }
+
+    fn includes(&mut self, name: &str, heading: Option<&'a str>) -> bool {
+        match self {
+            Self::Literal(filter) => filter.includes(name, heading),
+            Self::Words { terms, ascii, group } => {
+                crate::primitives::model::matches_terms(terms, name, heading, ascii, group)
+            }
+        }
+    }
+}
+
+pub(crate) fn model_group(option: &wire::SettingChoice) -> Option<&str> {
+    option.group.as_deref().filter(|group| !group.trim().is_empty())
+}
+
 /// The open model sheet can repaint many times during one search. Reuse
 /// positions only within the exact visit/catalog/query that produced them.
 #[derive(Default)]
@@ -131,7 +169,7 @@ impl ModelSearch {
             && options.len() <= Self::MAX_CHOICES;
         let (hits, scan) = if cached {
             if self.scope != Some(scope) || self.query != query {
-                let mut filter = CatalogFilter::new(query);
+                let mut filter = ModelFilter::new(query);
                 self.hits.clear();
                 self.hits.extend(options.iter().enumerate().filter_map(|(index, choice)| {
                     // Only catalogs of at most MAX_CHOICES can reach this path.
@@ -149,7 +187,7 @@ impl ModelSearch {
             }
             (&[][..], options)
         };
-        let mut filter = (!scan.is_empty()).then(|| CatalogFilter::new(query));
+        let mut filter = (!scan.is_empty()).then(|| ModelFilter::new(query));
         hits.iter().copied().map(usize::from)
             .chain(scan.iter().enumerate().filter_map(move |(index, choice)| {
                 filter.as_mut()?.includes(&choice.name, choice.group.as_deref()).then_some(index)
@@ -183,8 +221,8 @@ impl ModelProjection {
 
     #[inline(never)]
     fn unfiltered_rows(options: &[wire::SettingChoice]) -> std::rc::Rc<[ModelLine]> {
-        let group = options[0].group.as_deref();
-        let run = options[1..].iter().position(|option| option.group.as_deref() != group)
+        let group = model_group(&options[0]);
+        let run = options[1..].iter().position(|option| model_group(option) != group)
             .map_or(options.len(), |i| i + 1);
         let header = usize::from(group.is_some());
         if run == options.len() {
@@ -209,7 +247,7 @@ impl ModelProjection {
         let mut group = group;
         for (index, option) in options[run..].iter().enumerate() {
             let index = (run + index) as u16;
-            let provider = option.group.as_deref();
+            let provider = model_group(option);
             if group != provider {
                 group = provider;
                 if provider.is_some() {
@@ -249,9 +287,9 @@ impl ModelProjection {
         }
         let mut result = Vec::new();
         let mut group = None;
-        let mut filter = CatalogFilter::new(query);
+        let mut filter = ModelFilter::new(query);
         for (index, option) in options.iter().enumerate() {
-            let provider = option.group.as_deref();
+            let provider = model_group(option);
             if !filter.includes(&option.name, provider) {
                 continue;
             }
@@ -281,6 +319,18 @@ mod virtual_model_tests {
             value: format!("opaque-{i}"),
             group: provider.map(str::to_owned),
             description: None,
+        }
+    }
+
+    #[test]
+    fn word_search_matches_across_label_and_heading_in_both_lists() {
+        let values: Vec<_> = (0..64).map(|i| choice(i, Some(if i % 2 == 0 { "API" } else { "Облако" }))).collect();
+        let mut plan = ModelProjection::default();
+        let mut search = ModelSearch::default();
+        for q in ["  API  НОМЕР  42 ", "42 api", "модель 42 API"] {
+            let (rows, _) = plan.rows((1, 1), q, &values).unwrap();
+            assert_eq!(&*rows, &[ModelLine::Provider(42), ModelLine::Choice(42)]);
+            assert_eq!(search.matching((1, 1), q, &values).collect::<Vec<_>>(), [42]);
         }
     }
 

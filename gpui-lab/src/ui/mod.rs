@@ -159,6 +159,7 @@ pub struct Chat {
     mono: Option<SharedString>,
     look: Appearance,
     settings_nav: Navigation<ScrollHandle>,
+    provider_view: settings::ProviderView,
     motion_menu: Option<Bounds<Pixels>>,
     motion_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     effort_thumb: std::rc::Rc<std::cell::Cell<Option<f32>>>,
@@ -295,6 +296,7 @@ impl Chat {
                 .map(Into::into),
             look,
             settings_nav: Navigation::default(),
+            provider_view: Default::default(),
             motion_menu: None,
             motion_anchor: Default::default(),
             effort_thumb: Default::default(),
@@ -376,6 +378,7 @@ impl Chat {
         self.folder_parent = None;
         self.queued_folder = false;
         self.motion_menu = None;
+        self.provider_view = Default::default();
         self.queued_catalog = None;
         self.effort_thumb.set(None);
         self.clear_search();
@@ -448,30 +451,19 @@ impl Chat {
     }
 
     fn catalog_header(&self, panel: Panel, title: &'static str, w: &Window, cx: &Context<Self>) -> Div {
+        if panel == Panel::ModelList {
+            return self.model_search_field(title, w, cx);
+        }
         let visit = self.visit;
         let sessions = panel == Panel::Sessions;
-        let event = self.widget_event();
-        let header = row().flex_1().min_w_0().when(!sessions, |d| d.gap_1());
+        let header = row().flex_1().min_w_0();
         if self.show_search && self.panel == Some(panel) {
             return header.child(div().flex_1().min_w_0().rounded(self.corners() * 0.5)
-                .bg(rgb(theme().input)).child(self.field(w, cx)))
-                .when(!sessions && !self.search.text.is_empty(), |d| d.child(
-                    self.sheet_control(button("clear-model-search", "Очистить поиск"))
-                        .child(icon("x", 14., theme().quiet))
-                        .on_click(cx.listener(move |chat, _, w, cx| {
-                            if chat.owns_widget(event, panel) && chat.show_search {
-                                // Keep search focused but retire its old IME mirror.
-                                chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
-                                chat.search = Draft::default();
-                                chat.changed(w, cx);
-                            }
-                        })),
-                ));
+                .bg(rgb(theme().input)).child(self.field(w, cx)));
         }
         header
             .child(div().flex_1().min_w_0().truncate()
                 .when(sessions, |d| d.text_size(px(18.)).font_weight(FontWeight::SEMIBOLD))
-                .when(!sessions, |d| d.px_2().text_size(px(14.)).text_color(rgb(theme().quiet)))
                 .child(title))
             .when(sessions, |d| d.child(
                 self.sheet_control(button("new-session", "Новый чат"))
@@ -482,11 +474,10 @@ impl Chat {
                         }
                     })),
             ))
-            .child(self.sheet_control(button("filter", if sessions { "Поиск чатов" } else { "Поиск модели" }))
-                .child(icon("search", if sessions { 18. } else { 16. }, theme().quiet))
+            .child(self.sheet_control(button("filter", "Поиск чатов"))
+                .child(icon("search", 18., theme().quiet))
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search
-                        && (sessions || chat.owns_widget(event, panel))
                     {
                         // Search takes over the IME, not the draft's marked range.
                         chat.input_mut().marked = None;
@@ -722,6 +713,7 @@ impl Render for Chat {
         let settings = panel.filter(|f| f.value == Panel::Appearance);
         if settings.is_some() {
             self.settings_nav.sync_pairing(self.paired);
+            self.advance_provider_drag(w, cx);
         }
         let menu = motion::frame(&mut self.menu_layer, self.motion_menu, w, cx);
         let jump = motion::frame(
@@ -808,7 +800,7 @@ impl Render for Chat {
             .when_some(panel, |root, frame| {
                 if frame.value == Panel::Appearance {
                     let width = w.viewport_size().width - safe.left - safe.right;
-                    let page = self.settings(width, w.rem_size(), cx).bg(rgb(theme().rail)).occlude();
+                    let page = self.settings(width, w, cx).bg(rgb(theme().rail)).occlude();
                     root.child(
                         col()
                             .absolute()
@@ -846,7 +838,8 @@ impl Chat {
     }
 
     fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.motion_menu.take().is_some() || self.dragging.take().is_some() {
+        if self.motion_menu.take().is_some() || self.dragging.take().is_some()
+            || self.provider_view.cancel_drag() {
             cx.notify();
             return;
         }
@@ -864,8 +857,8 @@ impl Chat {
             return;
         }
         if self.panel == Some(Panel::ModelList) {
-            if self.show_search {
-                self.open_model_page(Panel::ModelList, w, cx);
+            if self.show_search && !self.search.text.is_empty() {
+                self.clear_model_query(w, cx);
             } else if self.model_home() == Panel::Models {
                 self.open_model_page(Panel::Models, w, cx);
             } else {

@@ -17,7 +17,7 @@ import android.widget.EditText;
  * composing spans, EditorInfo and hardware keyboard behavior. */
 final class ImeInput extends EditText {
     private long token, session;
-    private boolean active, syncing;
+    private boolean active, syncing, picker;
     private int depth, oldLength, left, tail;
     private int anchor, head, markStart, markEnd;
     private Connection current;
@@ -75,8 +75,9 @@ final class ImeInput extends EditText {
         markStart = markEnd = -1;
     }
 
-    void sync(long id, String value, int a, int b, int start, int end) {
+    void sync(long id, String value, int a, int b, int start, int end, boolean picker) {
         retire();
+        this.picker = picker;
         syncing = true;
         try {
             token = id;
@@ -140,8 +141,27 @@ final class ImeInput extends EditText {
         if (depth == 0 && !syncing && active) endEdit();
     }
 
+    // GPUI only sees the mirrored edits for keys consumed by EditText. Send
+    // navigation through the same session queue, separate from pasted text.
+    private boolean pickerKey(int code) {
+        if (!picker || !active || token == 0 || depth != 0 || markStart < markEnd) return false;
+        String action;
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_UP: action = "up"; break;
+            case KeyEvent.KEYCODE_DPAD_DOWN: action = "down"; break;
+            case KeyEvent.KEYCODE_PAGE_UP: action = "pageup"; break;
+            case KeyEvent.KEYCODE_PAGE_DOWN: action = "pagedown"; break;
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER: action = "enter"; break;
+            default: return false;
+        }
+        GpuiInputActivity.nativeIme(session, 1, "\001picker:" + token + ":" + action, 0, 0);
+        return true;
+    }
+
     @Override public boolean onKeyDown(int code, KeyEvent event) {
         if (!active || token == 0) return false;
+        if (event.hasNoModifiers() && pickerKey(code)) return true;
         depth++;
         try { return super.onKeyDown(code, event); }
         finally { endEdit(); }
@@ -158,6 +178,11 @@ final class ImeInput extends EditText {
         retire();
         InputConnection base = super.onCreateInputConnection(info);
         if (base == null || !active) return null;
+        if (picker) {
+            info.inputType &= ~android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            info.imeOptions = (info.imeOptions & ~(EditorInfo.IME_MASK_ACTION | EditorInfo.IME_FLAG_NO_ENTER_ACTION))
+                    | EditorInfo.IME_ACTION_SEARCH;
+        }
         return current = new Connection(base);
     }
 
@@ -290,6 +315,7 @@ final class ImeInput extends EditText {
             if (!live()) return false;
             int key = event.getKeyCode();
             boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            if (down && event.hasNoModifiers() && pickerKey(key)) return true;
             if (key == KeyEvent.KEYCODE_SHIFT_LEFT || key == KeyEvent.KEYCODE_SHIFT_RIGHT) {
                 shift = down;
                 return true;
@@ -320,6 +346,10 @@ final class ImeInput extends EditText {
         }
         @Override public boolean performEditorAction(int action) {
             if (!live()) return false;
+            if (picker && (action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_DONE)) {
+                finishComposingText();
+                return pickerKey(KeyEvent.KEYCODE_ENTER);
+            }
             if (action != EditorInfo.IME_ACTION_DONE) return commitText("\n", 1);
             finishComposingText();
             GpuiInputActivity.nativeIme(session, 4, "", 0, 0);
