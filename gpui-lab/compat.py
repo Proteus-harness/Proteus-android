@@ -336,6 +336,75 @@ def text_reflow(text):
         }''')
 
 
+def anchored_list(text):
+    # Port gpui-fast's backward fill to the pinned mobile list. Only the
+    # transcript supplies a frame step. Other lists keep GPUI's own listener.
+    text = replace_once(text, '    sizing_behavior: ListSizingBehavior,',
+                        '    frame_step: Option<Pixels>,\n    sizing_behavior: ListSizingBehavior,')
+    text = replace_once(text, '        sizing_behavior: ListSizingBehavior::default(),',
+                        '        frame_step: None,\n        sizing_behavior: ListSizingBehavior::default(),')
+    text = replace_once(text, 'impl List {', '''impl List {
+    /// Let the host queue input. Apply this content displacement once,
+    /// at final width, relative to the anchor *after* any intervening splice.
+    pub fn with_frame_step(mut self, dy: Pixels) -> Self {
+        self.frame_step = Some(dy);
+        self
+    }
+''')
+    text = replace_once(text, 'if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {',
+                        'if !external && phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {')
+    text = replace_once(text, '        let scroll_top = prepaint.layout.scroll_top;',
+                        '        let external = self.frame_step.is_some();\n        let scroll_top = prepaint.layout.scroll_top;')
+    for fn in ('layout_items', 'prepaint_items'):
+        head = f'    fn {fn}(\n        &mut self,\n'
+        text = replace_once(text, head, head + '        step: Option<Pixels>,\n')
+    text = replace_once(text, 'state.layout_items(\n', 'state.layout_items(\n                        None,\n')
+    text = replace_once(text, 'self.layout_items(\n', 'self.layout_items(\n                step,\n')
+    text = replace_once(text, 'match state.prepaint_items(\n',
+                        'match state.prepaint_items(\n                self.frame_step.as_mut().map(std::mem::take),\n')
+    # Pending remeasurements must resolve before the gesture. Retain the old
+    # row as the origin: new rows have zero height in the sum tree until layout.
+    text = replace_once(text, '        let mut rendered_height = padding.top;', '''        let mut backward = px(0.);
+        let mut rendered_height = padding.top;''')
+    needle = '                if visible_height < available_height {'
+    text = replace_once(text, needle, '''                if ix == 0 && let Some(dy) = step {
+                    let offset = scroll_top.offset_in_item - dy;
+                    backward = (-offset).max(px(0.));
+                    scroll_top.offset_in_item = offset.max(px(0.));
+                }
+''' + needle)
+    text = replace_once(text, '        if !provisional && rendered_height - scroll_top.offset_in_item < available_height {', '''        let reached_end = scroll_top.item_ix + item_layouts.len() == old_items.summary().count;
+        let mut backfill = available_height - rendered_height;
+        if backward > px(0.) {
+            backfill = backfill.max(backward);
+        }
+        if !provisional && backfill > -scroll_top.offset_in_item {''')
+    text = replace_once(text, '            while rendered_height < available_height {',
+                        '            while backfill > px(0.) {')
+    text = replace_once(text, '                    rendered_height += element_size.height;',
+                        '                    backfill -= element_size.height;')
+    # Top-aligned lists only. Keep the upstream bottom-alignment branch.
+    text = replace_once(text, '                    offset_in_item: rendered_height - available_height,\n                };',
+                        '                    offset_in_item: -backfill,\n                };')
+    text = replace_once(text, '                            offset_in_item: rendered_height - available_height,',
+                        '                            offset_in_item: -backfill,')
+    needle = '        // Measure items in the leading overdraw'
+    text = replace_once(text, needle, '''        if step.is_some() && preserve_anchor && !provisional {
+            // Moving down can also cross several short rows. Retain their
+            // measurements in the tree, but don't paint them off screen.
+            while item_layouts.len() > 1 && scroll_top.offset_in_item >= item_layouts[0].size.height {
+                scroll_top.offset_in_item -= item_layouts.pop_front().unwrap().size.height;
+                scroll_top.item_ix += 1;
+            }
+            self.set_scroll_anchor(Some(scroll_top));
+        }
+
+''' + needle)
+    # A newly appended zero-height suffix isn't proof of reaching the tail.
+    return replace_once(text, 'if !provisional && self.follow_state.has_stopped_following() {',
+                        'if (step.is_none() || reached_end) && !provisional && self.follow_state.has_stopped_following() {')
+
+
 def android_host_scale(text):
     # Both inputs belong to gpui-main. Never bake the preference into a
     # surface command on the Java thread: it may be stale by dispatch time.
@@ -409,7 +478,7 @@ def resume_window(text):
 
 patch('gpui-pre', '0.3.12', {'src/style.rs': grid_template, 'src/styled.rs': grid_defaults,
                              'src/taffy.rs': text_layout_engine, 'src/window.rs': window_layout_engine,
-                             'src/elements/text.rs': text_reflow})
+                             'src/elements/text.rs': text_reflow, 'src/elements/list.rs': anchored_list})
 patch('gpui-pre-wgpu', '0.3.12', {'src/cosmic_text_system.rs': file_fonts})
 patch('gpui-mobile', '0.1.0', {'src/android/platform.rs': android_fonts,
                                'src/android/host.rs': android_host_scale,

@@ -666,24 +666,41 @@ impl Chat {
     }
 
     fn invalidate_scroll_preload(&self) {
+        self.pan.take();
         self.scroll_revision.set(self.scroll_revision.get().wrapping_add(1));
     }
 
-    pub(super) fn preload_after_scroll(&mut self, revision: u64, w: &mut Window, cx: &mut Context<Self>) {
-        // The list queues this work outside its own borrow. A newer gesture,
-        // transcript reset or explicit jump may have superseded the trigger.
-        if self.scroll_revision.get() == revision {
-            // A real gesture can still page near the edge even when passive
-            // overdraw and the background worker have stopped.
-            if !self.list.is_following_tail() {
-                self.thread.begin_reading();
-            }
-            self.pager.scrolled();
-            self.preload(false, w, cx);
+    // The input handler can outlive the painted rows. A history reply can
+    // shift the whole list between two samples of the very same swipe.
+    fn pan_transcript(&mut self, visit: u64, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.visit != visit || self.items.is_empty() || self.child.is_some() || self.panel.is_some() {
+            return;
         }
+        // GPUI sends a zero-distance start when a contact catches a fling.
+        // Stop its leftover frame budget even when the new finger stays still.
+        if matches!(event.touch_phase, TouchPhase::Started | TouchPhase::Cancelled) {
+            self.pan.take();
+        }
+        let dy = event.delta.pixel_delta(px(20.)).y;
+        if dy == px(0.) || event.touch_phase == TouchPhase::Cancelled {
+            return;
+        }
+        self.scroll_revision.set(self.scroll_revision.get().wrapping_add(1));
+        self.glide = None;
+        if dy > px(0.) {
+            self.list.pause_following_tail();
+        }
+        if !self.list.is_following_tail() {
+            self.thread.begin_reading();
+        }
+        self.pager.scrolled();
+        let mut pan = self.pan.get();
+        pan.push(dy.into());
+        self.pan.set(pan);
+        cx.notify();
     }
 
-    fn preload(&mut self, fits: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn preload(&mut self, fits: bool, older: bool, w: &mut Window, cx: &mut Context<Self>) {
         if !self.ready || self.panel.is_some() || self.selected.is_some() {
             return;
         }
@@ -693,13 +710,14 @@ impl Chat {
             return;
         };
         let at = self.list.logical_scroll_top();
-        // A single row can be a 96 KiB response. Don't traverse earlier
-        // fragments just because its row index is small.
-        if at.item_ix <= 3 && at.offset_in_item < px(220.) {
+        if crate::scroll::near_history(
+            at.item_ix, at.offset_in_item.into(), self.list.viewport_bounds().size.height.into(), older,
+        ) {
             self.load_earlier(cursor, HistoryLoad::Auto, w, cx);
         }
     }
     pub(super) fn scroll_to_live(&mut self, cx: &App) {
+        self.pan.take();
         if motion::moves(cx) && !self.disclosures.active() {
             let viewport = self.list.viewport_bounds();
             // A measured last row alone is insufficient: there may be an
@@ -763,6 +781,7 @@ impl Chat {
     }
 
     pub(super) fn jump_latest(&self) {
+        self.pan.take();
         if self.look.autoscroll {
             self.list.set_follow_mode(FollowMode::Tail);
         } else {
@@ -774,7 +793,11 @@ impl Chat {
         let mut at = self.list.logical_scroll_top();
         let item_ix = reading_anchor_row(&self.items, at.item_ix)?;
         if item_ix != at.item_ix {
-            at = ListOffset { item_ix, offset_in_item: px(0.) };
+            // If a loading control is still visible, the first real row
+            // starts *below* the top. Backfill the same strip after prepend.
+            let offset_in_item = self.list.bounds_for_item(item_ix)
+                .map_or(px(0.), |b| self.list.viewport_bounds().top() - b.top());
+            at = ListOffset { item_ix, offset_in_item };
         }
         Some((at, self.items.get(item_ix)?))
     }
@@ -1018,10 +1041,14 @@ impl Chat {
     }
 
     pub(super) fn transcript(&self, jump_frame: Option<Frame<()>>, w: &Window, cx: &Context<Self>) -> AnyElement {
+        let mut pan = self.pan.get();
+        let step = pan.step();
+        self.pan.set(pan);
         let transcript = list(
             self.list.clone(),
             cx.processor(|chat, i, w, cx| chat.render_row(i, w, cx)),
         )
+        .with_frame_step(px(step))
         .flex_1()
         .min_h_0()
         .w_full();
@@ -1031,7 +1058,10 @@ impl Chat {
         let view = cx.weak_entity();
         let shown = self.show_jump;
         let visit = self.visit;
-        let fill = self.thread.prefetch_cursor().filter(|&c| {
+        // A real scroll can keep paging after passive archive fill stops.
+        let revision = self.scroll_revision.get();
+        let cursor = if step != 0. { self.thread.previous() } else { self.thread.prefetch_cursor() };
+        let fill = cursor.filter(|&c| {
             self.ready && self.panel.is_none() && self.selected.is_none() && self.pager.can_fill(c)
         });
         col()
@@ -1039,6 +1069,7 @@ impl Chat {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
+            .on_scroll(cx.listener(move |chat, event, _, cx| chat.pan_transcript(visit, event, cx)))
             .child(transcript)
             .child(fades::chat(self.list.clone()))
             .on_children_prepainted(move |_, w, cx| {
@@ -1052,17 +1083,25 @@ impl Chat {
                 // Measure the actual viewport, not the number of rendered or
                 // speculative rows. Recheck the watch after the layout pass.
                 let top = list.logical_scroll_top();
-                let fits = !below && top.item_ix == 0 && top.offset_in_item <= px(1.);
+                let at_head = top.item_ix == 0 && top.offset_in_item <= px(1.);
+                let fits = !below && at_head;
+                let stop = pan.more() && if step > 0. { at_head } else { !below };
+                if pan.more() && !stop {
+                    w.request_animation_frame();
+                }
                 let fill = fill.filter(|_| viewport.size.height > px(0.)
-                    && top.item_ix <= 3 && top.offset_in_item < px(220.));
-                if below != shown || fill.is_some() {
+                    && crate::scroll::near_history(top.item_ix, top.offset_in_item.into(),
+                        viewport.size.height.into(), step > 0.));
+                if below != shown || fill.is_some() || stop {
                     let view = view.clone();
                     w.defer(cx, move |w, cx| {
                         let _ = view.update(cx, |chat, cx| {
                             if chat.visit != visit { return; }
                             chat.observe_jump(visit, below, cx);
-                            if fill.is_some() && chat.thread.prefetch_cursor() == fill {
-                                chat.preload(fits, w, cx);
+                            if chat.scroll_revision.get() != revision { return; }
+                            if stop { chat.pan.take(); }
+                            if fill.is_some() && chat.thread.previous() == fill {
+                                chat.preload(fits, step > 0., w, cx);
                             }
                         });
                     });
