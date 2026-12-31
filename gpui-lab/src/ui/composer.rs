@@ -296,6 +296,7 @@ impl Chat {
 
     fn can_send(&self) -> bool {
         self.ready
+            && !self.model_blocked()
             && self.thread.tail.requests.is_empty()
             && !self.pending
             && !self.unconfirmed
@@ -418,11 +419,13 @@ impl Chat {
         let entity = cx.entity();
         let editor_epoch = self.editor_epoch;
         let panel = self.panel;
+        let model_search = target == InputTarget::Search && panel == Some(Panel::ModelList);
+        let revision = input.text_revision();
         let cursor = input.head();
         let editor = div()
             .relative()
             .w_full()
-            .when(target != InputTarget::Chat, |d| d.min_h(px(24.)))
+            .when(target != InputTarget::Chat, |d| d.min_h(px(if model_search { 20. } else { 24. })))
             .child(styled)
             .child(
                 canvas(
@@ -457,6 +460,10 @@ impl Chat {
             .aria_label(label)
             .map(|d| match target {
                 InputTarget::Chat => chat_field(d, self.chat_size(), false),
+                InputTarget::Search if model_search => {
+                    let height = self.look.rows().picker;
+                    d.h(px(height)).px_2().py(px((height - 20.) * 0.5)).line_height(px(20.))
+                }
                 _ => d.px(px(9.)).pt(px(10.)).pb(px(4.)).min_h(px(42.)),
             })
             .when(empty, |d| {
@@ -471,7 +478,7 @@ impl Chat {
                             .id(("draft-scroll", target as usize))
                             .track_scroll(self.active_field_scroll())
                             .overflow_y_scroll()
-                            .max_h(px(if matches!(target, InputTarget::Search) { 24. } else { 90. }))
+                            .max_h(px(if model_search { 20. } else if target == InputTarget::Search { 24. } else { 90. }))
                             .child(editor),
                     )
                     .when(target == InputTarget::Chat, |frame| {
@@ -479,7 +486,11 @@ impl Chat {
                     }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
-                if !this.owns_editor(visit, target, click_question.as_ref()) {
+                // Hit coordinates belong to the text and editor that were painted.
+                if this.editor_epoch != editor_epoch || this.child.is_some() || this.panel != panel
+                    || !this.owns_editor(visit, target, click_question.as_ref())
+                    || this.input().text_revision() != revision
+                {
                     return;
                 }
                 let index = hit
@@ -504,7 +515,9 @@ impl Chat {
                 cx.notify();
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
-                if !this.owns_editor(visit, target, key_question.as_ref()) {
+                if this.editor_epoch != editor_epoch || this.child.is_some() || !this.focus.is_focused(w)
+                    || !this.owns_editor(visit, target, key_question.as_ref())
+                {
                     return;
                 }
                 let key = &event.keystroke;
@@ -532,7 +545,9 @@ impl Chat {
                         // Search is single-line. Keep the filter and retire its
                         // composition before hiding the keyboard.
                         this.search.marked = None;
+                        this.editor_epoch = this.editor_epoch.wrapping_add(1);
                         this.root.focus(w, cx);
+                        cx.notify();
                         cx.stop_propagation();
                         return;
                     }
@@ -555,6 +570,45 @@ impl Chat {
             }))
             .into_any_element()
     }
+
+    // Do not depend on the Model placement: it may be hidden, pinned or in
+    // the header. This action has its own dock anchor and never starts a drag.
+    fn blocked_model_action(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let visit = self.visit;
+        let has_models = self.thread.settings.iter().any(|s| s.id == "model" && !s.options.is_empty());
+        let label = if has_models {
+            "Модель скрыта. Выберите другую"
+        } else {
+            "Нет доступных моделей. Открыть провайдеры"
+        };
+        let anchor = Rc::new(Cell::new(Bounds::default()));
+        let measured = anchor.clone();
+        row().relative().id("blocked-model").role(Role::Button).aria_label(label)
+            .min_w_0().max_w_full().min_h(px(self.look.rows().picker))
+            .px_1().gap_1().rounded(self.control_radius())
+            .active(|d| d.bg(rgb(theme().hover)))
+            .child(canvas(move |b, _, _| measured.set(b), |_, _, _, _| {}).absolute().inset_0())
+            .child(icon("circle-alert", 14., theme().warning))
+            .child(small().min_w_0().text_color(rgb(theme().ink)).child(label))
+            .child(icon("chevron-right", 14., theme().quiet))
+            .on_mouse_down(MouseButton::Left, widgets::preserve_editor)
+            .on_click(cx.listener(move |chat, _, w, cx| {
+                if chat.visit != visit || !chat.model_blocked() || chat.panel.is_some()
+                    || chat.child.is_some() || chat.dragging.is_some() || chat.selected.is_some()
+                {
+                    return;
+                }
+                if has_models {
+                    chat.open_widget(Widget::Model, anchor.get(), false, w, cx);
+                } else {
+                    use crate::appearance::settings_nav::{Page, Tab};
+                    chat.open(Panel::Appearance, w, cx);
+                    chat.settings_page(Page::Tab(Tab::Providers), cx);
+                    chat.load_providers(w, cx);
+                }
+            }))
+    }
+
     pub(super) fn composer(
         &self,
         w: &Window,
@@ -586,15 +640,20 @@ impl Chat {
         };
         let dock_start = self.badge_strip(Lane::Dock, false, turn, cx);
         let dock_end = self.badge_strip(Lane::Dock, true, turn, cx);
-        let has_dock = self.dragging.is_some() || action.is_some()
+        let blocked = self.model_blocked();
+        let has_dock = blocked || self.dragging.is_some() || action.is_some()
             || dock_start.is_some() || dock_end.is_some();
         let dock = shared::activity_strip()
             .relative()
-            .min_h(px(bar.badge_slot + 8.))
+            // Each widget slot already owns half the horizontal interval.
+            .gap_x_0()
+            .min_h(px(bar.badge_slot_height + 8.))
             .children(dock_start)
             .children(dock_end.map(|d| d.ml_auto()))
-            .when_some(action, |d, a| {
-                d.child(row().w_full().justify_end().child(a))
+            .when(blocked || action.is_some(), |d| {
+                d.child(row().w_full().min_w_0().gap_1().flex_wrap()
+                    .when(blocked, |r| r.child(self.blocked_model_action(cx)))
+                    .when_some(action, |r, a| r.child(row().min_w_0().max_w_full().ml_auto().child(a))))
             });
 
         let slot = |id: &'static str, label: &'static str| {
@@ -674,7 +733,7 @@ impl Chat {
             .w_full()
             .min_w_0()
             .when(paired, |d| d.flex_wrap())
-            .gap_x_2()
+            .when(!paired, |d| d.gap_x_2())
             .gap_y_1()
             .child(leading)
             .child(trailing);

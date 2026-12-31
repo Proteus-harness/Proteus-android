@@ -23,7 +23,7 @@ pub(super) fn face(chat: &Chat, scale: f32) -> Div {
         Some(Notice::Unavailable) => theme().warning,
         None => theme().quiet,
     };
-    div().child(icon("gauge", 16. * scale, color))
+    row().size(px(22. * scale)).justify_center().child(icon("gauge", 14. * scale, color))
 }
 
 pub(super) fn popup(chat: &Chat) -> Div {

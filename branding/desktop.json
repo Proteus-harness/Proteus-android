@@ -1,12 +1,12 @@
 {
   "repository": "https://github.com/Proteus-harness/Proteus-desktop",
-  "commit": "640c101dd84a7333fa5d7c69e92f236d7501d243",
+  "commit": "da5b9f554f81049cfd197b569de2ff60c4cb9c50",
   "sha256": {
     "assets/icon.png": "bec15b3fa17df1f3fce610e17031d86d594af488bb663817b2eb29bf783b9340",
     "src/ui/theme/palettes/phone.json": "33da413ae547f0abae8e3ae6f891bb19bc84b3e350f02b1305fee08e63829af8",
     "vendor/gpui-fast-wgpu/src/fast/colr_v1.rs": "66dad8c6c10af5541044cc2519e3193bad82a0b03320afc3bb8555bcdba34d4f",
     "src/turn_caption.rs": "00448fc40d85a78be3b1412dd81aee94deaeb8a6ea1fbc655edc87f53b27271c",
-    "crates/remote/src/wire.rs": "d4725fbfae5326e0d9fc660f5aa3b631862405f2c58374f845dac854193692fd",
+    "crates/remote/src/wire.rs": "fc64543cbb12c240b833eaba185a31eab10e31dd32cb54e8f9ff9288b9649871",
     "src/transcript/tool_members.rs": "3118aadd32e484a348014224880d43319c255465daf99d37a7b8cd1ed73bbd89",
     "vendor/gpui-component/src/theme/contrast.rs": "ec15757f592c7b173622d1d562a5bf5224acedc370dd8c384e371f7843e42fb6",
     "summary_text.rs": "e13bf00a88b1126e5643412a2605047a504ed3410a7a520a5cd5b6d380d2097e",

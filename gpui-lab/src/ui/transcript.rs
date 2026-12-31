@@ -645,6 +645,9 @@ impl Chat {
     pub(super) fn reset_transcript(&mut self) {
         self.invalidate_scroll_preload();
         self.thread = Thread::default();
+        self.providers = None;
+        self.picker_supported = false;
+        self.blocked = false;
         *self.model_search.get_mut() = Default::default();
         self.context_chart.clear();
         self.thinking = None;
