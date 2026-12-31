@@ -591,7 +591,6 @@ impl Chat {
         let dock = shared::activity_strip()
             .relative()
             .min_h(px(bar.badge_slot + 8.))
-            .child(self.lane_bounds(Lane::Dock))
             .children(dock_start)
             .children(dock_end.map(|d| d.ml_auto()))
             .when_some(action, |d, a| {
@@ -677,7 +676,6 @@ impl Chat {
             .when(paired, |d| d.flex_wrap())
             .gap_x_2()
             .gap_y_1()
-            .child(self.lane_bounds(Lane::Controls))
             .child(leading)
             .child(trailing);
         let input = shared::input_body()

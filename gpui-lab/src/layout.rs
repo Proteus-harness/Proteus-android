@@ -2,6 +2,8 @@
 //! visibility and pinning are independent: a missing metric never edits layout.
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod reorder;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Widget {
@@ -10,6 +12,17 @@ pub enum Widget {
     Speed,
     Context,
     Quota,
+}
+impl Widget {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Model => "Модель",
+            Self::Usage => "Токены и кэш",
+            Self::Speed => "Скорость",
+            Self::Context => "Контекст",
+            Self::Quota => "Лимиты модели",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,6 +39,22 @@ pub struct Placement {
     pub visible: bool,
     pub pinned: bool,
 }
+impl Placement {
+    pub fn location(self) -> &'static str {
+        if !self.visible {
+            return "Скрыт";
+        }
+        match (self.lane, self.end) {
+            (Lane::Header, false) => "Заголовок · слева",
+            (Lane::Header, true) => "Заголовок · справа",
+            (Lane::Dock, false) => "Над полем · слева",
+            (Lane::Dock, true) => "Над полем · справа",
+            (Lane::Controls, false) => "Под полем · слева",
+            (Lane::Controls, true) => "Под полем · справа",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout(pub [Placement; Self::COUNT]);
 impl Default for Layout {
@@ -131,13 +160,6 @@ impl BarMetrics {
     }
 }
 
-/// A wrapped pair of strips has a vertical split, even when both rows
-/// extend across the horizontal midpoint. Otherwise keep the usual x hit test.
-pub(crate) fn wrapped_end(y: f32, start_bottom: Option<f32>, end_top: Option<f32>) -> Option<bool> {
-    let (bottom, top) = (start_bottom?, end_top?);
-    (bottom <= top).then_some(y >= (bottom + top) * 0.5)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Lane::*, Widget::*, *};
@@ -159,17 +181,6 @@ mod tests {
         assert_eq!(BarMetrics::new(look.rows(), 1.25), BarMetrics {
             badge_slot: 44., button_width: 44., button_height: 44., ..zoomed
         });
-    }
-
-    #[test]
-    fn wrapped_drop_uses_the_nearest_row_only_when_groups_are_stacked() {
-        for height in [28., 44.] {
-            let bottom = 100. + height;
-            assert_eq!(wrapped_end(110., Some(bottom), Some(100.)), None);
-            assert_eq!(wrapped_end(110., None, Some(100.)), None);
-            assert_eq!(wrapped_end(bottom + 1., Some(bottom), Some(bottom + 4.)), Some(false));
-            assert_eq!(wrapped_end(bottom + 3., Some(bottom), Some(bottom + 4.)), Some(true));
-        }
     }
 
     #[test]

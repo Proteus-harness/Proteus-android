@@ -164,7 +164,7 @@ pub struct Chat {
     context_chart: crate::context::ChartMemo,
     popup_anchor: Option<Bounds<Pixels>>,
     geometry: widgets::Geometry,
-    dragging: Option<widgets::Drag>,
+    dragging: Option<Box<widgets::Drag>>,
     reorder: Option<(usize, usize)>,
     slider: Option<(settings::Control, usize, OptionsView)>,
     search: Draft,
@@ -577,11 +577,10 @@ impl Chat {
             }));
         header
             .relative()
-            .child(self.lane_bounds(Lane::Header))
             .when(connected || self.demo, |d| d.child(top))
-            .children(self.badges(Lane::Header, false, turn, cx))
+            .children(self.badge_strip(Lane::Header, false, turn, cx))
             .child(heading)
-            .children(self.badges(Lane::Header, true, turn, cx))
+            .children(self.badge_strip(Lane::Header, true, turn, cx))
             .when(connected && self.panel != Some(Panel::Sessions), |r| {
                 r.child(
                     button("new", "Новый чат")
@@ -702,6 +701,7 @@ impl Render for Chat {
             w,
             cx,
         );
+        self.advance_widgets(w, cx);
         let turn = self.badge_turn();
         let overlay = self
             .dragging
