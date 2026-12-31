@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/Proteus-harness/Proteus-desktop",
-  "commit": "da5b9f554f81049cfd197b569de2ff60c4cb9c50",
+  "commit": "c7b0e3d525535edc74eb17daf7a584e51366251c",
   "sha256": {
     "assets/icon.png": "bec15b3fa17df1f3fce610e17031d86d594af488bb663817b2eb29bf783b9340",
     "src/ui/theme/palettes/phone.json": "33da413ae547f0abae8e3ae6f891bb19bc84b3e350f02b1305fee08e63829af8",
