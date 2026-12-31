@@ -158,7 +158,7 @@ pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_imeHeight(
 
 // Render thread -> Android looper. The proxy owns a real Editable; never
 // synchronously call GPUI from an InputConnection query on the UI thread.
-pub(crate) fn sync_editor(token: u64, draft: &crate::draft::Draft) -> bool {
+pub(crate) fn sync_editor(token: u64, draft: &crate::draft::Draft, picker: bool) -> bool {
     use jni::{jni_sig, jni_str, objects::JValue};
     let selected = draft.utf16(draft.selection.clone());
     let (mut anchor, mut head) = (selected.start as i32, selected.end as i32);
@@ -175,10 +175,10 @@ pub(crate) fn sync_editor(token: u64, draft: &crate::draft::Draft) -> bool {
         env.call_method(
             &activity,
             jni_str!("gpuiSyncEditor"),
-            jni_sig!("(JLjava/lang/String;IIII)V"),
+            jni_sig!("(JLjava/lang/String;IIIIZ)V"),
             &[
                 JValue::Long(token as i64), JValue::Object(&text),
-                JValue::Int(anchor), JValue::Int(head), JValue::Int(start), JValue::Int(end),
+                JValue::Int(anchor), JValue::Int(head), JValue::Int(start), JValue::Int(end), JValue::Bool(picker),
             ],
         ).map_err(|e| e.to_string())?;
         Ok(())

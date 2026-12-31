@@ -8,22 +8,26 @@ use crate::wire::PickerCatalog;
 pub(crate) enum Tab {
     Chat,
     Appearance,
+    Connection,
     Widgets,
     Providers,
-    Connection,
 }
 
 impl Tab {
     const ALL: [Self; 5] = [
         Self::Chat,
         Self::Appearance,
+        Self::Connection,
         Self::Widgets,
         Self::Providers,
-        Self::Connection,
     ];
 
     pub(crate) fn available(paired: bool) -> &'static [Self] {
-        if paired { &Self::ALL } else { &Self::ALL[..Self::Connection as usize] }
+        if paired {
+            &Self::ALL
+        } else {
+            &[Self::Chat, Self::Appearance, Self::Widgets, Self::Providers]
+        }
     }
 
     pub(crate) fn icon(self) -> &'static str {
@@ -31,7 +35,7 @@ impl Tab {
             Self::Chat => "message-square",
             Self::Appearance => "palette",
             Self::Widgets => "blocks",
-            Self::Providers => "cpu",
+            Self::Providers => "server",
             Self::Connection => "smartphone",
         }
     }
@@ -56,7 +60,6 @@ pub(crate) enum Page {
     // Retain the last selector for its inert closing frame. Back dismisses
     // the menu first; changing selector doesn't start a new detail visit.
     Widget(Widget, Option<usize>),
-    ProviderModel,
 }
 
 impl Page {
@@ -66,7 +69,6 @@ impl Page {
             Self::Tab(tab) => Some(tab),
             Self::Theme => Some(Tab::Appearance),
             Self::Widget(..) => Some(Tab::Widgets),
-            Self::ProviderModel => Some(Tab::Providers),
         }
     }
 
@@ -74,7 +76,7 @@ impl Page {
         match self {
             Self::Index => None,
             Self::Tab(_) => Some(Self::Index),
-            Self::Theme | Self::Widget(..) | Self::ProviderModel => self.tab().map(Self::Tab),
+            Self::Theme | Self::Widget(..) => self.tab().map(Self::Tab),
         }
     }
 
@@ -96,21 +98,26 @@ impl Page {
     }
 }
 
-/// Names double as page anchors. A model ID is only unique inside its provider;
-/// neither a refresh nor a move may retarget the open editor to a neighbour.
+/// Anchor the open multi-select to both names. When the tab goes away the
+/// *list* falls back to the first provider, but not an edit or an open menu.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PickerNav {
     pub(crate) provider: Option<String>,
-    pub(crate) expanded: bool,
     pub(crate) model: Option<String>,
-    pub(crate) effort_page: usize,
 }
 
 impl PickerNav {
+    pub(crate) fn selected(&self, catalog: &PickerCatalog) -> Option<usize> {
+        self.locate(catalog)
+            .0
+            .or_else(|| (!catalog.providers.is_empty()).then_some(0))
+    }
+
     pub(crate) fn locate(&self, catalog: &PickerCatalog) -> (Option<usize>, Option<usize>) {
-        let provider = self.provider.as_ref().and_then(|name| {
-            catalog.providers.iter().position(|p| p.name == *name)
-        });
+        let provider = self
+            .provider
+            .as_ref()
+            .and_then(|name| catalog.providers.iter().position(|p| p.name == *name));
         let model = provider.and_then(|p| {
             let id = self.model.as_ref()?;
             catalog.providers[p].models.iter().position(|m| m.id == *id)
@@ -151,7 +158,7 @@ impl<S: Default> Navigation<S> {
         if self.page == page || !page.available(paired) {
             return false;
         }
-        if let Page::Theme | Page::Widget(..) | Page::ProviderModel = page {
+        if let Page::Theme | Page::Widget(..) = page {
             self.detail = S::default();
         }
         if page.tab() != Some(Tab::Providers) {
@@ -173,7 +180,7 @@ impl<S: Default> Navigation<S> {
         match self.page {
             Page::Index => &self.index,
             Page::Tab(tab) => &self.tabs[tab as usize],
-            Page::Theme | Page::Widget(..) | Page::ProviderModel => &self.detail,
+            Page::Theme | Page::Widget(..) => &self.detail,
         }
     }
 }
@@ -191,9 +198,6 @@ mod tests {
         assert!(nav.select(widgets, false));
         nav.from_widget = true;
         assert!(nav.select(models, false));
-        assert!(nav.select(Page::ProviderModel, false));
-        assert_eq!(nav.parent(), Some(models));
-        assert!(nav.select(models, false));
         assert_eq!(nav.parent(), Some(widgets));
         assert!(nav.select(widgets, false));
         assert!(nav.select(models, false));
@@ -208,14 +212,23 @@ mod tests {
                 .map(|tab| tab.title())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(titles(false), ["Чат", "Внешний вид", "Виджеты", "Провайдеры"]);
+        assert_eq!(
+            titles(false),
+            ["Чат", "Внешний вид", "Виджеты", "Провайдеры"]
+        );
         assert_eq!(
             titles(true),
-            ["Чат", "Внешний вид", "Виджеты", "Провайдеры", "Подключение"]
+            ["Чат", "Внешний вид", "Подключение", "Виджеты", "Провайдеры"]
         );
         assert_eq!(
             Tab::ALL.map(Tab::icon),
-            ["message-square", "palette", "blocks", "cpu", "smartphone"]
+            [
+                "message-square",
+                "palette",
+                "smartphone",
+                "blocks",
+                "server"
+            ]
         );
         let mut nav = Navigation::<()>::default();
         assert_eq!(nav.page, Page::Index);
@@ -234,7 +247,6 @@ mod tests {
         for (tab, detail) in [
             (Tab::Widgets, Page::Widget(Widget::Context, Some(1))),
             (Tab::Appearance, Page::Theme),
-            (Tab::Providers, Page::ProviderModel),
         ] {
             assert!(nav.select(Page::Tab(tab), false));
             nav.scroll().set(40);
@@ -272,7 +284,7 @@ mod tests {
             assert_eq!(nav.scroll().get(), 80);
             assert!(nav.select(nav.page.parent().unwrap(), true));
             assert_eq!(nav.page, Page::Tab(Tab::Widgets));
-            assert_eq!(nav.scroll().get(), 3);
+            assert_eq!(nav.scroll().get(), 4);
         }
         for (i, &tab) in Tab::available(true).iter().enumerate() {
             nav.select(Page::Tab(tab), true);
@@ -281,7 +293,7 @@ mod tests {
         nav.index.set(12);
         nav.open(true, true);
         assert_eq!(nav.page, Page::Tab(Tab::Connection));
-        assert_eq!(nav.scroll().get(), 5);
+        assert_eq!(nav.scroll().get(), 3);
         nav.sync_pairing(false);
         assert_eq!(nav.page, Page::Index);
         assert_eq!(nav.scroll().get(), 12);
@@ -315,8 +327,14 @@ mod tests {
         assert_eq!(nav.picker.locate(&catalog), (Some(1), None));
         catalog.providers.pop();
         assert_eq!(nav.picker.locate(&catalog), (None, None));
+        assert_eq!(nav.picker.selected(&catalog), Some(0));
+        catalog.providers.clear();
+        assert_eq!(nav.picker.selected(&catalog), None);
         nav.open(false, false);
-        assert_eq!(nav.picker.locate(&crate::demo_picker::catalog()), (None, None));
+        assert_eq!(
+            nav.picker.locate(&crate::demo_picker::catalog()),
+            (None, None)
+        );
     }
 
     #[test]

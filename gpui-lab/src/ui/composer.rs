@@ -46,7 +46,8 @@ impl Chat {
         MIRROR.with_borrow_mut(|last| {
             if last.as_ref() == Some(&state) { return; }
             state.token = last.as_ref().map_or(1, |m| m.token + 1);
-            if crate::host::sync_editor(state.token, self.input()) {
+            let picker = state.target == InputTarget::Search && self.panel == Some(Panel::ModelList);
+            if crate::host::sync_editor(state.token, self.input(), picker) {
                 self.input().ime_token.set(state.token);
                 *last = Some(state);
             }
@@ -55,9 +56,19 @@ impl Chat {
 
     fn proxy_edit(&mut self, event: &str, w: &mut Window, cx: &mut Context<Self>) {
         let old = self.mirror();
-        if !MIRROR.with_borrow(|last| last.as_ref() == Some(&old))
-            || !self.input_mut().apply_proxy_edit(old.token, event)
-        {
+        if !MIRROR.with_borrow(|last| last.as_ref() == Some(&old)) {
+            return;
+        }
+        if let Some(packet) = event.strip_prefix("picker:") {
+            if old.target == InputTarget::Search && old.token != 0
+                && let Some((token, key)) = packet.split_once(':')
+                && token.parse() == Ok(old.token)
+            {
+                self.model_keys(key, w, cx);
+            }
+            return;
+        }
+        if !self.input_mut().apply_proxy_edit(old.token, event) {
             return;
         }
         let new = self.mirror();
@@ -401,7 +412,7 @@ impl Chat {
             InputTarget::Chat => "Сообщение для Proteus",
             InputTarget::Request => "Свой ответ",
             InputTarget::Search if self.panel == Some(Panel::Sessions) => "Чат или проект",
-            InputTarget::Search => "Модель или провайдер",
+            InputTarget::Search => "Model",
         };
         let mut styled = StyledText::new(draft_display(&input.text, label));
         if focused {

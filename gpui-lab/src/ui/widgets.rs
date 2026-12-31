@@ -4,6 +4,7 @@ use super::*;
 use crate::control_metrics as metrics;
 use crate::layout::{BarMetrics, ModelMenu, Placement, reorder::Strip};
 use crate::turn_caption;
+use super::surfaces::model_picker as picker;
 use settings::Control;
 use std::{cell::Cell, rc::Rc};
 
@@ -270,7 +271,7 @@ impl Chat {
         let map = panel == Panel::Metrics && self.popup_widget == Widget::Context;
         let quota = panel == Panel::Metrics && self.popup_widget == Widget::Quota;
         let preferred = if model { ModelMenu::WIDTH } else if map { 296. } else if quota { 360. } else { 282. };
-        let pad = px(if model { ModelMenu::PAD } else { 7. });
+        let pad = if model { picker::popup_padding().to_pixels(w.rem_size()) } else { px(7.) };
         let edges = (pad + px(1.)) * 2.; // Panel retains a transparent 1px border.
         let left_edge = (safe.left + px(8.)).min(size.width);
         let right_edge = (size.width - safe.right - px(8.)).max(left_edge);
@@ -278,7 +279,7 @@ impl Chat {
         let left = (anchor.center().x - width * 0.5).min(right_edge - width).max(left_edge);
         let minimum = if panel == Panel::ModelList {
             // Keep a whole hit row below the search header, even in Large rows.
-            edges + px(self.look.rows().picker * 2. + 4.)
+            edges + picker::row_height(w, px(self.look.rows().picker)) * 2. + rems(0.25).to_pixels(w.rem_size())
         } else {
             px(76.)
         };

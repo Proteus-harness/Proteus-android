@@ -2,6 +2,7 @@
 mod widgets;
 mod themes;
 mod providers;
+pub(super) use providers::ProviderView;
 use super::*;
 use crate::appearance::settings_nav::{Page, Tab};
 use crate::appearance::{CornersFor, choices, tick};
@@ -457,7 +458,7 @@ impl Chat {
 
     fn settings_idle(&self, page: Page) -> bool {
         self.on_settings_page(page) && self.slider.is_none()
-            && self.reorder.is_none() && self.motion_menu.is_none()
+            && self.reorder.is_none() && self.motion_menu.is_none() && !self.provider_view.dragging()
     }
 
     fn apply_selection(&mut self, field: &dyn choices::Choice, index: usize, cx: &mut Context<Self>) {
@@ -493,17 +494,35 @@ impl Chat {
         });
         // Each trigger measures its own visible face, not the larger touch target.
         let anchor = if open { self.motion_anchor.clone() } else { Rc::default() };
-        let measured = anchor.clone();
+        let trigger = self.selector_trigger(("settings-choice", index), label.into(), title, open, anchor.clone(), cx)
+            .min_h(self.form_height())
+            .on_click(cx.listener(move |chat, _, _, cx| {
+                cx.stop_propagation();
+                if chat.settings_idle(owner) {
+                    chat.settings_nav.page = target;
+                    chat.motion_anchor = anchor.clone();
+                    chat.motion_menu = Some(anchor.get());
+                    cx.notify();
+                }
+            }));
+        // Keep the caption beside the intrinsic control whenever it fits.
+        form_line(self.form_height())
+            .flex_wrap()
+            .child(shared::setting_title().gap_1().max_w_full()
+                .child(div().min_w_0().child(title)).children(reset))
+            .child(trigger.ml_auto())
+    }
+
+    fn selector_trigger(&self, id: impl Into<ElementId>, label: SharedString, title: &'static str, open: bool,
+        measured: Rc<Cell<Bounds<Pixels>>>, cx: &Context<Self>) -> Stateful<Div> {
         let fill = Hsla::from(rgb(theme().input));
         let pressed = fill.blend(rgb(theme().ink).opacity(0.02).into());
-        let trigger = row()
-            .id(("settings-choice", index))
+        row().id(id)
             .group("choice-trigger")
             .role(Role::Button)
-            .aria_label(label)
+            .aria_label(&label)
             .aria_description(title)
             .aria_expanded(open)
-            .min_h(self.form_height())
             .min_w_0()
             .max_w_full()
             .child(
@@ -518,22 +537,6 @@ impl Chat {
                     .child(div().min_w_0().whitespace_nowrap().text_ellipsis().child(label))
                     .child(motion::selector_caret(open, cx)),
             )
-            .on_click(cx.listener(move |chat, _, _, cx| {
-                cx.stop_propagation();
-                if chat.settings_idle(owner) {
-                    chat.settings_nav.page = target;
-                    chat.motion_anchor = anchor.clone();
-                    chat.motion_menu = Some(anchor.get());
-                    cx.notify();
-                }
-            }));
-        // A selector is content-sized, unlike a slider. Wrap once, between
-        // caption and control, only when their actual widths no longer fit.
-        form_line(self.form_height())
-            .flex_wrap()
-            .child(shared::setting_title().gap_1().max_w_full()
-                .child(div().min_w_0().child(title)).children(reset))
-            .child(trigger.ml_auto())
     }
 
     // The existing animated menu layer and Back handling serve every short
@@ -546,55 +549,18 @@ impl Chat {
     ) -> Div {
         let owner = self.settings_nav.page;
         let (field, key) = match owner {
+            Page::Tab(Tab::Providers) => return self.effort_options(frame, w, cx),
             Page::Tab(Tab::Appearance) => (choices::MOTION, 0),
             Page::Widget(widget, Some(i)) => (choices::for_widget(widget)[i], i + 1),
             _ => return div(),
         };
         let selected = field.current(&self.look);
-        let rem = w.rem_size();
-        let scaled = |n: f32| rem * (n / 16.);
-        let extra = scaled(self.radii().menu_inset());
-        let pad = scaled(metrics::MENU_PAD) + extra;
-        let outer = (pad + px(1.)) * 2.;
-        let inset = scaled(metrics::OPTION_PAD_X);
-        let gap = scaled(metrics::OPTION_GAP);
         let natural = (0..field.len())
             .map(|i| shared::menu_option_width(field.label(i).into(), w))
             .max().unwrap_or_default();
-        // Native PopupMenu bounds exclude the frame and extra corner inset.
-        let frame_edges = (extra + px(1.)) * 2.;
-        let option = scaled(self.look.rows().option);
-        let preferred = size(
-            (natural + inset * 2. + outer)
-                .max(scaled(128.) + frame_edges)
-                .min(scaled(metrics::MENU_MAX_WIDTH) + frame_edges),
-            ((option + gap) * field.len() as f32 - gap + outer)
-                .min(scaled(metrics::MENU_MAX_HEIGHT) + frame_edges),
-        );
-        let safe = safe_area(w);
-        let size = w.viewport_size();
-        let anchor = if frame.closing { frame.value } else { self.motion_anchor.get() };
-        let (width, left, height, offset, up) = fit_menu(preferred, anchor, size, safe);
         let inner = self.control_radius();
-        let hover = px(self.radii().menu_hover());
-        let menu = shared::popup(
-            col(), shared::PopupKind::Selector, rgb(theme().popover).into(),
-            rgb(theme().ink).into(), self.corners(),
-        )
-            .id(("settings-options", key))
-            .role(Role::Menu)
-            .aria_label(field.title())
-            .w(width)
-            .min_h_0()
-            .min_w_0()
-            .max_h(height.min(scaled(metrics::MENU_MAX_HEIGHT) + frame_edges))
-            .overflow_y_scroll()
-            .p(pad)
-            .gap(gap)
-            .text_sm()
-            .line_height(px(20.))
-            .occlude()
-            .children((0..field.len()).map(|i| {
+        self.settings_popup(frame, w, cx, (key, field.title(), field.len(), natural),
+            |i, option, inset, hover| {
                 let checked = i == selected;
                 let label = field.label(i);
                 // The native face stays at 26px even with larger touch slots.
@@ -625,7 +591,59 @@ impl Chat {
                             chat.apply_selection(field, i, cx);
                         }
                     }))
-            }));
+            }
+        )
+    }
+
+    fn settings_popup(
+        &self,
+        frame: Frame<Bounds<Pixels>>,
+        w: &Window,
+        cx: &Context<Self>,
+        (key, title, len, natural): (usize, &'static str, usize, Pixels),
+        item: impl Fn(usize, Pixels, Pixels, Pixels) -> Stateful<Div>,
+    ) -> Div {
+        let owner = self.settings_nav.page;
+        let rem = w.rem_size();
+        let scaled = |n: f32| rem * (n / 16.);
+        let extra = scaled(self.radii().menu_inset());
+        let pad = scaled(metrics::MENU_PAD) + extra;
+        let outer = (pad + px(1.)) * 2.;
+        let inset = scaled(metrics::OPTION_PAD_X);
+        let gap = scaled(metrics::OPTION_GAP);
+        // Native PopupMenu bounds exclude the frame and extra corner inset.
+        let frame_edges = (extra + px(1.)) * 2.;
+        let option = scaled(self.look.rows().option);
+        let preferred = size(
+            (natural + inset * 2. + outer)
+                .max(scaled(128.) + frame_edges)
+                .min(scaled(metrics::MENU_MAX_WIDTH) + frame_edges),
+            ((option + gap) * len as f32 - gap + outer)
+                .min(scaled(metrics::MENU_MAX_HEIGHT) + frame_edges),
+        );
+        let safe = safe_area(w);
+        let size = w.viewport_size();
+        let anchor = if frame.closing { frame.value } else { self.motion_anchor.get() };
+        let (width, left, height, offset, up) = fit_menu(preferred, anchor, size, safe);
+        let hover = px(self.radii().menu_hover());
+        let menu = shared::popup(
+            col(), shared::PopupKind::Selector, rgb(theme().popover).into(),
+            rgb(theme().ink).into(), self.corners(),
+        )
+            .id(("settings-options", key))
+            .role(Role::Menu)
+            .aria_label(title)
+            .w(width)
+            .min_h_0()
+            .min_w_0()
+            .max_h(height.min(scaled(metrics::MENU_MAX_HEIGHT) + frame_edges))
+            .overflow_y_scroll()
+            .p(pad)
+            .gap(gap)
+            .text_sm()
+            .line_height(px(20.))
+            .occlude()
+            .children((0..len).map(|i| item(i, option, inset, hover)));
         col()
             .absolute()
             .inset_0()
@@ -659,6 +677,8 @@ impl Chat {
         }
         self.slider = None;
         self.reorder = None;
+        self.provider_view.cancel_drag();
+        self.settings_nav.picker.model = None;
         self.motion_menu = None;
         // Don't replay a closing selector against another page's trigger.
         self.menu_layer = Layer::default();
@@ -749,10 +769,10 @@ impl Chat {
             .overflow_y_scroll()
             .track_scroll(scroll)
             .child(shared::navigation_heading("Клиент", rgb(theme().quiet).into()).flex_none())
-            .children(Tab::available(self.paired).iter().map(|&tab| {
+            .children(Tab::available(self.paired).iter().flat_map(|&tab| {
                 let selected = owner.tab() == Some(tab);
                 let item = self.line(("settings-nav", tab as usize), tab.title());
-                shared::navigation_item(item, self.control_radius())
+                let target = shared::navigation_item(item, self.control_radius())
                     .aria_selected(selected)
                     .when(!sidebar, |d| d.min_h(px(self.look.rows().session)))
                     .line_height(px(metrics::CAPTION_LINE))
@@ -771,7 +791,10 @@ impl Chat {
                                 chat.load_providers(w, cx);
                             }
                         }
-                    }))
+                    }));
+                (tab == Tab::Providers).then(|| {
+                    shared::navigation_heading("Профиль", rgb(theme().quiet).into()).flex_none().into_any_element()
+                }).into_iter().chain(std::iter::once(target.into_any_element()))
             }));
         col()
             .relative()
@@ -801,7 +824,8 @@ impl Chat {
             )
     }
 
-    pub(super) fn settings(&self, width: Pixels, rem: Pixels, cx: &Context<Self>) -> Div {
+    pub(super) fn settings(&self, width: Pixels, w: &Window, cx: &Context<Self>) -> Div {
+        let rem = w.rem_size();
         // The caller already subtracted both safe insets. Leave at least
         // 29rem for the form and cap both columns on tablet-sized windows.
         let sidebar = (width >= rem * 42.).then(|| (width * 0.3).max(rem * 13.).min(rem * 17.));
@@ -848,14 +872,17 @@ impl Chat {
                     Tab::Chat => self.chat_options(cx),
                     Tab::Appearance => self.appearance_options(cx),
                     Tab::Widgets => self.widget_options(width < rem * 22., cx),
-                    Tab::Providers => self.provider_options(cx),
+                    Tab::Providers => {
+                        let title = tab.title();
+                        return shell.when(sidebar.is_none(), |d| d.child(self.settings_header(title, cx)))
+                            .child(self.provider_options(w, cx));
+                    }
                     Tab::Connection => self.connection_options(cx),
                 };
                 (tab.title(), body)
             }
             Page::Theme => ("Тема", self.theme_options(cx)),
             Page::Widget(widget, _) => (widget.title(), self.widget_preferences(widget, cx)),
-            Page::ProviderModel => ("Настройки модели", self.provider_options(cx)),
         };
         let scroll = self.settings_nav.scroll();
         let content = col()

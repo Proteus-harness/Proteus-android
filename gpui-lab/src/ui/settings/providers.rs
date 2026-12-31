@@ -1,275 +1,386 @@
-//! The paired window owns the picker. Keep only disclosure and navigation
-//! state here, never a second copy of the visibility or order preferences.
+//! Desktop provider tabs and model controls. Only the picker is editable by
+//! a paired device; connection credentials and profile forms stay on Desktop.
+mod drag;
+
 use super::*;
 use crate::appearance::settings_nav::PickerNav;
+use crate::ui::surfaces::providers as paint;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use wire::{PickerCatalog, PickerChange};
+use wire::{PickerCatalog, PickerChange, PickerModel};
+
+pub(in crate::ui) use drag::ProviderView;
+const PAGE: Page = Page::Tab(Tab::Providers);
+
+// A late gesture must never affect the row that took its place. Keep a
+// single immutable ticket per list render, not a clone of the model catalog.
+#[derive(Clone, PartialEq, Eq)]
+struct Ticket {
+    visit: u64,
+    revision: String,
+    provider: usize,
+    name: String,
+}
+
+impl Ticket {
+    fn current(&self, chat: &Chat) -> bool {
+        chat.on_settings_page(PAGE)
+            && chat.child.is_none()
+            && chat.visit == self.visit
+            && chat.picker_supported
+            && (chat.demo || chat.ready)
+            && chat.providers.as_ref().is_some_and(|catalog| {
+                catalog.revision == self.revision
+                    && chat.settings_nav.picker.selected(catalog) == Some(self.provider)
+                    && catalog.providers[self.provider].name == self.name
+            })
+    }
+
+    fn button(
+        self: &Rc<Self>,
+        button: Stateful<Div>,
+        cx: &Context<Chat>,
+        run: impl Fn(&Ticket, &mut Chat, &mut Window, &mut Context<Chat>) + 'static,
+    ) -> Stateful<Div> {
+        let ticket = self.clone();
+        button.on_click(cx.listener(move |chat, _, w, cx| {
+            cx.stop_propagation();
+            if chat.settings_idle(PAGE) && ticket.current(chat) && !chat.picker_busy() {
+                run(&ticket, chat, w, cx);
+            }
+        }))
+    }
+
+    fn edit(
+        &self,
+        chat: &mut Chat,
+        m: usize,
+        change: PickerChange,
+        w: &mut Window,
+        cx: &mut Context<Chat>,
+    ) {
+        chat.edit_picker(self.revision.clone(), self.provider, m, change, w, cx);
+    }
+}
 
 impl Chat {
     fn picker_busy(&self) -> bool {
         self.pending || self.loading || self.queued_catalog == Some(CatalogRefresh::Providers)
     }
 
-    pub(super) fn provider_options(&self, cx: &Context<Self>) -> Div {
-        let page = self.settings_nav.page;
-        let connected = self.link.is_some() && self.active.is_some();
-        let busy = self.picker_busy() || self.connecting;
-        let header = row().min_h(self.form_height()).gap_2()
-            .child(small().flex_1().min_w_0().child(if self.demo {
-                "Изменения видны только в примере чата."
-            } else {
-                "Список моделей общий с этим окном на ПК."
-            }))
-            .when(busy && !connected, |d| d.child(motion::spinner(14., theme().quiet)))
-            .when(!self.demo && connected, |d| {
-                // Keep the header height stable while a switch write is in flight.
-                let refresh = self.action("reload-providers", "Обновить").min_h(self.form_height());
-                if busy {
-                    return d.child(refresh.child(motion::spinner(14., theme().quiet)));
-                }
-                d.child(refresh.child(icon("rotate-cw", 14., theme().quiet))
-                    .on_click(cx.listener(move |chat, _, w, cx| {
-                        if chat.settings_idle(page) && !chat.picker_busy() {
-                            chat.load_providers(w, cx);
-                        }
-                    })))
-            });
-        let body = col().gap_3().child(header).children(self.problem(cx)).children(self.receipt(cx));
-        let message = if !self.demo && self.connecting {
-            Some("Подключение к ПК…")
-        } else if !self.demo && self.link.is_none() {
-            Some("Нет связи с ПК. Проверьте подключение и запустите Proteus на компьютере.")
-        } else if !self.demo && self.active.is_none() {
-            Some("Откройте чат, чтобы настроить список моделей для его окна.")
-        } else if busy && (self.providers.is_none() || !self.picker_supported) {
-            Some("Загрузка списка моделей…")
-        } else if !self.demo && !self.ready {
-            Some("Дождитесь открытия чата или выберите другой чат.")
-        } else if !self.picker_supported {
-            Some("Обновите Proteus на ПК, затем нажмите «Обновить».")
-        } else {
-            None
-        };
-        if let Some(text) = message {
-            return body.child(small().child(text));
+    fn picker_ticket(&self) -> Result<(&PickerCatalog, Rc<Ticket>), &'static str> {
+        if !self.demo {
+            if self.connecting {
+                return Err("Подключение к ПК…");
+            }
+            if self.link.is_none() {
+                return Err(
+                    "Нет связи с ПК. Проверьте подключение и запустите Proteus на компьютере.",
+                );
+            }
+            if self.active.is_none() {
+                return Err("Откройте чат, чтобы настроить список моделей для его окна.");
+            }
+            if !self.ready {
+                return Err("Дождитесь открытия чата или выберите другой чат.");
+            }
         }
-        let Some(catalog) = &self.providers else {
-            return body.child(small().child("Не удалось загрузить каталог. Нажмите «Обновить»."));
-        };
-        if catalog.providers.is_empty() {
-            return body.child(small().child("Нет провайдеров. Добавьте подключение на ПК."));
+        if self.picker_busy() && (self.providers.is_none() || !self.picker_supported) {
+            return Err("Загрузка списка моделей…");
         }
-        let picker = Picker {
-            chat: self,
+        if !self.picker_supported {
+            return Err("Обновите Proteus на ПК, затем нажмите «Обновить».");
+        }
+        let catalog = self
+            .providers
+            .as_ref()
+            .ok_or("Не удалось загрузить каталог. Нажмите «Обновить».")?;
+        let provider = self
+            .settings_nav
+            .picker
+            .selected(catalog)
+            .ok_or("Нет провайдеров. Добавьте подключение на ПК.")?;
+        Ok((
             catalog,
-            nav: Rc::new(self.settings_nav.picker.clone()),
-        };
-        let (provider, model) = picker.nav.locate(catalog);
-        if page == Page::ProviderModel {
-            return body.child(match (provider, model) {
-                (Some(p), Some(m)) => picker.detail(p, m, cx),
-                _ => small().child("Модель больше недоступна. Вернитесь к списку провайдеров."),
-            });
-        }
-        body.child(picker.groups(provider, model, cx))
+            Rc::new(Ticket {
+                visit: self.visit,
+                revision: catalog.revision.clone(),
+                provider,
+                name: catalog.providers[provider].name.clone(),
+            }),
+        ))
     }
-}
 
-struct Picker<'a> {
-    chat: &'a Chat,
-    catalog: &'a PickerCatalog,
-    nav: Rc<PickerNav>,
-}
-
-// Limit all three levels, including a single provider with thousands of IDs.
-const PAGE_SIZE: usize = 24;
-
-impl Picker<'_> {
-    fn bind(
+    fn provider_tabs(
         &self,
-        button: Stateful<Div>,
-        cx: &Context<Chat>,
-        run: impl Fn(&mut Chat, String, &mut Window, &mut Context<Chat>) + 'static,
+        catalog: &PickerCatalog,
+        ticket: &Rc<Ticket>,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
-        if self.chat.picker_busy() {
-            return button.opacity(0.55);
-        }
-        let page = self.chat.settings_nav.page;
-        let visit = self.chat.visit;
-        let nav = self.nav.clone();
-        let revision = self.catalog.revision.clone();
-        button.on_click(cx.listener(move |chat, _, w, cx| {
-            if chat.settings_idle(page) && chat.visit == visit && chat.child.is_none()
-                && chat.settings_nav.picker == *nav && !chat.picker_busy()
-                && chat.picker_supported && (chat.demo || chat.ready)
-                && chat.providers.as_ref().is_some_and(|c| c.revision == revision)
-            {
-                run(chat, revision.clone(), w, cx);
-            }
-        }))
-    }
-
-    fn pager(
-        &self, key: &'static str, count: usize, page: usize, cx: &Context<Chat>,
-        target: impl Fn(usize) -> PickerNav,
-    ) -> (Range<usize>, Option<Div>) {
-        let last = count.saturating_sub(1) / PAGE_SIZE;
-        let page = page.min(last);
-        let start = page * PAGE_SIZE;
-        let range = start..count.min(start + PAGE_SIZE);
-        let bar = (last > 0).then(|| {
-            let arrow = |id, label: &'static str, glyph, to: Option<usize>| {
-                let button = self.chat.setting_icon((key, id), label, glyph, false, metrics::FACE_HEIGHT);
-                let Some(to) = to else { return button.opacity(0.3) };
-                let next = target(to);
-                self.bind(button, cx, move |chat, _, _, cx| {
-                    chat.settings_nav.picker = next.clone();
-                    cx.notify();
+        let scroll = &self.provider_view.tabs;
+        shared::tab_strip(row(), rgb(theme().rail).into())
+            .id("settings-tabs")
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(scroll)
+            .children(catalog.providers.iter().enumerate().map(|(p, provider)| {
+                let active = p == ticket.provider;
+                let name = SharedString::from(provider.name.as_str());
+                let tab = shared::tab_target(row(), false, rgb(theme().tab_ink).into())
+                    .id(("provider-tab", p))
+                    .group("provider-tab")
+                    .role(Role::Tab)
+                    .aria_label(&name)
+                    .aria_selected(active)
+                    .child(
+                        shared::tab_surface(self.control_radius())
+                            .id("tab-surface")
+                            .when(active, |d| d.bg(rgb(theme().tab_active)))
+                            .when(!active, |d| {
+                                d.group_active("provider-tab", |d| d.bg(rgb(theme().hover)))
+                            }),
+                    )
+                    .child(icon("server", 14., theme().tab_ink))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(name.clone()),
+                    );
+                ticket.button(tab, cx, move |_, chat, _, cx| {
+                    if !active {
+                        chat.settings_nav.picker = PickerNav {
+                            provider: Some(name.to_string()),
+                            model: None,
+                        };
+                        chat.provider_view.select(p);
+                        cx.notify();
+                    }
                 })
-            };
-            row().flex_none().justify_center().gap_2()
-                .child(arrow(0usize, "Предыдущая страница", "chevron-left", page.checked_sub(1)))
-                .child(small().child(format!("{}–{} из {count}", start + 1, range.end)))
-                .child(arrow(1usize, "Следующая страница", "chevron-right", (page < last).then_some(page + 1)))
-        });
-        (range, bar)
+            }))
     }
 
-    fn groups(&self, provider: Option<usize>, model: Option<usize>, cx: &Context<Chat>) -> Div {
-        let groups = &self.catalog.providers;
-        let page = provider.unwrap_or(0) / PAGE_SIZE;
-        let (range, pager) = self.pager("provider-page", groups.len(), page, cx, |page| PickerNav {
-            provider: Some(groups[page * PAGE_SIZE].name.clone()),
-            ..PickerNav::default()
-        });
-        let mut list = self.chat.card().children(pager);
-        for p in range {
-            let group = &groups[p];
-            let open = self.nav.expanded && provider == Some(p);
-            let name = group.name.clone();
-            let visible = group.models.iter().filter(|m| m.visible).count();
-            let line = form_line(self.chat.form_height()).id(format!("provider:{name}"))
-                .role(Role::Button).aria_label(name.clone()).aria_expanded(open)
-                .rounded(self.chat.control_radius()).active(|d| d.bg(rgb(theme().hover)))
-                .child(motion::chevron("expand", open, metrics::CARET, cx))
-                .child(div().min_w_0().flex_1().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
-                .child(small().child(format!("{visible}/{}", group.models.len())));
-            let button = self.bind(line, cx, move |chat, _, _, cx| {
-                chat.settings_nav.picker = PickerNav {
-                    provider: Some(name.clone()), expanded: !open, ..PickerNav::default()
-                };
-                cx.notify();
-            });
-            list = list.child(cell(button, p > 0));
-            if open {
-                list = list.child(self.models(p, model, cx).id(format!("models:{}", group.name)));
+    pub(super) fn provider_options(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let busy = self.picker_busy() || self.connecting;
+        let reload = (!self.demo && self.link.is_some() && self.active.is_some()).then(|| {
+            let item = self.setting_icon(
+                "reload-providers",
+                "Обновить",
+                "rotate-cw",
+                false,
+                metrics::FACE_HEIGHT,
+            );
+            if busy {
+                return row()
+                    .size(self.form_height())
+                    .justify_center()
+                    .child(motion::spinner(14., theme().quiet))
+                    .into_any_element();
             }
-        }
-        list
-    }
-
-    fn models(&self, p: usize, model: Option<usize>, cx: &Context<Chat>) -> Div {
-        let group = &self.catalog.providers[p];
-        let height = self.chat.form_height();
-        if group.models.is_empty() {
-            return small().px_4().py_2().child("У этого провайдера пока нет моделей.");
-        }
-        let page = model.unwrap_or(0) / PAGE_SIZE;
-        let (range, pager) = self.pager("model-page", group.models.len(), page, cx, |page| PickerNav {
-            model: Some(group.models[page * PAGE_SIZE].id.clone()),
-            ..(*self.nav).clone()
+            item.on_click(cx.listener(|chat, _, w, cx| {
+                if chat.settings_idle(PAGE) && !chat.picker_busy() {
+                    chat.load_providers(w, cx);
+                }
+            }))
+            .into_any_element()
         });
-        let mut rows = col().flex_none().children(pager);
-        for m in range {
-            let model = &group.models[m];
-            let id = model.id.clone();
-            let line = shared::setting_title().flex_1().min_h(height).id("model-settings")
-                .role(Role::Button).aria_label(format!("Настроить модель: {id}"))
-                .rounded(self.chat.control_radius()).active(|d| d.bg(rgb(theme().hover)))
-                .child(div().flex_1().min_w_0().truncate().text_sm()
-                    .when_some(self.chat.mono.clone(), |d, f| d.font_family(f))
-                    .when(!model.visible, |d| d.text_color(rgb(theme().dim)))
-                    .child(id.clone()))
-                .child(icon("settings-2", 16., theme().quiet));
-            let line = self.bind(line, cx, move |chat, _, _, cx| {
-                chat.settings_nav.picker.model = Some(id.clone());
-                chat.settings_nav.picker.effort_page = 0;
-                chat.settings_page(Page::ProviderModel, cx);
-            });
-            let visible = model.visible;
-            let switch = self.chat.button("visible", format!("Показывать: {}", model.id))
-                .role(Role::Switch).aria_toggled(visible.into())
-                .size(height).min_w(height.max(px(metrics::SWITCH_WIDTH))).min_h(height)
-                .justify_end().child(toggle(visible, self.chat.radii(), cx));
-            let switch = self.bind(switch, cx, move |chat, revision, w, cx| {
-                chat.edit_picker(revision, p, m, PickerChange::Visible { visible: !visible }, w, cx);
-            });
-            let row = form_line(height).id(format!("model:{}", model.id)).child(line).child(switch);
-            rows = rows.child(cell(row, true));
-        }
-        rows
+        let pane = col().flex_1().min_w_0().min_h_0().overflow_hidden();
+        let body = col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .max_w(px(752.))
+            .p_4()
+            .gap_1p5()
+            .children(self.problem(cx))
+            .children(self.receipt(cx));
+        let surface = col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .rounded_t(self.corners())
+            .bg(rgb(theme().bg));
+        let (catalog, ticket) = match self.picker_ticket() {
+            Ok(result) => result,
+            Err(note) => {
+                return pane.child(
+                    surface.child(
+                        body.child(
+                            row()
+                                .gap_2()
+                                .child(small().flex_1().min_w_0().child(note))
+                                .children(reload),
+                        ),
+                    ),
+                );
+            }
+        };
+        let tabs = self.provider_tabs(catalog, &ticket, cx);
+        let count = catalog.providers[ticket.provider].models.len();
+        let header = shared::section_header(
+            paint::TITLE,
+            (count > 0).then(|| paint::HINT.into()),
+            None::<Div>,
+            rgb(theme().quiet).into(),
+        );
+        let list = if count == 0 {
+            self.card().child(small().px_4().py_2().child(paint::EMPTY))
+        } else {
+            self.provider_list(ticket, count, w, cx)
+        };
+        pane.child(
+            row()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .pr_1()
+                .child(tabs.flex_1())
+                .children(reload),
+        )
+        .child(surface.child(body.child(header).child(list)))
     }
 
-    fn detail(&self, p: usize, m: usize, cx: &Context<Chat>) -> Div {
-        let group = &self.catalog.providers[p];
-        let model = &group.models[m];
-        let height = self.chat.form_height();
+    fn model_label(&self, id: &str) -> Div {
+        div()
+            .min_w_0()
+            .when_some(self.mono.clone(), |d, f| d.font_family(f))
+            .child(div().truncate().child(SharedString::from(id)))
+    }
+
+    fn provider_row(
+        &self,
+        ticket: &Rc<Ticket>,
+        model: &PickerModel,
+        m: usize,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let mut hash = DefaultHasher::new();
-        ("picker-id", &group.name, &model.id).hash(&mut hash);
+        ("picker-id", &ticket.name, &model.id).hash(&mut hash);
         let key = hash.finish() as usize;
-        let copied = self.chat.copied == Some((key, false));
-        let copy = self.chat.setting_icon("copy-id", "Скопировать ID модели",
-            if copied { "check" } else { "copy" }, copied, metrics::FACE_HEIGHT);
+        let copied = self.copied == Some((key, false));
         let id = model.id.clone();
-        let info = form_line(height)
-            .child(small().child("ID"))
-            .child(row().flex_1().min_w_0().id(("model-id", key))
-                .overflow_x_scroll().restrict_scroll_to_axis()
-                .child(div().flex_none().whitespace_nowrap().text_sm()
-                    .when_some(self.chat.mono.clone(), |d, f| d.font_family(f)).child(id.clone())))
-            .child(self.bind(copy, cx, move |chat, _, _, cx| chat.copy(id.clone(), key, false, cx)));
-        let edit = |button, change: PickerChange| {
-            self.bind(button, cx, move |chat, revision, w, cx| {
-                chat.edit_picker(revision, p, m, change.clone(), w, cx);
+        let copy = self
+            .setting_icon(
+                "copy-id",
+                paint::COPY,
+                if copied { "check" } else { "copy" },
+                copied,
+                metrics::FACE_HEIGHT,
+            )
+            .size(px(metrics::FACE_HEIGHT));
+        let copy = ticket.button(copy, cx, move |_, chat, _, cx| {
+            chat.copy(id.clone(), key, false, cx)
+        });
+        let effort = (!model.efforts.is_empty()).then(|| {
+            let count = model.efforts.iter().filter(|e| e.visible).count();
+            let label = paint::effort_label(count, model.efforts.len());
+            let nav = PickerNav {
+                provider: Some(ticket.name.clone()),
+                model: Some(model.id.clone()),
+            };
+            let open = self.motion_menu.is_some() && self.settings_nav.picker == nav;
+            let anchor = if open {
+                self.motion_anchor.clone()
+            } else {
+                Rc::default()
+            };
+            let trigger = self.selector_trigger(
+                "model-effort",
+                label.into(),
+                "Effort",
+                open,
+                anchor.clone(),
+                cx,
+            );
+            ticket.button(trigger, cx, move |_, chat, _, cx| {
+                chat.settings_nav.picker = nav.clone();
+                chat.motion_anchor = anchor.clone();
+                chat.motion_menu = Some(anchor.get());
+                cx.notify();
             })
+        });
+        let visible = model.visible;
+        let toggle = row()
+            .id("model-visible")
+            .role(Role::Switch)
+            .aria_label(format!("{}: {}", paint::VISIBLE, model.id))
+            .aria_toggled(visible.into())
+            .h(px(metrics::FACE_HEIGHT))
+            .child(toggle(visible, self.radii(), cx));
+        let toggle = ticket.button(toggle, cx, move |t, chat, w, cx| {
+            t.edit(chat, m, PickerChange::Visible { visible: !visible }, w, cx);
+        });
+        let controls = paint::model_controls(copy, effort, toggle);
+        let label = self.drag_label(ticket, m, self.model_label(&model.id), cx);
+        paint::model_row(label, controls, visible, rgb(theme().quiet).into())
+            .id(("provider-model", key))
+            .aria_label(model.id.clone())
+    }
+
+    pub(super) fn effort_options(
+        &self,
+        frame: Frame<Bounds<Pixels>>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let Ok((catalog, ticket)) = self.picker_ticket() else {
+            return div();
         };
-        let arrow = |glyph: &'static str, label: &'static str, to: Option<usize>| {
-            let button = self.chat.setting_icon(glyph, label, glyph, false, metrics::FACE_HEIGHT);
-            match to {
-                Some(to) => edit(button, PickerChange::Move { to }),
-                None => button.opacity(0.3),
-            }
+        let (Some(p), Some(m)) = self.settings_nav.picker.locate(catalog) else {
+            return div();
         };
-        let total = group.models.len();
-        let order = setting(&format!("Порядок: {} из {total}", m + 1), height)
-            .child(shared::item_controls().flex_none()
-                .child(arrow("arrow-up", "Переместить выше", m.checked_sub(1)))
-                .child(arrow("arrow-down", "Переместить ниже", (m + 1 < total).then_some(m + 1))));
-        let switch = |id: ElementId, name: &str, on: bool, change| {
-            let button = setting(name, height).id(id).role(Role::Switch)
-                .aria_label(name.to_owned()).aria_toggled(on.into())
-                .rounded(self.chat.control_radius()).active(|d| d.bg(rgb(theme().hover)))
-                .child(toggle(on, self.chat.radii(), cx));
-            edit(button, change)
-        };
-        let visible = switch("picker-visible".into(), "Показывать в списке моделей", model.visible,
-            PickerChange::Visible { visible: !model.visible });
-        let mut body = col().gap_5().child(shared::section()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(group.name.clone()))
-            .child(self.chat.card().child(info).child(cell(visible, true)).child(cell(order, true))));
-        let levels = &model.efforts;
-        if !levels.is_empty() {
-            let (range, pager) = self.pager("effort-page", levels.len(), self.nav.effort_page, cx,
-                |effort_page| PickerNav { effort_page, ..(*self.nav).clone() });
-            let mut rows = self.chat.card().children(pager);
-            for index in range {
-                let level = &levels[index];
-                let toggle = switch(format!("effort:{index}:{}", level.name).into(), &level.name, level.visible,
-                    PickerChange::Effort { index, visible: !level.visible });
-                rows = rows.child(cell(toggle, index > 0));
-            }
-            body = body.child(section("Уровни рассуждений").child(rows));
-        }
-        body
+        let model = &catalog.providers[p].models[m];
+        let natural = w.rem_size() * (paint::EFFORT_WIDTH / 16.);
+        self.settings_popup(
+            frame,
+            w,
+            cx,
+            (m, "Effort", model.efforts.len(), natural),
+            |index, option, inset, hover| {
+                let level = &model.efforts[index];
+                let visible = level.visible;
+                let ticket = ticket.clone();
+                let slot = paint::effort_row(
+                    self.model_label(&level.name),
+                    toggle(visible, self.radii(), cx),
+                );
+                row()
+                    .id(("effort-visible", index))
+                    .role(Role::MenuItemCheckBox)
+                    .aria_label(level.name.clone())
+                    .aria_toggled(visible.into())
+                    .aria_selected(visible)
+                    .min_h(option)
+                    .min_w_0()
+                    .flex_none()
+                    .px(inset)
+                    .rounded(hover)
+                    .active(|d| d.bg(rgb(theme().ink).opacity(0.08)))
+                    .child(slot)
+                    .on_click(cx.listener(move |chat, _, w, cx| {
+                        cx.stop_propagation();
+                        if chat.motion_menu == Some(frame.value)
+                            && ticket.current(chat)
+                            && !chat.picker_busy()
+                            && chat.providers.as_ref().is_some_and(|c| {
+                                chat.settings_nav.picker.locate(c) == (Some(p), Some(m))
+                            })
+                        {
+                            // Multi-select: a write refreshes the live switches, it does not close the menu.
+                            ticket.edit(
+                                chat,
+                                m,
+                                PickerChange::Effort {
+                                    index,
+                                    visible: !visible,
+                                },
+                                w,
+                                cx,
+                            );
+                        }
+                    }))
+            },
+        )
     }
 }

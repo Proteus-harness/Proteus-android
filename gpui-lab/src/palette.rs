@@ -11,6 +11,8 @@ pub(crate) struct Palette {
     pub surface: u32,
     pub rail: u32,
     pub selected: u32,
+    pub tab_active: u32,
+    pub tab_ink: u32,
     pub marked: u32,
     pub group: u32,
     pub track: u32,
