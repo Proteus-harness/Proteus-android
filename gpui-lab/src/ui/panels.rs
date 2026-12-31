@@ -521,6 +521,7 @@ impl Chat {
             .occlude()
             .child(
                 shared::panel_header()
+                    .when(panel == Panel::Sessions, |d| d.gap_0())
                     .h(header_height(&self.look, sheet_height))
                     .map(|d| {
                         if panel == Panel::Sessions {
@@ -534,8 +535,7 @@ impl Chat {
                         d.child(motion::spinner(17., theme().dim))
                     })
                     .child(
-                        self.sheet_control(button("close", "Закрыть"))
-                            .child(icon("x", 19., theme().dim))
+                        self.icon_target("close", "Закрыть", "x", theme().dim)
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.panel == Some(panel) && chat.visit == visit {
                                     if panel == Panel::Sessions && chat.show_search {

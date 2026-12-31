@@ -1,5 +1,6 @@
 use super::panels::InputQuestionView;
 use super::*;
+use crate::control_metrics as metrics;
 use crate::remote::validate_send_size;
 use std::sync::Weak;
 
@@ -662,92 +663,85 @@ impl Chat {
                     .when_some(action, |r, a| r.child(row().min_w_0().max_w_full().ml_auto().child(a))))
             });
 
-        let (reach_x, reach_y) = bar.button_reach();
-        let slot = |id: &'static str, label: &'static str| {
+        // Extend the outer hit edges *away* from the neighbouring badge.
+        // In particular, the first pixels of the model must never send a draft.
+        let pitch = px(bar.action_pitch);
+        let extra = px(bar.hit_width - bar.action_pitch);
+        let reach = px(bar.outer_reach());
+        let slot = || shared::action_slot().size(pitch);
+        let hit = |id: &'static str, label: &'static str| {
             row().id(id).role(Role::Button).aria_label(label)
                 .group("composer-action").flex_none().justify_center()
-                .w(px(bar.button_width)).h(px(bar.button_height))
-                .mx(px(-reach_x)).my(px(-reach_y))
+                .w(px(bar.hit_width)).h(px(bar.hit_height))
+                .on_mouse_down(MouseButton::Left, widgets::preserve_editor)
         };
-        let face = || row().id("face").size(px(bar.button)).justify_center()
-            .rounded(self.control_radius())
-            .group_active("composer-action", |d| d.opacity(0.7));
-        let start = self.badge_strip(Lane::Controls, false, turn, cx);
-        let end = self.badge_strip(Lane::Controls, true, turn, cx);
-        let paired = start.is_some() && end.is_some();
-        // Wrap at the group boundary, never between Stop and Queue. With only
-        // one group, give its viewport the remaining width on the same line.
-        let leading = row()
-            .min_w_0()
-            .max_w_full()
-            .when(start.is_none(), |d| d.flex_none())
-            .gap_2()
-            .child(
-                slot("attach", "Вложения и буфер обмена")
-                    .child(face().child(icon("plus", bar.icon, theme().ink)))
-                    .when(!self.demo, |d| {
-                        d.on_click(cx.listener(move |chat, _, w, cx| {
-                            if chat.visit == visit {
-                                chat.open(Panel::Attach, w, cx);
-                            }
-                        }))
-                    }),
-            )
-            .children(start);
-        let actions = row()
-            .flex_none()
-            .gap_2()
+        let face = |glyph: &'static str, ink: u32, pressed: Option<u32>| {
+            shared::square_action(row()).id("face").justify_center()
+                .rounded(self.control_radius())
+                .when_some(pressed, |d, color| {
+                    d.group_active("composer-action", move |s| s.bg(rgb(color)))
+                })
+                .child(icon(glyph, metrics::ACTION_ICON, ink))
+        };
+        let t = theme();
+        let attach = slot().ml(-reach).child(
+            hit("attach", "Вложения и буфер обмена").ml(-extra).pl(extra)
+                .child(face("plus", t.ink, (!self.demo).then_some(t.attach_pressed)))
+                .when(!self.demo, |d| {
+                    d.on_click(cx.listener(move |chat, _, w, cx| {
+                        if chat.visit == visit {
+                            chat.open(Panel::Attach, w, cx);
+                        }
+                    }))
+                }),
+        );
+        // Preserve an explicit Queue action for touch keyboards. Stop and
+        // Queue stay together on wrap, with separate, non-overlapping hits.
+        let show_send = !busy || ready;
+        let actions = row().flex_none().mr(-reach)
             .when_some(self.thread.tail.run_id.clone(), |el, run| {
-                el.child(
-                    slot("stop", "Остановить")
-                        .child(
-                            face()
-                                .bg(rgb(theme().danger).opacity(0.22))
-                                .child(icon("square", bar.icon, theme().danger)),
-                        )
-                        .on_click(cx.listener(move |chat, _, w, cx| {
-                            // The visible Stop belongs to this run, not a queued successor.
-                            if chat.visit == visit && chat.thread.tail.run_id.as_ref() == Some(&run) {
-                                chat.query(Query::Do(Action::Cancel(run.clone())), w, cx);
-                            }
-                        })),
-                )
+                let stop = hit("stop", "Остановить")
+                    .child(face("square", t.stop_ink, Some(t.stop_pressed)).bg(rgb(t.stop)))
+                    .on_click(cx.listener(move |chat, _, w, cx| {
+                        // The visible Stop belongs to this run, not a queued successor.
+                        if chat.visit == visit && chat.thread.tail.run_id.as_ref() == Some(&run) {
+                            chat.query(Query::Do(Action::Cancel(run.clone())), w, cx);
+                        }
+                    }));
+                if show_send {
+                    el.child(slot().w(px(bar.hit_width)).child(stop))
+                } else {
+                    el.child(slot().child(stop.mr(-extra).pr(extra)))
+                }
             })
-            // A touch keyboard may offer only newline: keep Queue next to Stop.
-            .when(!busy || ready, |el| {
-                el.child(
-                    slot("send", if busy { "В очередь" } else { "Отправить" })
-                        .child(
-                            face()
-                                .bg(rgb(if ready { theme().primary } else { theme().edge }))
-                                .child(icon(
-                                    "arrow-up",
-                                    bar.icon,
-                                    if ready { theme().on_primary } else { theme().dim },
-                                )),
-                        )
+            .when(show_send, |el| {
+                let (fill, ink) = if ready {
+                    (t.send, t.send_ink)
+                } else {
+                    (t.send_disabled, t.send_disabled_ink)
+                };
+                el.child(slot().child(
+                    hit("send", if busy { "В очередь" } else { "Отправить" })
+                        .mr(-extra).pr(extra)
+                        .child(face("arrow-up", ink, ready.then_some(t.send_pressed)).bg(rgb(fill)))
                         .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx))),
-                )
+                ))
             });
-        let trailing = shared::trailing_controls()
-            .when(end.is_none(), |d| d.flex_none())
-            .children(end)
-            .child(actions);
-        let controls = shared::input_controls()
-            .relative()
-            .w_full()
-            .min_w_0()
-            .when(paired, |d| d.flex_wrap())
-            .child(leading)
-            .child(trailing);
+        let controls = shared::input_controls(
+            Some(attach),
+            self.badge_strip(Lane::Controls, false, turn, cx).map(IntoElement::into_any_element),
+            self.badge_strip(Lane::Controls, true, turn, cx).map(IntoElement::into_any_element),
+            actions,
+        ).mb(-reach);
         let input = shared::input_body()
             .when(self.submissions.has_retained(), |el| {
                 el.child(col().id("unsent").max_h(px(96.)).overflow_y_scroll().gap_1()
                     .children(self.submissions.drafts().map(|(id, caption)| {
                         let label = SharedString::from(caption);
-                        row().id(SharedString::from(id.to_string())).flex_none().min_h(px(36.)).gap_2()
-                            .child(small().text_color(rgb(theme().link)).child("Черновик"))
-                            .child(small().min_w_0().truncate().child(label))
+                        shared::retained_draft(rgb(t.surface).into(), self.control_radius())
+                            .id(SharedString::from(id.to_string())).flex_none().min_h(px(bar.hit_height))
+                            .child(div().flex_none().text_color(rgb(t.quiet)).child("Черновик"))
+                            .child(div().flex_1().min_w_0().truncate().child(label))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.visit == visit && !chat.pending && !chat.picking {
                                     chat.submissions.restore(id, &mut chat.editor, &mut chat.attachment);
@@ -762,12 +756,12 @@ impl Chat {
                 // name, or keep the previous upload's bytes alive.
                 let rendered = Arc::downgrade(file);
                 d.child(
-                    row()
-                        .pl(px(12.))
-                        .child(small().flex_1().truncate().child(file.name.clone()))
+                    row().min_w_0().gap_2().pl_2()
+                        .child(icon("file", metrics::ACTION_ICON, t.quiet))
+                        .child(small().flex_1().min_w_0().truncate().child(file.name.clone()))
                         .child(
-                            button("discard-file", "Убрать файл")
-                                .child(icon("x", 17., theme().dim))
+                            self.icon_target("discard-file", "Убрать файл", "x", t.dim)
+                                .min_h(px(bar.hit_height)).min_w(px(bar.hit_width))
                                 .on_click(cx.listener(move |chat, _, _, cx| {
                                     chat.discard_attachment(visit, &rendered, cx);
                                 })),

@@ -133,47 +133,35 @@ impl Layout {
     }
 }
 
-/// Desktop h_7 badges and Small buttons, inside independent Android hit slots.
-/// Use the live widget scale (including a slider scrub), not the chat font.
+/// Widget zoom never changes the native Small action or its tap area.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BarMetrics {
     pub badge: f32,
-    // Only the vertical hit area grows. Horizontal padding belongs to WidgetBar.
     pub badge_slot_height: f32,
-    pub button: f32,
-    pub button_width: f32,
-    pub button_height: f32,
-    pub icon: f32,
+    pub action_pitch: f32,
+    pub hit_width: f32,
+    pub hit_height: f32,
 }
 
 impl BarMetrics {
-    // Faces scale with the widget preference, their shared outside edges don't.
     pub const SLOT_SCALE: f32 = 1.;
-
-    /// Borrow space from the eight-pixel horizontal and four-pixel vertical
-    /// gaps instead of pushing the face away from the field. An explicit
-    /// large touch row stays large; neither target crosses a neighbour.
-    pub fn button_reach(self) -> (f32, f32) {
-        if self.button_width >= 44. { return (0., 0.); }
-        let width = self.button.max(crate::control_metrics::FACE_HEIGHT);
-        let x = ((self.button_width - width) / 2.).min(3.);
-        let y = ((self.button_height - self.badge_slot_height) / 2.).max(0.);
-        (x, y)
-    }
 
     pub fn new(rows: crate::appearance::Rows, scale: f32) -> Self {
         use crate::control_metrics as m;
         let badge = m::COMPACT_ROW_HEIGHT * scale;
-        let button = m::FACE_HEIGHT * scale;
         Self {
             badge,
             badge_slot_height: rows.picker.max(badge),
-            button,
-            // Keep the existing compact Attach/Stop/Send targets even at 80%.
-            button_width: rows.picker.max(30.).max(button),
-            button_height: rows.picker.max(36.).max(button),
-            icon: 14. * scale,
+            action_pitch: rows.picker.max(m::ACTION_SLOT),
+            hit_width: rows.picker.max(30.),
+            hit_height: rows.picker.max(36.),
         }
+    }
+
+    // In large mode the extra half-pitch fits inside input_body's padding.
+    // Keep the full 44px target but don't indent icons by another 8px.
+    pub fn outer_reach(self) -> f32 {
+        (self.action_pitch - crate::control_metrics::ACTION_SLOT) * 0.5
     }
 }
 
@@ -223,44 +211,34 @@ impl<'a> ModelMenu<'a> {
 mod tests {
     use super::{Lane::*, Widget::*, *};
     #[test]
-    fn composer_faces_scale_independently_of_touch_slots_and_chat_font() {
+    fn only_badges_zoom_with_the_widget_slider() {
         let mut look = crate::appearance::Appearance::default();
-        let compact = BarMetrics::new(look.rows(), look.scale);
-        assert_eq!(compact, BarMetrics {
-            badge: 28., badge_slot_height: 28., button: 24., button_width: 30.,
-            button_height: 36., icon: 14.,
-        });
-        look.text_size = 22;
-        assert_eq!(BarMetrics::new(look.rows(), look.scale), compact);
-        let small = BarMetrics::new(look.rows(), 0.8);
-        assert_eq!((small.badge_slot_height, small.button_width, small.button_height), (28., 30., 36.));
-        let zoomed = BarMetrics::new(look.rows(), 1.25);
-        assert_eq!((zoomed.badge_slot_height, zoomed.button, zoomed.icon), (35., 30., 17.5));
-        look.large_rows = true;
-        assert_eq!(BarMetrics::new(look.rows(), 1.25), BarMetrics {
-            badge_slot_height: 44., button_width: 44., button_height: 44., ..zoomed
-        });
-    }
-
-    #[test]
-    fn composer_hits_share_the_gaps_without_growing_the_control_row() {
-        let mut look = crate::appearance::Appearance::default();
-        let bar = BarMetrics::new(look.rows(), 1.);
-        let (x, y) = bar.button_reach();
-        assert_eq!(bar.button_width - x * 2., 24.);
-        assert_eq!(bar.button_height - y * 2., 28.);
         for large in [false, true] {
             look.large_rows = large;
             for scale in [0.8, 1., 1.1, 1.25] {
                 let bar = BarMetrics::new(look.rows(), scale);
-                let (x, y) = bar.button_reach();
-                assert!(x >= 0. && x * 2. < 8. && (0.0..=4.0).contains(&y));
-                assert!(bar.button_width - x * 2. >= bar.button);
-                assert!(bar.button_height - y * 2. >= bar.button);
-                if large {
-                    assert_eq!(bar.button_height - y * 2., 44.);
-                }
+                assert_eq!(bar.badge, 28. * scale);
+                assert_eq!(bar.action_pitch, if large { 44. } else { 28. });
+                assert_eq!((bar.hit_width, bar.hit_height), if large { (44., 44.) } else { (30., 36.) });
+                look.text_size = 22;
+                assert_eq!(bar, BarMetrics::new(look.rows(), scale));
             }
+        }
+    }
+
+    #[test]
+    fn three_outside_edges_have_the_same_inset_without_moving_hits_into_a_neighbour() {
+        use crate::control_metrics as m;
+        let mut look = crate::appearance::Appearance::default();
+        for large in [false, true] {
+            look.large_rows = large;
+            let bar = BarMetrics::new(look.rows(), 1.);
+            let center = 1. + 8. - bar.outer_reach() + bar.action_pitch * 0.5;
+            assert_eq!(center, 23.);
+            assert_eq!(center - m::FACE_HEIGHT * 0.5, 11.);
+            assert!(bar.outer_reach() + bar.hit_width - bar.action_pitch <= 8.);
+            assert!((bar.hit_height - bar.action_pitch) * 0.5 <= 4.);
+            assert!(bar.action_pitch >= m::FACE_HEIGHT);
         }
     }
 

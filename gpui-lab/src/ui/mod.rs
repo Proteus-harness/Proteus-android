@@ -453,16 +453,14 @@ impl Chat {
                 .when(sessions, |d| d.text_sm().font_weight(FontWeight::SEMIBOLD))
                 .child(title))
             .when(sessions, |d| d.child(
-                self.sheet_control(button("new-session", "Новый чат"))
-                    .child(icon("plus", 18., theme().ink))
+                self.icon_target("new-session", "Новый чат", "plus", theme().ink)
                     .on_click(cx.listener(|chat, _, w, cx| {
                         if chat.panel == Some(Panel::Sessions) && !chat.show_search {
                             chat.new_panel(w, cx);
                         }
                     })),
             ))
-            .child(self.sheet_control(button("filter", "Поиск чатов"))
-                .child(icon("search", 18., theme().quiet))
+            .child(self.icon_target("filter", "Поиск чатов", "search", theme().quiet)
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search
                     {
@@ -499,15 +497,14 @@ impl Chat {
             return header
                 .bg(rgb(theme().surface))
                 .child(
-                    self.header_button("cancel-select", "Снять выделение")
-                        .child(icon("x", 21., theme().ink))
+                    self.header_icon("cancel-select", "Снять выделение", "x", theme().ink)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.selected = None;
                             cx.notify();
                         })),
                 )
                 .child(
-                    self.header_button("select-all", "Выделить всё")
+                    self.sheet_control(button("select-all", "Выделить всё")).h_full()
                         .child("Выделить всё")
                         .px(px(8.))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -519,8 +516,7 @@ impl Chat {
                 )
                 .child(div().flex_1())
                 .child(
-                    self.header_button("copy-select", "Копировать")
-                        .child(icon("copy", 17., theme().link))
+                    self.header_icon("copy-select", "Копировать", "copy", theme().link)
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(s) = this.selected.take() {
                                 this.copy(s.text[s.range].to_owned(), s.target, false, cx);
@@ -539,23 +535,12 @@ impl Chat {
         } else {
             title
         };
-        let top = self.header_button(
+        let top = self.header_icon(
             "sessions",
-            if self.demo {
-                "Закрыть пример"
-            } else {
-                "Сессии"
-            },
-        )
-        .child(icon(
-            if self.demo {
-                "chevron-left"
-            } else {
-                "messages-square"
-            },
-            19.,
+            if self.demo { "Закрыть пример" } else { "Сессии" },
+            if self.demo { "chevron-left" } else { "messages-square" },
             theme().ink,
-        ))
+        )
         .when(self.demo, |d| {
             d.on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx)))
         })
@@ -591,14 +576,12 @@ impl Chat {
             .children(self.badge_strip(Lane::Header, true, turn, cx))
             .when(connected && self.panel != Some(Panel::Sessions), |r| {
                 r.child(
-                    self.header_button("new", "Новый чат")
-                        .child(icon("plus", 18., theme().ink))
+                    self.header_icon("new", "Новый чат", "plus", theme().ink)
                         .on_click(cx.listener(|chat, _, w, cx| chat.new_panel(w, cx))),
                 )
             })
             .child(
-                self.header_button("appearance", "Настройки")
-                    .child(icon("settings", 18., theme().quiet))
+                self.header_icon("appearance", "Настройки", "settings", theme().quiet)
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Appearance, w, cx))),
             )
             .into_any_element()

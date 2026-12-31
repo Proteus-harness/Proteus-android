@@ -1,5 +1,5 @@
 use super::Chat;
-use crate::appearance::CornersFor;
+use crate::{appearance::CornersFor, control_metrics as metrics, shared};
 use gpui::{prelude::*, *};
 pub(super) use crate::palette::theme;
 pub(super) fn choice_fill() -> Hsla {
@@ -69,15 +69,33 @@ impl Chat {
         button(id, label).rounded(self.control_radius()).min_h(px(44.)).min_w(px(44.))
     }
 
-    // A standalone button may be taller than the tab strip. Do not let it
-    // steal taps from the transcript or draw a pressed edge across the bar.
-    pub(super) fn header_button(
+    /// Feedback belongs to the same Small face as on Desktop, not to the
+    /// larger, transparent touch target around it.
+    pub(super) fn icon_target(
         &self,
         id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
+        label: &'static str,
+        glyph: &'static str,
+        ink: u32,
     ) -> Stateful<Div> {
-        button(id, label).min_h_0().h_full().rounded(self.control_radius())
-            .when(self.look.large_rows, |d| d.min_w(px(self.look.rows().picker)))
+        row().id(id).role(Role::Button).aria_label(label)
+            .flex_none().justify_center().group("icon-action")
+            .size(px(self.look.rows().picker))
+            .child(shared::square_action(row()).id("face").justify_center()
+                .rounded(self.control_radius())
+                .group_active("icon-action", |d| d.bg(rgb(theme().hover)))
+                .child(icon(glyph, metrics::ACTION_ICON, ink)))
+    }
+
+    pub(super) fn header_icon(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        glyph: &'static str,
+        ink: u32,
+    ) -> Stateful<Div> {
+        self.icon_target(id, label, glyph, ink)
+            .size(px(shared::BAR_HEIGHT.max(self.look.rows().picker)))
     }
 
     // Override both minima on the bare target, not the toolbar's button policy.

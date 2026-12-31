@@ -807,8 +807,7 @@ impl Chat {
     fn settings_header(&self, title: &'static str, cx: &Context<Self>) -> Div {
         self.header_bar().pr_4()
             .child(
-                self.header_button("back", "Назад")
-                    .child(icon("chevron-left", 19., theme().quiet))
+                self.header_icon("back", "Назад", "chevron-left", theme().quiet)
                     .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
             )
             .child(
