@@ -1,6 +1,7 @@
 //! Android client tabs, with inline turn fields and per-widget detail pages.
 mod widgets;
 mod themes;
+mod providers;
 use super::*;
 use crate::appearance::settings_nav::{Page, Tab};
 use crate::appearance::{CornersFor, choices, tick};
@@ -653,6 +654,9 @@ impl Chat {
         if self.panel != Some(Panel::Appearance) || !self.settings_nav.select(page, self.paired) {
             return;
         }
+        if !self.demo && page.tab() != Some(Tab::Providers) {
+            self.providers = None;
+        }
         self.slider = None;
         self.reorder = None;
         self.motion_menu = None;
@@ -760,9 +764,12 @@ impl Chat {
                     .when(!sidebar, |d| {
                         d.child(icon("chevron-right", metrics::CARET, theme().dim))
                     })
-                    .on_click(cx.listener(move |chat, _, _, cx| {
+                    .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.settings_idle(owner) {
                             chat.settings_page(Page::Tab(tab), cx);
+                            if tab == Tab::Providers {
+                                chat.load_providers(w, cx);
+                            }
                         }
                     }))
             }));
@@ -841,12 +848,14 @@ impl Chat {
                     Tab::Chat => self.chat_options(cx),
                     Tab::Appearance => self.appearance_options(cx),
                     Tab::Widgets => self.widget_options(width < rem * 22., cx),
+                    Tab::Providers => self.provider_options(cx),
                     Tab::Connection => self.connection_options(cx),
                 };
                 (tab.title(), body)
             }
             Page::Theme => ("Тема", self.theme_options(cx)),
             Page::Widget(widget, _) => (widget.title(), self.widget_preferences(widget, cx)),
+            Page::ProviderModel => ("Настройки модели", self.provider_options(cx)),
         };
         let scroll = self.settings_nav.scroll();
         let content = col()
@@ -1084,19 +1093,20 @@ impl Chat {
         let entity = cx.entity();
         let pill = key == Control::Effort;
         let view = self.options_view();
+        let effort_event = pill.then(|| self.widget_event());
         let radius = self.control_radius();
         let thumb = self.effort_thumb.clone();
         div()
             .flex_1()
             .id(("track", key as usize))
             .min_w_0()
-            .h(self.form_height())
+            .h(if pill { px(self.look.rows().picker) } else { self.form_height() })
             .relative()
             .child(
                 canvas(
                     |_, _, _| (),
                     move |b, _, w, cx| {
-                        let edge = if pill { px(14.) } else { px(0.) };
+                        let edge = if pill { px(PILL / 2.) } else { px(0.) };
                         let width = (b.size.width - edge * 2.).max(px(1.));
                         let at = |i: usize| {
                             b.left()
@@ -1154,6 +1164,11 @@ impl Chat {
                                 tick((e.position.x - b.left() - edge) / width, count)
                             };
                             let claimed = entity.update(cx, |chat, cx| {
+                                if let Some(event) = effort_event
+                                    && (!chat.owns_widget(event, Panel::Models) || chat.pending || chat.model_blocked())
+                                {
+                                    return false;
+                                }
                                 chat.adjust(key, view, e.phase, index, w, cx)
                             });
                             if claimed {

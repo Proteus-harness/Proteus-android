@@ -191,6 +191,8 @@ mod tests {
     fn reverses_order_around_the_sibling_midpoint_and_reaches_both_empty_sides() {
         let mut layout = Layout::default();
         let strip = Strip(Dock, false);
+        // Previously saved layouts can still have quota on the opposite side.
+        layout.entry_mut(Quota).end = true;
         let mut drag = Preview::start(&layout, Usage, |_| true).unwrap();
         let before = Gap {
             strip,
@@ -219,7 +221,7 @@ mod tests {
     fn preview_returns_home_and_cannot_commit_outside_or_move_across_hidden_neighbours() {
         let mut layout = Layout::default();
         let before = layout;
-        let visible = |id| id != Usage;
+        let visible = |id| !matches!(id, Usage | Quota);
         let mut drag = Preview::start(&layout, Model, visible).unwrap();
         let now = Instant::now();
         let target = Gap {

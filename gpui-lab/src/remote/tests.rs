@@ -469,10 +469,20 @@ fn desktop_interop() {
     let id = &chats[0].id;
     let query = |q| client.query(id, &q).unwrap();
     let act = |op| query(Query::Do(op));
-    let Reply::Options { settings, .. } = query(Query::Options) else {
+    let Reply::Options { settings, picker_supported: true, blocked: false, .. } = query(Query::Options) else {
         panic!()
     };
     assert_eq!(settings[0].value, "Atlas");
+    let Reply::Providers { catalog, .. } = query(Query::Providers) else { panic!() };
+    assert_eq!(catalog.providers[0].models[0].id, "Atlas");
+    let hide = PickerEdit { revision: catalog.revision, provider: 0, model: 0,
+        change: PickerChange::Visible { visible: false } };
+    let Reply::Providers { catalog, blocked: true, settings, .. } = act(SetPicker(hide.clone())) else { panic!() };
+    assert!(!catalog.providers[0].models[0].visible);
+    assert_eq!(settings[0].options.len(), 1);
+    assert_eq!(settings[0].options[0].name, "Orion");
+    assert!(matches!(client.query(id, &Query::Do(SetPicker(hide))), Err(Failure::Stale)));
+    assert!(matches!(query(Query::Options), Reply::Options { blocked: true, .. }));
     let stream = client.watch_stream().unwrap();
     Link::start_watch(&stream, id, summaries).unwrap();
     let mut frames = Frames::default();
@@ -507,7 +517,7 @@ fn desktop_interop() {
         panic!()
     };
     assert_eq!(detail.subject, "echo demo");
-    let Reply::Options { settings, .. } = act(Set("model".into(), "Orion".into())) else {
+    let Reply::Options { settings, blocked: false, .. } = act(Set("model".into(), "Orion".into())) else {
         panic!()
     };
     assert_eq!(settings[0].value, "Orion");
@@ -809,4 +819,24 @@ fn summary_roles_are_negotiated_for_both_catalog_decoders() {
             }
         }
     }
+}
+
+#[test]
+fn picker_is_scoped_to_this_chat_and_old_hosts_remain_readable() {
+    let old = b"{\"type\":\"options\",\"chat\":\"c\",\"settings\":[]}\n";
+    assert!(matches!(Query::Options.decode("c",old), Ok(Reply::Options { picker_supported: false, blocked: false, .. })));
+    let revision = "a".repeat(64);
+    let edit = Query::Do(Action::SetPicker(PickerEdit { revision: revision.clone(), provider: 0,
+        model: 1, change: PickerChange::Move { to: 0 } }));
+    let mut body = serde_json::to_vec(&json!({"type":"providers","chat":"c","blocked":false,"settings":[],
+        "catalog":{"revision":revision,"providers":[]}})).unwrap();
+    body.push(b'\n');
+    assert!(Query::Providers.decode("c",&body).is_ok());
+    assert!(edit.decode("c",&body).is_ok());
+    assert!(edit.decode("b",&body).is_err());
+    assert!(edit.decode("c",b"{\"type\":\"ok\"}\n").is_err());
+    assert!(Query::Options.decode("c",&body).is_err());
+    let bad = Query::Do(Action::SetPicker(PickerEdit { revision: "demo".into(), provider: 0,
+        model: 1, change: PickerChange::Move { to: 0 } }));
+    assert!(bad.encode("c").is_err());
 }

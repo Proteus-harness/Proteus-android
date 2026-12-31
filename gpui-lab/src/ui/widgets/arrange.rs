@@ -13,6 +13,10 @@ type Slot = Rc<Cell<Option<Rect>>>;
 pub(in crate::ui) struct Geometry {
     strips: [Slot; Strip::ALL.len()],
     badges: [Slot; Layout::COUNT],
+    // The dock can also open a hidden (or header-mounted) model picker.
+    // Unlike the measured slots, the popup anchor lives across repaints.
+    pub(super) popup_header: bool,
+    pub(super) popup_revision: u64,
 }
 
 fn measure(target: Slot, clip: bool) -> impl IntoElement {
@@ -99,8 +103,8 @@ impl Chat {
             return None;
         }
         let face = open.then(|| {
-            self.badge_surface(drag.preview.widget, gap.strip, turn, true)
-                .flex_none()
+            self.widget_slot(gap.strip)
+                .child(self.badge_surface(drag.preview.widget, gap.strip, turn, true))
                 .opacity(metrics::SOURCE_OPACITY)
         });
         Some(
@@ -154,7 +158,7 @@ impl Chat {
         } else if empty {
             return None;
         }
-        let slot = px(self.bar_metrics().badge_slot);
+        let slot = px(self.bar_metrics().badge_slot_height);
         let height = if lane == Lane::Header {
             slot.max(px(34.))
         } else {
@@ -197,6 +201,7 @@ impl Chat {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let id = p.widget;
+        let visit = self.visit;
         let active = match self.panel {
             Some(Panel::Models | Panel::ModelList) => id == Widget::Model,
             Some(Panel::Metrics) => self.popup_widget == id,
@@ -221,19 +226,13 @@ impl Chat {
             .child(measure(self.geometry.badges[id as usize].clone(), false))
             .child(face)
             .on_click(cx.listener(move |chat, _, w, cx| {
-                if chat.dragging.is_some() {
+                if chat.visit != visit || chat.look.widgets.entry(id) != p
+                    || !chat.visible(&p, chat.badge_turn())
+                {
                     return;
                 }
-                chat.popup_widget = id;
-                chat.popup_anchor = chat.geometry.visible(p);
-                if id == Widget::Model {
-                    chat.open(Panel::Models, w, cx);
-                    if !chat.demo && chat.active.is_some() && chat.link.is_some() {
-                        chat.queued_catalog = Some(CatalogRefresh::Models);
-                        chat.apply_catalog_refresh(w, cx, true);
-                    }
-                } else {
-                    chat.open(Panel::Metrics, w, cx);
+                if let Some(anchor) = chat.geometry.visible(p) {
+                    chat.open_widget(id, anchor, p.lane == Lane::Header, w, cx);
                 }
             }))
     }
@@ -249,6 +248,9 @@ impl Chat {
                     }
                     let claimed = entity.update(cx, |chat, cx| {
                         if event.phase == TouchPhase::Started {
+                            if chat.panel.is_some() || chat.selected.is_some() || chat.child.is_some() {
+                                return false;
+                            }
                             let Some(drag) = chat
                                 .geometry
                                 .start(event.start_position, &chat.look.widgets)

@@ -22,6 +22,8 @@ mod history;
 #[cfg(any(test, target_os = "android"))]
 mod catalog;
 #[cfg(any(test, target_os = "android"))]
+mod demo_picker;
+#[cfg(any(test, target_os = "android"))]
 mod watch;
 #[cfg(any(test, target_os = "android"))]
 mod completion;

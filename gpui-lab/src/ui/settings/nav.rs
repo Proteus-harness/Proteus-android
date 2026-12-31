@@ -2,25 +2,28 @@
 //! declarations in client.rs. Only Android's paired device has a disconnect action.
 use crate::layout::Widget;
 use crate::slider::Control;
+use crate::wire::PickerCatalog;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
     Chat,
     Appearance,
     Widgets,
+    Providers,
     Connection,
 }
 
 impl Tab {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Chat,
         Self::Appearance,
         Self::Widgets,
+        Self::Providers,
         Self::Connection,
     ];
 
     pub(crate) fn available(paired: bool) -> &'static [Self] {
-        if paired { &Self::ALL } else { &Self::ALL[..3] }
+        if paired { &Self::ALL } else { &Self::ALL[..Self::Connection as usize] }
     }
 
     pub(crate) fn icon(self) -> &'static str {
@@ -28,6 +31,7 @@ impl Tab {
             Self::Chat => "message-square",
             Self::Appearance => "palette",
             Self::Widgets => "blocks",
+            Self::Providers => "cpu",
             Self::Connection => "smartphone",
         }
     }
@@ -37,6 +41,7 @@ impl Tab {
             Self::Chat => "Чат",
             Self::Appearance => "Внешний вид",
             Self::Widgets => "Виджеты",
+            Self::Providers => "Провайдеры",
             Self::Connection => "Подключение",
         }
     }
@@ -51,6 +56,7 @@ pub(crate) enum Page {
     // Retain the last selector for its inert closing frame. Back dismisses
     // the menu first; changing selector doesn't start a new detail visit.
     Widget(Widget, Option<usize>),
+    ProviderModel,
 }
 
 impl Page {
@@ -60,6 +66,7 @@ impl Page {
             Self::Tab(tab) => Some(tab),
             Self::Theme => Some(Tab::Appearance),
             Self::Widget(..) => Some(Tab::Widgets),
+            Self::ProviderModel => Some(Tab::Providers),
         }
     }
 
@@ -67,7 +74,7 @@ impl Page {
         match self {
             Self::Index => None,
             Self::Tab(_) => Some(Self::Index),
-            Self::Theme | Self::Widget(..) => self.tab().map(Self::Tab),
+            Self::Theme | Self::Widget(..) | Self::ProviderModel => self.tab().map(Self::Tab),
         }
     }
 
@@ -89,12 +96,37 @@ impl Page {
     }
 }
 
+/// Names double as page anchors. A model ID is only unique inside its provider;
+/// neither a refresh nor a move may retarget the open editor to a neighbour.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct PickerNav {
+    pub(crate) provider: Option<String>,
+    pub(crate) expanded: bool,
+    pub(crate) model: Option<String>,
+    pub(crate) effort_page: usize,
+}
+
+impl PickerNav {
+    pub(crate) fn locate(&self, catalog: &PickerCatalog) -> (Option<usize>, Option<usize>) {
+        let provider = self.provider.as_ref().and_then(|name| {
+            catalog.providers.iter().position(|p| p.name == *name)
+        });
+        let model = provider.and_then(|p| {
+            let id = self.model.as_ref()?;
+            catalog.providers[p].models.iter().position(|m| m.id == *id)
+        });
+        (provider, model)
+    }
+}
+
 /// Scroll handles live for one settings visit. The index is also the live
 /// sidebar on wide screens, so it never shares an offset with the page.
 #[derive(Default)]
 pub(crate) struct Navigation<S> {
     pub(crate) page: Page,
     pub(crate) index: S,
+    pub(crate) picker: PickerNav,
+    pub(crate) from_widget: bool,
     tabs: [S; Tab::ALL.len()],
     detail: S,
 }
@@ -119,18 +151,29 @@ impl<S: Default> Navigation<S> {
         if self.page == page || !page.available(paired) {
             return false;
         }
-        if let Page::Theme | Page::Widget(..) = page {
+        if let Page::Theme | Page::Widget(..) | Page::ProviderModel = page {
             self.detail = S::default();
+        }
+        if page.tab() != Some(Tab::Providers) {
+            self.from_widget = false;
         }
         self.page = page;
         true
+    }
+
+    pub(crate) fn parent(&self) -> Option<Page> {
+        if self.from_widget && self.page == Page::Tab(Tab::Providers) {
+            Some(Page::Tab(Tab::Widgets))
+        } else {
+            self.page.parent()
+        }
     }
 
     pub(crate) fn scroll(&self) -> &S {
         match self.page {
             Page::Index => &self.index,
             Page::Tab(tab) => &self.tabs[tab as usize],
-            Page::Theme | Page::Widget(..) => &self.detail,
+            Page::Theme | Page::Widget(..) | Page::ProviderModel => &self.detail,
         }
     }
 }
@@ -141,6 +184,23 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn model_shortcut_returns_to_the_widgets_tab_only_in_that_visit() {
+        let mut nav = Navigation::<()>::default();
+        let models = Page::Tab(Tab::Providers);
+        let widgets = Page::Tab(Tab::Widgets);
+        assert!(nav.select(widgets, false));
+        nav.from_widget = true;
+        assert!(nav.select(models, false));
+        assert!(nav.select(Page::ProviderModel, false));
+        assert_eq!(nav.parent(), Some(models));
+        assert!(nav.select(models, false));
+        assert_eq!(nav.parent(), Some(widgets));
+        assert!(nav.select(widgets, false));
+        assert!(nav.select(models, false));
+        assert_eq!(nav.parent(), Some(Page::Index));
+    }
+
+    #[test]
     fn desktop_client_order_then_mobile_sections() {
         let titles = |paired| {
             Tab::available(paired)
@@ -148,14 +208,14 @@ mod tests {
                 .map(|tab| tab.title())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(titles(false), ["Чат", "Внешний вид", "Виджеты"]);
+        assert_eq!(titles(false), ["Чат", "Внешний вид", "Виджеты", "Провайдеры"]);
         assert_eq!(
             titles(true),
-            ["Чат", "Внешний вид", "Виджеты", "Подключение"]
+            ["Чат", "Внешний вид", "Виджеты", "Провайдеры", "Подключение"]
         );
         assert_eq!(
             Tab::ALL.map(Tab::icon),
-            ["message-square", "palette", "blocks", "smartphone"]
+            ["message-square", "palette", "blocks", "cpu", "smartphone"]
         );
         let mut nav = Navigation::<()>::default();
         assert_eq!(nav.page, Page::Index);
@@ -174,6 +234,7 @@ mod tests {
         for (tab, detail) in [
             (Tab::Widgets, Page::Widget(Widget::Context, Some(1))),
             (Tab::Appearance, Page::Theme),
+            (Tab::Providers, Page::ProviderModel),
         ] {
             assert!(nav.select(Page::Tab(tab), false));
             nav.scroll().set(40);
@@ -220,7 +281,7 @@ mod tests {
         nav.index.set(12);
         nav.open(true, true);
         assert_eq!(nav.page, Page::Tab(Tab::Connection));
-        assert_eq!(nav.scroll().get(), 4);
+        assert_eq!(nav.scroll().get(), 5);
         nav.sync_pairing(false);
         assert_eq!(nav.page, Page::Index);
         assert_eq!(nav.scroll().get(), 12);
@@ -236,6 +297,26 @@ mod tests {
         nav.open(true, false);
         assert_eq!(nav.page, Page::default());
         assert!(!nav.select(Page::Tab(Tab::Connection), false));
+    }
+
+    #[test]
+    fn model_follows_both_names_after_moves_and_never_falls_back_to_a_neighbour() {
+        let mut catalog = crate::demo_picker::catalog();
+        let mut nav = Navigation::<()>::default();
+        let group = &catalog.providers[0];
+        // The demo deliberately has the same model ID in two groups.
+        assert_eq!(group.models[0].id, catalog.providers[1].models[0].id);
+        nav.picker.provider = Some(group.name.clone());
+        nav.picker.model = Some(group.models[0].id.clone());
+        catalog.providers.swap(0, 1);
+        catalog.providers[1].models.swap(0, 1);
+        assert_eq!(nav.picker.locate(&catalog), (Some(1), Some(1)));
+        catalog.providers[1].models.remove(1);
+        assert_eq!(nav.picker.locate(&catalog), (Some(1), None));
+        catalog.providers.pop();
+        assert_eq!(nav.picker.locate(&catalog), (None, None));
+        nav.open(false, false);
+        assert_eq!(nav.picker.locate(&crate::demo_picker::catalog()), (None, None));
     }
 
     #[test]

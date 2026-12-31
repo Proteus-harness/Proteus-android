@@ -236,6 +236,8 @@ impl Chat {
     fn observe_disconnect(
         &mut self, link: &Arc<Link>, w: &mut Window, cx: &mut Context<Self>,
     ) -> std::result::Result<(), Failure> {
+        self.providers = None;
+        self.picker_supported = false;
         self.visit += 1;
         let owner = self.visit;
         let os = self.os.clone();
@@ -375,6 +377,8 @@ impl Chat {
         }
         self.child = None;
         self.watch = None;
+        self.providers = None;
+        self.picker_supported = false;
         self.visit += 1;
         if self.submissions.interrupted(&mut self.editor, &mut self.attachment) {
             self.unconfirmed = true;
@@ -458,6 +462,8 @@ impl Chat {
         self.notice = None;
         self.active = Some(id.clone());
         self.ready = false;
+        self.providers = None;
+        self.picker_supported = false;
         self.visit += 1;
         self.os.desktop_watching(self.visit);
         if !resume {
@@ -689,6 +695,8 @@ impl Chat {
         };
         let request = match (refresh, self.panel) {
             (CatalogRefresh::Sessions, Some(Panel::Sessions)) => Query::List,
+            (CatalogRefresh::Providers, Some(Panel::Appearance))
+                if self.providers_open() && self.picker_supported && !self.demo && self.active.is_some() => Query::Providers,
             (CatalogRefresh::Models, Some(Panel::Models | Panel::ModelList))
                 if !self.demo && self.active.is_some() => Query::Options,
             _ => {
@@ -796,7 +804,7 @@ impl Chat {
         let Some(link) = self.link.clone() else {
             return;
         };
-        if self.pending || !self.ready {
+        if self.pending || !self.ready || self.model_blocked() {
             return;
         }
         if !self.demo && self.document.is_none() && self.watch.is_some() {
@@ -930,8 +938,22 @@ impl Chat {
                             chat.folders = Some(page);
                         }
                     }
-                    Ok(Reply::Options { settings, .. }) => {
+                    Ok(Reply::Providers { catalog, settings, blocked, .. }) => {
+                        chat.blocked = blocked;
                         chat.thread.options(settings);
+                        chat.picker_supported = true;
+                        if chat.providers_open() {
+                            chat.providers = Some(catalog);
+                            chat.queued_catalog = None;
+                        }
+                    }
+                    Ok(Reply::Options { settings, blocked, picker_supported, .. }) => {
+                        chat.blocked = blocked;
+                        chat.picker_supported = picker_supported;
+                        chat.thread.options(settings);
+                        if picker_supported && chat.providers_open() {
+                            chat.queued_catalog = Some(CatalogRefresh::Providers);
+                        }
                         // A successful read or setting write has already
                         // supplied this chat's catalog. Do not fetch it twice.
                         if chat.queued_catalog == Some(CatalogRefresh::Models) {
@@ -1010,6 +1032,9 @@ impl Chat {
                             }
                         }
                         let sending = matches!(q, Query::Do(Action::Send(..)));
+                        let stale_picker = e == Failure::Stale && matches!(q, Query::Do(
+                            Action::Send(..) | Action::Set(..) | Action::SetPicker(..) | Action::Queue(_,wire::QueueOp::Resend)
+                        ));
                         let tool_detail = matches!(q, Query::Detail(..));
                         // The request is finished. Release its text handle
                         // before recovering the draft, so it can move back.
@@ -1022,6 +1047,16 @@ impl Chat {
                         if matches!(e, Failure::Link | Failure::Denied) {
                             chat.lost(e, w, cx);
                             return;
+                        }
+                        if stale_picker {
+                            // A window or its picker changed between rendering and
+                            // the tap. Retire the old indices and never replay a write.
+                            chat.thread.deferred = None;
+                            if chat.providers_open() {
+                                chat.load_providers(w, cx);
+                            } else {
+                                chat.query(Query::Options, w, cx);
+                            }
                         }
                         if let Some(cursor) = history {
                             chat.pager.failed = Some(cursor);

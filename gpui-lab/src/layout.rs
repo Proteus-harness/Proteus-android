@@ -70,7 +70,9 @@ impl Default for Layout {
             .map(|widget| Placement {
                 widget,
                 lane: Lane::Dock,
-                end: matches!(widget, Widget::Speed | Widget::Context | Widget::Quota),
+                // Like Desktop, quota belongs next to the model and usage.
+                // Existing placements are loaded as saved, never relocated.
+                end: matches!(widget, Widget::Speed | Widget::Context),
                 visible: true,
                 pinned: false,
             }),
@@ -136,7 +138,8 @@ impl Layout {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BarMetrics {
     pub badge: f32,
-    pub badge_slot: f32,
+    // Only the vertical hit area grows. Horizontal padding belongs to WidgetBar.
+    pub badge_slot_height: f32,
     pub button: f32,
     pub button_width: f32,
     pub button_height: f32,
@@ -144,18 +147,59 @@ pub(crate) struct BarMetrics {
 }
 
 impl BarMetrics {
+    // Faces scale with the widget preference, their shared outside edges don't.
+    pub const SLOT_SCALE: f32 = 1.;
+
     pub fn new(rows: crate::appearance::Rows, scale: f32) -> Self {
         use crate::control_metrics as m;
         let badge = m::COMPACT_ROW_HEIGHT * scale;
         let button = m::FACE_HEIGHT * scale;
         Self {
             badge,
-            badge_slot: rows.picker.max(badge),
+            badge_slot_height: rows.picker.max(badge),
             button,
             // Keep the existing compact Attach/Stop/Send targets even at 80%.
             button_width: rows.picker.max(30.).max(button),
             button_height: rows.picker.max(36.).max(button),
             icon: 14. * scale,
+        }
+    }
+}
+
+/// Only offer a parent page if it has something besides the model link.
+/// `model` is the catalog supplied by the session, in its original order.
+#[derive(Clone, Copy)]
+pub(crate) struct ModelMenu<'a> {
+    pub model: Option<&'a crate::wire::Setting>,
+    pub effort: Option<&'a crate::wire::Setting>,
+    pub queued: Option<&'a str>,
+}
+
+impl<'a> ModelMenu<'a> {
+    pub const WIDTH: f32 = 332.;
+    pub const PAD: f32 = 6.;
+    pub const VISIBLE: usize = 8;
+
+    pub fn new(settings: &'a [crate::wire::Setting], queued: Option<&'a str>, blocked: bool) -> Self {
+        let model = settings.iter().find(|f| f.id == "model" && !f.options.is_empty());
+        // The levels belong to the applied model, not its pending replacement.
+        let effort = if blocked || queued == Some("model") {
+            None
+        } else {
+            settings.iter().find(|f| f.id == "reasoning_effort" && f.options.len() > 1)
+        };
+        Self { model, effort, queued: if blocked { None } else { queued } }
+    }
+
+    pub fn summary(self) -> bool {
+        self.effort.is_some() || self.queued.is_some()
+    }
+
+    pub fn empty_label(self) -> &'static str {
+        if self.model.is_some() {
+            "Подходящих моделей нет"
+        } else {
+            "Нет доступных моделей. Откройте Настройки → Провайдеры."
         }
     }
 }
@@ -168,19 +212,59 @@ mod tests {
         let mut look = crate::appearance::Appearance::default();
         let compact = BarMetrics::new(look.rows(), look.scale);
         assert_eq!(compact, BarMetrics {
-            badge: 28., badge_slot: 28., button: 24., button_width: 30.,
+            badge: 28., badge_slot_height: 28., button: 24., button_width: 30.,
             button_height: 36., icon: 14.,
         });
         look.text_size = 22;
         assert_eq!(BarMetrics::new(look.rows(), look.scale), compact);
         let small = BarMetrics::new(look.rows(), 0.8);
-        assert_eq!((small.badge_slot, small.button_width, small.button_height), (28., 30., 36.));
+        assert_eq!((small.badge_slot_height, small.button_width, small.button_height), (28., 30., 36.));
         let zoomed = BarMetrics::new(look.rows(), 1.25);
-        assert_eq!((zoomed.badge_slot, zoomed.button, zoomed.icon), (35., 30., 17.5));
+        assert_eq!((zoomed.badge_slot_height, zoomed.button, zoomed.icon), (35., 30., 17.5));
         look.large_rows = true;
         assert_eq!(BarMetrics::new(look.rows(), 1.25), BarMetrics {
-            badge_slot: 44., button_width: 44., button_height: 44., ..zoomed
+            badge_slot_height: 44., button_width: 44., button_height: 44., ..zoomed
         });
+    }
+
+    #[test]
+    fn badge_spacing_is_independent_of_the_vertical_target_and_face_scale() {
+        use crate::control_metrics::WidgetBar;
+        let mut look = crate::appearance::Appearance::default();
+        for large in [false, true] {
+            look.large_rows = large;
+            for scale in [0.8, 1., 1.25] {
+                let bar = BarMetrics::new(look.rows(), scale);
+                assert!(bar.badge_slot_height >= bar.badge);
+                for (kind, gap) in [(WidgetBar::Header, 2.), (WidgetBar::Composer, 4.)] {
+                    let inset = kind.inset() * BarMetrics::SLOT_SCALE;
+                    assert_eq!(inset * 2., gap);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn model_picker_has_a_parent_only_for_an_adjustable_or_queued_setting() {
+        let mut fields: Vec<crate::wire::Setting> =
+            serde_json::from_str(include_str!("preview-options.json")).unwrap();
+        let normal = ModelMenu::new(&fields, None, false);
+        assert!(normal.summary() && normal.effort.is_some());
+        let pending = ModelMenu::new(&fields, Some("model"), false);
+        assert!(pending.summary() && pending.effort.is_none());
+        let blocked = ModelMenu::new(&fields, Some("reasoning_effort"), true);
+        assert!(!blocked.summary() && blocked.model.is_some());
+        fields[1].options.truncate(1);
+        assert!(!ModelMenu::new(&fields, None, false).summary());
+        assert!(ModelMenu::new(&fields, Some("reasoning_effort"), false).summary());
+        let direct = ModelMenu::new(&fields[..1], None, false);
+        assert!(!direct.summary());
+        assert_eq!(direct.empty_label(), "Подходящих моделей нет");
+        fields[0].options.clear();
+        let empty = ModelMenu::new(&fields, None, true);
+        assert!(empty.model.is_none() && !empty.summary());
+        assert!(empty.empty_label().contains("Провайдеры"));
+        assert_eq!(empty.empty_label(), ModelMenu::new(&[], None, false).empty_label());
     }
 
     #[test]
@@ -197,7 +281,8 @@ mod tests {
     #[test]
     fn releasing_at_the_same_lane_position_keeps_the_serialized_layout() {
         let mut layout = Layout::default();
-        layout.place(Usage, Dock, false, None);
+        layout.place(Usage, Dock, false, Some(Quota));
+        layout.place(Quota, Dock, false, None);
         assert_eq!(layout, Layout::default());
 
         layout.place(Model, Dock, false, Some(Usage));

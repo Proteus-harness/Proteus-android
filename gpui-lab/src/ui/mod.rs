@@ -9,6 +9,7 @@ mod feedback;
 mod link;
 pub(crate) mod motion;
 mod panels;
+mod providers;
 mod settings;
 mod transcript;
 mod widgets;
@@ -56,6 +57,7 @@ fn composer_overlay(panel: Option<Panel>) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CatalogRefresh {
     Sessions,
+    Providers,
     Models,
 }
 
@@ -105,6 +107,9 @@ pub struct Chat {
     session_viewport: UniformListScrollHandle,
     sessions_scroll: ScrollHandle,
     model_viewport: std::cell::RefCell<widgets::ModelViewport>,
+    providers: Option<wire::PickerCatalog>,
+    picker_supported: bool,
+    blocked: bool,
     folders_supported: bool,
     folders: Option<wire::Folders>,
     folder_revision: u64,
@@ -233,6 +238,9 @@ impl Chat {
             session_viewport,
             sessions_scroll,
             model_viewport: Default::default(),
+            providers: None,
+            picker_supported: false,
+            blocked: false,
             folders_supported: false,
             folders: None,
             folder_revision: 0,
@@ -359,6 +367,9 @@ impl Chat {
             // even if another New sheet opens without a folder request.
             self.folder_revision = self.folder_revision.wrapping_add(1);
         }
+        if !self.demo {
+            self.providers = None;
+        }
         self.panel = None;
         self.context_cell = None;
         self.folders = None;
@@ -439,14 +450,29 @@ impl Chat {
     fn catalog_header(&self, panel: Panel, title: &'static str, w: &Window, cx: &Context<Self>) -> Div {
         let visit = self.visit;
         let sessions = panel == Panel::Sessions;
-        let header = row().flex_1().min_w_0();
+        let event = self.widget_event();
+        let header = row().flex_1().min_w_0().when(!sessions, |d| d.gap_1());
         if self.show_search && self.panel == Some(panel) {
             return header.child(div().flex_1().min_w_0().rounded(self.corners() * 0.5)
-                .bg(rgb(theme().input)).child(self.field(w, cx)));
+                .bg(rgb(theme().input)).child(self.field(w, cx)))
+                .when(!sessions && !self.search.text.is_empty(), |d| d.child(
+                    self.sheet_control(button("clear-model-search", "Очистить поиск"))
+                        .child(icon("x", 14., theme().quiet))
+                        .on_click(cx.listener(move |chat, _, w, cx| {
+                            if chat.owns_widget(event, panel) && chat.show_search {
+                                // Keep search focused but retire its old IME mirror.
+                                chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
+                                chat.search = Draft::default();
+                                chat.changed(w, cx);
+                            }
+                        })),
+                ));
         }
         header
-            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD)
-                .when(sessions, |d| d.text_size(px(18.))).child(title))
+            .child(div().flex_1().min_w_0().truncate()
+                .when(sessions, |d| d.text_size(px(18.)).font_weight(FontWeight::SEMIBOLD))
+                .when(!sessions, |d| d.px_2().text_size(px(14.)).text_color(rgb(theme().quiet)))
+                .child(title))
             .when(sessions, |d| d.child(
                 self.sheet_control(button("new-session", "Новый чат"))
                     .child(icon("plus", 18., theme().ink))
@@ -459,7 +485,9 @@ impl Chat {
             .child(self.sheet_control(button("filter", if sessions { "Поиск чатов" } else { "Поиск модели" }))
                 .child(icon("search", if sessions { 18. } else { 16. }, theme().quiet))
                 .on_click(cx.listener(move |chat, _, w, cx| {
-                    if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search {
+                    if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search
+                        && (sessions || chat.owns_widget(event, panel))
+                    {
                         // Search takes over the IME, not the draft's marked range.
                         chat.input_mut().marked = None;
                         chat.show_search = true;
@@ -486,7 +514,7 @@ impl Chat {
             .h(px(44.))
             .flex_none()
             .px(px(4.))
-            .gap(px(3.))
+            .gap(px(2.))
             .bg(rgb(theme().rail));
         if self.selected.is_some() {
             return header
@@ -559,7 +587,8 @@ impl Chat {
         let heading = row()
             .id("tail")
             .flex_1()
-            .min_w_0()
+            // Two scrollable strips must leave a tappable title between them.
+            .min_w(px(36.))
             .h_full()
             .gap(px(6.))
             .child(
@@ -646,9 +675,9 @@ impl Chat {
         self.replace(state, true, w, cx);
         // The built-in, explicitly offline preview uses the same picker, not
         // a label that looks tappable but never opens.
-        self.thread.options(
-            serde_json::from_str(include_str!("../preview-options.json")).expect("sample settings"),
-        );
+        self.picker_supported = true;
+        self.providers = Some(crate::demo_picker::catalog());
+        self.refresh_demo_picker();
     }
 }
 impl Render for Chat {
@@ -822,7 +851,7 @@ impl Chat {
             return;
         }
         if self.panel == Some(Panel::Appearance)
-            && let Some(parent) = self.settings_nav.page.parent()
+            && let Some(parent) = self.settings_nav.parent()
         {
             self.settings_page(parent, cx);
             return;
@@ -836,9 +865,11 @@ impl Chat {
         }
         if self.panel == Some(Panel::ModelList) {
             if self.show_search {
-                self.open(Panel::ModelList, w, cx);
+                self.open_model_page(Panel::ModelList, w, cx);
+            } else if self.model_home() == Panel::Models {
+                self.open_model_page(Panel::Models, w, cx);
             } else {
-                self.open(Panel::Models, w, cx);
+                self.dismiss_popup(w, cx);
             }
             return;
         }

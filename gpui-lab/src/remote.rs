@@ -196,6 +196,16 @@ pub enum Reply {
     Options {
         chat: String,
         settings: Vec<Setting>,
+        #[serde(default)]
+        blocked: bool,
+        #[serde(default)]
+        picker_supported: bool,
+    },
+    Providers {
+        chat: String,
+        catalog: PickerCatalog,
+        settings: Vec<Setting>,
+        blocked: bool,
     },
     ToolDetail {
         chat: String,
@@ -302,6 +312,21 @@ fn validate_reply(frame: Reply) -> Result<Reply> {
         Reply::Error { code } => return Err(Failure::from_remote_code(code)),
         Reply::Chats { chats, .. } if !chats.iter().all(|c| valid(&c.id)) => return Err(Protocol),
         Reply::Created { chat } if !valid(chat) => return Err(Protocol),
+        Reply::Providers { chat, catalog, .. } => {
+            if !valid(chat) || !valid_picker_revision(&catalog.revision) {
+                return Err(Protocol);
+            }
+            let label = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
+            let mut names = std::collections::HashSet::new();
+            for group in &catalog.providers {
+                if !label(&group.name) || !names.insert(&group.name) { return Err(Protocol); }
+                let mut ids = std::collections::HashSet::new();
+                for model in &group.models {
+                    if !label(&model.id) || !ids.insert(&model.id)
+                        || model.efforts.iter().any(|e| !label(&e.name)) { return Err(Protocol); }
+                }
+            }
+        }
         Reply::State(s)
             if !valid(&s.chat)
                 || !valid_rows(&s.messages)
@@ -395,6 +420,7 @@ pub enum Action {
     Approve(String, bool),
     Answer(String, BTreeMap<String, Vec<String>>),
     Set(String, String),
+    SetPicker(PickerEdit),
     New(Option<Uuid>),
     Forget,
 }
@@ -402,6 +428,7 @@ pub enum Query {
     List,
     Folders(Option<Uuid>),
     Options,
+    Providers,
     History(HistoryCursor),
     Child(Uuid, Uuid, Option<usize>),
     Detail(Uuid, String),
@@ -423,6 +450,14 @@ enum QueryHeader<'a> {
     },
     Options {
         chat: &'a str,
+    },
+    Providers {
+        chat: &'a str,
+    },
+    SetPicker {
+        chat: &'a str,
+        edit: &'a PickerEdit,
+        id: Uuid,
     },
     History {
         chat: &'a str,
@@ -552,6 +587,11 @@ impl Query {
             Self::List => QueryHeader::List,
             Self::Folders(parent) => QueryHeader::Folders { parent: *parent },
             Self::Options => QueryHeader::Options { chat },
+            Self::Providers => QueryHeader::Providers { chat },
+            Self::Do(SetPicker(edit)) => {
+                if !edit.valid() { return Err(Failure::Rejected); }
+                QueryHeader::SetPicker { chat, edit, id: Uuid::new_v4() }
+            }
             Self::History(cursor) => QueryHeader::History { chat, cursor },
             Self::Child(watch, id, before) => QueryHeader::Child {
                 chat,
@@ -617,6 +657,9 @@ impl Query {
             (Self::List, Reply::Chats { .. }) => true,
             (Self::Folders(parent), Reply::Folders(f)) => {
                 f.current.as_ref().map(|f| f.id) == *parent
+            }
+            (Self::Providers | Self::Do(Action::SetPicker(_)), r) => {
+                matches!(r, Reply::Providers { chat: id, .. } if id == chat)
             }
             (Self::Options, Reply::Options { chat: id, .. }) => chat == id,
             (Self::Do(Action::Set(..)), r) => matches!(r,Reply::Options{chat:id,..} if id==chat),
@@ -985,6 +1028,10 @@ struct DirectOptionsReply {
     _kind: OptionsReplyKind,
     chat: String,
     settings: Vec<DirectSetting>,
+    #[serde(default)]
+    blocked: bool,
+    #[serde(default)]
+    picker_supported: bool,
     #[serde(flatten)]
     _extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -1037,7 +1084,7 @@ fn parse_options_rpc(bytes: &[u8]) -> Result<Reply> {
     // slots at once. Keep its exact final capacities in the direct path.
     const MAX_DIRECT_OPTION_ROWS: usize = 8192;
     if bytes.len() <= MAX_DIRECT_OPTIONS_BODY
-        && let Ok(DirectOptionsReply { chat, settings, .. }) = serde_json::from_slice(bytes)
+        && let Ok(DirectOptionsReply { chat, settings, blocked, picker_supported, .. }) = serde_json::from_slice(bytes)
         && settings.len() <= MAX_DIRECT_OPTION_ROWS
         && settings.iter().all(|setting| setting.options.len() <= MAX_DIRECT_OPTION_ROWS)
     {
@@ -1048,7 +1095,7 @@ fn parse_options_rpc(bytes: &[u8]) -> Result<Reply> {
             options: s.options,
         }).collect();
         settings.shrink_to_fit();
-        return validate_reply(Reply::Options { chat, settings });
+        return validate_reply(Reply::Options { chat, settings, blocked, picker_supported });
     }
     parse(bytes)
 }
@@ -1067,12 +1114,12 @@ fn direct_model_options_keeps_original_choice_order_bytes_and_capacities() {
         value: choices[4].value.clone(), options: choices,
     }];
     let mut bytes = serde_json::to_vec(&serde_json::json!({
-        "type": "options", "chat": "current", "settings": settings,
+        "type": "options", "chat": "current", "settings": settings, "blocked":true, "picker_supported":true,
     })).unwrap();
     bytes.push(b'\n');
     assert!(bytes.len() > MIN_DIRECT_CATALOG_BODY);
     let Reply::Options { settings: old, .. } = parse_rpc(&bytes).unwrap() else { panic!() };
-    let Reply::Options { settings: new, .. } = Query::Options.decode("current", &bytes).unwrap() else { panic!() };
+    let Reply::Options { settings: new, blocked:true, picker_supported:true, .. } = Query::Options.decode("current", &bytes).unwrap() else { panic!() };
     assert_eq!(serde_json::to_vec(&old).unwrap(), serde_json::to_vec(&new).unwrap());
     assert_eq!(old.capacity(), new.capacity());
     assert_eq!(old[0].options.capacity(), new[0].options.capacity());

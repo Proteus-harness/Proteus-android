@@ -32,22 +32,26 @@ impl Chat {
                 )
                 .when(compact, |d| d.gap_2()),
             );
-            let caption = caption.id(("widget-settings", widget as usize)).when(
-                widget != Widget::Model,
-                |d| {
-                    d.role(Role::Button)
-                        .aria_label(title)
-                        .aria_description(placement.location())
-                        .rounded(self.control_radius())
-                        .active(|d| d.bg(rgb(theme().hover)))
-                        .child(icon("chevron-right", metrics::CARET, theme().dim))
-                        .on_click(cx.listener(move |chat, _, _, cx| {
-                            if chat.settings_idle(Page::Tab(Tab::Widgets)) {
-                                chat.settings_page(Page::Widget(widget, None), cx);
-                            }
-                        }))
-                },
-            );
+            let caption = caption
+                .id(("widget-settings", widget as usize))
+                .role(Role::Button)
+                .aria_label(title)
+                .aria_description(placement.location())
+                .rounded(self.control_radius())
+                .active(|d| d.bg(rgb(theme().hover)))
+                .child(icon("chevron-right", metrics::CARET, theme().dim))
+                .on_click(cx.listener(move |chat, _, w, cx| {
+                    if !chat.settings_idle(Page::Tab(Tab::Widgets)) {
+                        return;
+                    }
+                    if widget == Widget::Model {
+                        chat.settings_nav.from_widget = true;
+                        chat.settings_page(Page::Tab(Tab::Providers), cx);
+                        chat.load_providers(w, cx);
+                    } else {
+                        chat.settings_page(Page::Widget(widget, None), cx);
+                    }
+                }));
             let pin = self
                 .setting_icon(
                     ("pin-widget", widget as usize),
