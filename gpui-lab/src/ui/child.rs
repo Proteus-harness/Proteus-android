@@ -371,8 +371,7 @@ impl Chat {
         } else {
             self.header_bar()
                 .child(
-                    self.header_button("back-child", "Назад")
-                        .child(icon("chevron-left", 19., theme().ink))
+                    self.header_icon("back-child", "Назад", "chevron-left", theme().ink)
                         .on_click(cx.listener(|chat, _, w, cx| chat.close_document(w, cx))),
                 )
                 .child(
@@ -384,8 +383,7 @@ impl Chat {
                         .child(transcript::activity_title(doc.handle.title.clone().into(), doc.active)),
                 )
                 .when(doc.retry, |d| d.child(
-                    self.header_button("reload-child", "Повторить загрузку")
-                        .child(icon("rotate-cw", 17., theme().dim))
+                    self.header_icon("reload-child", "Повторить загрузку", "rotate-cw", theme().dim)
                         .on_click(cx.listener(|chat, _, w, cx| chat.read_document(None, w, cx))),
                 ))
                 .into_any_element()

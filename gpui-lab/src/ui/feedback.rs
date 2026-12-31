@@ -72,8 +72,7 @@ impl Chat {
         .occlude()
         .child(div().flex_1().min_w_0().whitespace_normal().child(text))
         .child(
-            self.sheet_control(button("close-action", "Закрыть"))
-                .child(icon("x", 15., theme().dim))
+            self.icon_target("close-action", "Закрыть", "x", theme().dim)
                 .on_click(cx.listener(move |chat, _, _, cx| {
                     if chat.receipts.serial == serial {
                         chat.receipts.clear();
@@ -101,8 +100,7 @@ impl Chat {
         let text = self.notice?;
         Some(
             Self::status_line(text).child(
-                self.sheet_control(button("dismiss-status", "Закрыть"))
-                    .child(icon("x", 15., theme().dim))
+                self.icon_target("dismiss-status", "Закрыть", "x", theme().dim)
                     .on_click(cx.listener(move |chat, _, _, cx| {
                         if chat.notice == Some(text) {
                             chat.notice = None;
@@ -116,8 +114,7 @@ impl Chat {
     pub(super) fn delivery_status(&self, cx: &Context<Self>) -> Div {
         let visit = self.visit;
         Self::status_line("Нет подтверждения. Сверьте переписку перед повтором.").child(
-            self.button("ack-delivery", "Проверено, закрыть")
-                .child(icon("x", 16., theme().dim))
+            self.icon_target("ack-delivery", "Проверено, закрыть", "x", theme().dim).size(px(44.))
                 .on_click(cx.listener(move |chat, _, _, cx| {
                     if chat.visit == visit {
                         chat.unconfirmed = false;

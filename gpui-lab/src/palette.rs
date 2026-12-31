@@ -28,6 +28,15 @@ pub(crate) struct Palette {
     pub edge: u32,
     pub primary: u32,
     pub on_primary: u32,
+    pub send: u32,
+    pub send_ink: u32,
+    pub send_pressed: u32,
+    pub send_disabled: u32,
+    pub send_disabled_ink: u32,
+    pub stop: u32,
+    pub stop_ink: u32,
+    pub stop_pressed: u32,
+    pub attach_pressed: u32,
     pub success: u32,
     pub danger: u32,
     pub warning: u32,
@@ -63,6 +72,8 @@ fn phone_uses_resolved_desktop_colors_and_stable_names() {
     assert_eq!((slate.dim, slate.ink), (0x929bad, 0xe9eef6));
     assert!(!find("Proteus Light").dark);
     for t in THEMES {
+        assert_ne!(t.send, t.send_ink, "{}", t.name);
+        assert_ne!(t.stop, t.stop_ink, "{}", t.name);
         assert_ne!(t.ink, t.bg, "{}", t.name);
         assert_ne!(t.ink, t.dim, "{}", t.name);
         assert_eq!(find(t.name).name, t.name);
