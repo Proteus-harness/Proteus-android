@@ -19,7 +19,7 @@ fn swatch(colors: &Palette) -> Div {
 
 impl Chat {
     pub(super) fn theme_link(&self, cx: &Context<Self>) -> Stateful<Div> {
-        form_line(self.form_height().max(px(40.)))
+        form_line(self.form_height())
             .id("choose-theme")
             .role(Role::Button)
             .aria_label("Цветовая тема")
@@ -59,7 +59,7 @@ impl Chat {
                 .enumerate()
             {
                 let current = colors.name == self.look.theme;
-                let line = form_line(self.form_height().max(px(44.)))
+                let line = form_line(self.form_height())
                     .id(colors.name)
                     .role(Role::Button)
                     .aria_label(colors.label)

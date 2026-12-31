@@ -240,6 +240,10 @@ rustup toolchain install 1.100.1 --profile minimal --component llvm-tools --targ
   Отрисовка Effort и данные палитры пока приходят из Desktop через
   `scripts/sync_desktop.py`. Проверка из корня: `python3 scripts/sync_desktop.py`.
 - Общие значки, размеры, анимации и поверхности — [Proteus-ui](../vendor/proteus-ui/).
+  У сообщений и поля ввода одна ширина `shared::chat_column`. Отступ до клавиатуры
+  задаёт `composer_frame` поверх системной области, до последней строки истории —
+  `spacing::INPUT_GAP`. Для сенсорных кнопок берите свободные поля вокруг значка,
+  не увеличивайте их шаг. Режим крупных строк отдельно задаёт минимум 44 dp.
   Для меню и виджетов используйте `shared::popup` и `motion::popup`, для раскрытия —
   `motion::preview`. Область касания, клавиатура и системная настройка движения
   остаются на стороне Android. Правьте оригинал в `Proteus-ui/kit`, не `vendor`.

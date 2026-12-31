@@ -150,6 +150,17 @@ impl BarMetrics {
     // Faces scale with the widget preference, their shared outside edges don't.
     pub const SLOT_SCALE: f32 = 1.;
 
+    /// Borrow space from the eight-pixel horizontal and four-pixel vertical
+    /// gaps instead of pushing the face away from the field. An explicit
+    /// large touch row stays large; neither target crosses a neighbour.
+    pub fn button_reach(self) -> (f32, f32) {
+        if self.button_width >= 44. { return (0., 0.); }
+        let width = self.button.max(crate::control_metrics::FACE_HEIGHT);
+        let x = ((self.button_width - width) / 2.).min(3.);
+        let y = ((self.button_height - self.badge_slot_height) / 2.).max(0.);
+        (x, y)
+    }
+
     pub fn new(rows: crate::appearance::Rows, scale: f32) -> Self {
         use crate::control_metrics as m;
         let badge = m::COMPACT_ROW_HEIGHT * scale;
@@ -229,6 +240,28 @@ mod tests {
         assert_eq!(BarMetrics::new(look.rows(), 1.25), BarMetrics {
             badge_slot_height: 44., button_width: 44., button_height: 44., ..zoomed
         });
+    }
+
+    #[test]
+    fn composer_hits_share_the_gaps_without_growing_the_control_row() {
+        let mut look = crate::appearance::Appearance::default();
+        let bar = BarMetrics::new(look.rows(), 1.);
+        let (x, y) = bar.button_reach();
+        assert_eq!(bar.button_width - x * 2., 24.);
+        assert_eq!(bar.button_height - y * 2., 28.);
+        for large in [false, true] {
+            look.large_rows = large;
+            for scale in [0.8, 1., 1.1, 1.25] {
+                let bar = BarMetrics::new(look.rows(), scale);
+                let (x, y) = bar.button_reach();
+                assert!(x >= 0. && x * 2. < 8. && (0.0..=4.0).contains(&y));
+                assert!(bar.button_width - x * 2. >= bar.button);
+                assert!(bar.button_height - y * 2. >= bar.button);
+                if large {
+                    assert_eq!(bar.button_height - y * 2., 44.);
+                }
+            }
+        }
     }
 
     #[test]

@@ -49,7 +49,7 @@ fn fit_popup_height(
     let bottom_floor = keyboard_inset + pad_bottom;
     let slack = extra - pad_top - pad_bottom;
     let (top, bottom) = if header {
-        let anchor_top = anchor.bottom().max(safe_top + px(40.)) + px(4.);
+        let anchor_top = anchor.bottom().max(safe_top + px(shared::BAR_HEIGHT)) + px(4.);
         (
             anchor_top.max(top_floor).min(top_floor + slack),
             bottom_floor,
@@ -220,7 +220,7 @@ impl Chat {
         let speed_fallback = self.popup_widget == Widget::Speed && turn.is_none_or(|t| t.tps.is_none());
         let live = !speed_fallback && self.thread.tail.live_usage.is_some();
         let turn = if speed_fallback { self.thread.last_turn() } else { turn };
-        let mut body = col().gap_2().p_1().child(
+        let mut body = col().gap_2().child(
             div().font_weight(FontWeight::SEMIBOLD)
                 .child(if live { "Последний запрос" } else { "Последний ответ" }),
         );
@@ -271,7 +271,7 @@ impl Chat {
         let map = panel == Panel::Metrics && self.popup_widget == Widget::Context;
         let quota = panel == Panel::Metrics && self.popup_widget == Widget::Quota;
         let preferred = if model { ModelMenu::WIDTH } else if map { 296. } else if quota { 360. } else { 282. };
-        let pad = if model { picker::popup_padding().to_pixels(w.rem_size()) } else { px(7.) };
+        let pad = picker::popup_padding().to_pixels(w.rem_size());
         let edges = (pad + px(1.)) * 2.; // Panel retains a transparent 1px border.
         let left_edge = (safe.left + px(8.)).min(size.width);
         let right_edge = (size.width - safe.right - px(8.)).max(left_edge);

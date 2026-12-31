@@ -78,7 +78,6 @@ impl Chat {
         shared::setting_title()
             .w_full()
             .h(px(self.look.rows().session - crate::control_metrics::COMPACT_ROW_GAP))
-            .text_size(px(15.))
             .rounded(self.control_radius())
     }
 
@@ -114,8 +113,7 @@ impl Chat {
                 self.session_face()
                     .px_2()
                     .text_color(rgb(ink))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(icon(if open { "folder-open" } else { "folder" }, 16., ink))
+                    .child(icon(if open { "folder-open" } else { "folder" }, 14., ink))
                     .child(div().flex_1().min_w_0().truncate().child(transcript::activity_title(name, busy)))
                     .when(!open, |d| d.child(small().flex_none().child(count.to_string()))),
             )
@@ -146,8 +144,8 @@ impl Chat {
         };
         let face = self
             .session_face()
-            .pl(px(28.))
-            .pr_1()
+            .pl_7()
+            .pr_2()
             .when(selected, |s| s.bg(rgb(theme().selected)))
             .child(div().flex_1().min_w_0().truncate().child(
                 transcript::activity_title(title.clone(), card.running),

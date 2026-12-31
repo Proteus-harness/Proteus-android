@@ -362,19 +362,16 @@ impl Chat {
         &self,
         jump: Option<Frame<()>>,
         bottom: Pixels,
+        w: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let doc = self.document.as_ref().unwrap();
         let header = if self.selected.is_some() {
             self.header(None, cx)
         } else {
-            row()
-                .h(px(44.))
-                .px_1()
-                .flex_none()
-                .gap_2()
+            self.header_bar()
                 .child(
-                    button("back-child", "Назад")
+                    self.header_button("back-child", "Назад")
                         .child(icon("chevron-left", 19., theme().ink))
                         .on_click(cx.listener(|chat, _, w, cx| chat.close_document(w, cx))),
                 )
@@ -387,7 +384,7 @@ impl Chat {
                         .child(transcript::activity_title(doc.handle.title.clone().into(), doc.active)),
                 )
                 .when(doc.retry, |d| d.child(
-                    button("reload-child", "Повторить загрузку")
+                    self.header_button("reload-child", "Повторить загрузку")
                         .child(icon("rotate-cw", 17., theme().dim))
                         .on_click(cx.listener(|chat, _, w, cx| chat.read_document(None, w, cx))),
                 ))
@@ -400,9 +397,8 @@ impl Chat {
                 .overflow_hidden()
                 .bg(rgb(theme().bg))
                 .rounded_t(self.corners())
-                .pb(bottom + px(8.))
-                .children(self.problem(cx))
-                .children(self.receipt(cx))
+                .pb(bottom)
+                .children(self.problem(cx).map(|status| shared::chat_status(w).child(status)))
                 .when(self.items.is_empty() && self.notice.is_none(), |d| {
                     d.child(small().p_4().child(if self.ready {
                         "Нет сообщений"
@@ -410,7 +406,7 @@ impl Chat {
                         "Загрузка…"
                     }))
                 })
-                .child(self.transcript(jump, cx)),
+                .child(self.transcript(jump, w, cx)),
         )
     }
 }

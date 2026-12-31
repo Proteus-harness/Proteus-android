@@ -748,7 +748,7 @@ impl Chat {
             }));
         section(Tab::Connection.title()).child(self.card()
             .child(background)
-            .child(small().child("Сохранять соединение с компьютером. Для этого нужно разрешить тихое уведомление Android."))
+            .child(small().px_4().pb_2().child("Сохранять соединение с компьютером. Для этого нужно разрешить тихое уведомление Android."))
             .child(cell(unpair, true)))
     }
 
@@ -774,7 +774,6 @@ impl Chat {
                 let item = self.line(("settings-nav", tab as usize), tab.title());
                 let target = shared::navigation_item(item, self.control_radius())
                     .aria_selected(selected)
-                    .when(!sidebar, |d| d.min_h(px(self.look.rows().session)))
                     .line_height(px(metrics::CAPTION_LINE))
                     .text_color(rgb(theme().ink))
                     .when(selected, |d| d.bg(rgb(theme().selected)))
@@ -806,20 +805,18 @@ impl Chat {
     }
 
     fn settings_header(&self, title: &'static str, cx: &Context<Self>) -> Div {
-        row()
-            .min_h(px(46.))
-            .pr_4()
-            .flex_none()
+        self.header_bar().pr_4()
             .child(
-                self.button("back", "Назад")
-                    .child(icon("chevron-left", 20., theme().quiet))
+                self.header_button("back", "Назад")
+                    .child(icon("chevron-left", 19., theme().quiet))
                     .on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx))),
             )
             .child(
                 div()
                     .min_w_0()
-                    .text_size(px(18.))
+                    .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
                     .child(title),
             )
     }

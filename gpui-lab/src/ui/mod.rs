@@ -458,12 +458,12 @@ impl Chat {
         let sessions = panel == Panel::Sessions;
         let header = row().flex_1().min_w_0();
         if self.show_search && self.panel == Some(panel) {
-            return header.child(div().flex_1().min_w_0().rounded(self.corners() * 0.5)
+            return header.child(div().flex_1().min_w_0().rounded(self.control_radius())
                 .bg(rgb(theme().input)).child(self.field(w, cx)));
         }
         header
             .child(div().flex_1().min_w_0().truncate()
-                .when(sessions, |d| d.text_size(px(18.)).font_weight(FontWeight::SEMIBOLD))
+                .when(sessions, |d| d.text_sm().font_weight(FontWeight::SEMIBOLD))
                 .child(title))
             .when(sessions, |d| d.child(
                 self.sheet_control(button("new-session", "Новый чат"))
@@ -499,19 +499,20 @@ impl Chat {
                 })))
     }
 
+    fn header_bar(&self) -> Div {
+        shared::tab_strip(row(), rgb(theme().rail).into())
+            .min_h(px(self.look.rows().picker))
+            .gap_0p5()
+            .text_sm()
+    }
+
     fn header(&self, turn: Option<&wire::TurnInfo>, cx: &Context<Self>) -> AnyElement {
-        let header = row()
-            .text_size(px(14.))
-            .h(px(44.))
-            .flex_none()
-            .px(px(4.))
-            .gap(px(2.))
-            .bg(rgb(theme().rail));
+        let header = self.header_bar();
         if self.selected.is_some() {
             return header
                 .bg(rgb(theme().surface))
                 .child(
-                    button("cancel-select", "Снять выделение")
+                    self.header_button("cancel-select", "Снять выделение")
                         .child(icon("x", 21., theme().ink))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.selected = None;
@@ -519,7 +520,7 @@ impl Chat {
                         })),
                 )
                 .child(
-                    button("select-all", "Выделить всё")
+                    self.header_button("select-all", "Выделить всё")
                         .child("Выделить всё")
                         .px(px(8.))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -531,7 +532,7 @@ impl Chat {
                 )
                 .child(div().flex_1())
                 .child(
-                    button("copy-select", "Копировать")
+                    self.header_button("copy-select", "Копировать")
                         .child(icon("copy", 17., theme().link))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(s) = this.selected.take() {
@@ -551,7 +552,7 @@ impl Chat {
         } else {
             title
         };
-        let top = button(
+        let top = self.header_button(
             "sessions",
             if self.demo {
                 "Закрыть пример"
@@ -581,12 +582,12 @@ impl Chat {
             // Two scrollable strips must leave a tappable title between them.
             .min_w(px(36.))
             .h_full()
-            .gap(px(6.))
+            .gap_1p5()
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(15.))
+                    .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .child(transcript::activity_title(
                         title.to_owned().into(), self.ready && self.thread.busy(),
@@ -603,13 +604,13 @@ impl Chat {
             .children(self.badge_strip(Lane::Header, true, turn, cx))
             .when(connected && self.panel != Some(Panel::Sessions), |r| {
                 r.child(
-                    button("new", "Новый чат")
+                    self.header_button("new", "Новый чат")
                         .child(icon("plus", 18., theme().ink))
                         .on_click(cx.listener(|chat, _, w, cx| chat.new_panel(w, cx))),
                 )
             })
             .child(
-                button("appearance", "Настройки")
+                self.header_button("appearance", "Настройки")
                     .child(icon("settings", 18., theme().quiet))
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Appearance, w, cx))),
             )
@@ -621,7 +622,7 @@ impl Chat {
             .min_h_0()
             .justify_center()
             .items_center()
-            .px(px(26.));
+            .px_6();
         if self.connecting {
             return screen
                 .child(small().child("Подключение к компьютеру…"))
@@ -644,8 +645,8 @@ impl Chat {
                 )
                 .into_any_element();
         }
-        screen.id("connect-scroll").overflow_y_scroll().justify_start().child(col().flex_none().my_auto().py(px(12.)).w_full().max_w(px(430.)).gap(px(14.))
-            .child(div().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).child("Подключить компьютер"))
+        screen.id("connect-scroll").overflow_y_scroll().justify_start().child(col().flex_none().my_auto().py_3().w_full().max_w(px(430.)).gap_3()
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Подключить компьютер"))
             .child(div().text_color(rgb(theme().quiet)).child("В Proteus Desktop включите доступ в «Настройки → Телефон»."))
             .child(primary("paste-link","Вставить код").on_click(cx.listener(|chat,_,w,cx|{
                 let text=cx.read_from_clipboard().and_then(|item|item.text()).unwrap_or_default();chat.pair(zeroize::Zeroizing::new(text),w,cx);
@@ -765,7 +766,7 @@ impl Render for Chat {
             // Selection, disclosure frames and scroll position all settle
             // here. Resume a paused poll on the first eligible tail frame.
             self.reconcile_document_poll(w, cx, false);
-            return shell.child(self.document_body(jump, bottom, cx));
+            return shell.child(self.document_body(jump, bottom, w, cx));
         }
         shell
             // Keep the underlying chat visible through the settings fade,
@@ -779,17 +780,21 @@ impl Render for Chat {
                                 .overflow_hidden()
                                 .bg(rgb(theme().bg))
                                 .rounded_t(self.corners())
-                                .pb(bottom + px(9.))
-                                .when(self.panel.is_none(), |d| d.children(self.connection_status(cx)))
-                                .when(self.unconfirmed, |d| d.child(self.delivery_status(cx)))
+                                .pb(bottom)
                                 .map(|body| {
-                                    if self.active.is_some() || self.demo {
-                                        body.child(self.transcript(jump, cx))
-                                            .when(self.panel.is_none(), |d| d.children(self.receipt(cx)))
-                                            .child(self.composer(w, turn, cx))
-                                    } else {
-                                        body.child(self.welcome(cx)).when(self.panel.is_none(), |d| d.children(self.receipt(cx)))
-                                    }
+                                    let chat = self.active.is_some() || self.demo;
+                                    body.when(chat, |d| d.child(self.transcript(jump, w, cx)))
+                                        .when(self.panel.is_none(), |d| {
+                                            d.children(self.connection_status(cx).map(|status| {
+                                                shared::chat_status(w).child(status)
+                                            }))
+                                        })
+                                        .when(self.unconfirmed, |d| {
+                                            d.child(shared::chat_status(w).child(self.delivery_status(cx)))
+                                        })
+                                        .when(chat, |d| d.child(self.composer(w, turn, cx)))
+                                        .when(!chat, |d| d.child(self.welcome(cx))
+                                            .when(self.panel.is_none(), |d| d.children(self.receipt(cx))))
                                 }),
                         )
                         .when(self.panel.is_none() && self.selected.is_none(), |d| {

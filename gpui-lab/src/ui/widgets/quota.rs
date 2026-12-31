@@ -27,7 +27,7 @@ pub(super) fn face(chat: &Chat, scale: f32) -> Div {
 }
 
 pub(super) fn popup(chat: &Chat) -> Div {
-    let mut body = col().p_1().gap(px(6.)).min_w_0();
+    let mut body = col().gap_1p5().min_w_0();
     let Some(q) = &chat.thread.tail.quota else {
         return body.child(metric::note().child("Нет данных о лимитах"));
     };

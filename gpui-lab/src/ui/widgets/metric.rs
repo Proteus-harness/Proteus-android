@@ -144,7 +144,7 @@ use crate::context::percent_of;
 pub(super) fn popup(chat: &Chat, cx: &Context<Chat>) -> Div {
     let value = chat.thread.tail.context.as_ref();
     use crate::context::format::{exact, tokens};
-    let mut body = col().gap_3().p_1().min_w_0();
+    let mut body = col().gap_3().min_w_0();
     let Some(value) = value else {
         return body
             .child(div().flex_none().child("Занято — / —"))
