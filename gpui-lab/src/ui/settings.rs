@@ -147,11 +147,10 @@ fn switch_line(name: &'static str, grip: bool, height: Pixels) -> Div {
 // Like Desktop's SettingsRow::Fill, wrap the control as a unit instead of
 // squeezing its track. Reserve the reset slot even at the default so a drag
 // never moves the track out from under the finger.
-fn adjustable_row(
+fn slider_row(
     title: &'static str,
     reset: Option<Stateful<Div>>,
     height: Pixels,
-    control_width: f32,
     control: impl IntoElement,
 ) -> Div {
     form_line(height)
@@ -166,7 +165,7 @@ fn adjustable_row(
         .child(
             row()
                 .flex_1()
-                .flex_basis(px(control_width))
+                .flex_basis(px(120.))
                 .min_w_0()
                 .min_h(height)
                 .justify_end()
@@ -203,6 +202,25 @@ impl Chat {
     fn card(&self) -> Div {
         shared::card(self.corners()).bg(rgb(theme().group)).flex_none()
     }
+    // Press feedback belongs to the icon face, not to the whole touch slot.
+    fn setting_icon(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        glyph: &'static str,
+        selected: bool,
+        size: f32,
+    ) -> Stateful<Div> {
+        let slot = self.form_height();
+        row().id(id).role(Role::Button).aria_label(label)
+            .flex_none().size(slot).justify_center().group("setting-icon")
+            .child(row().id("icon-face").size(px(size)).justify_center()
+                .rounded(self.control_radius())
+                .when(selected, |d| d.bg(choice_fill()))
+                .when(!selected, |d| d.group_active("setting-icon", |d| d.bg(rgb(theme().hover))))
+                .child(icon(glyph, 14., if selected { theme().link } else { theme().quiet })))
+    }
+
     // The reset is a separate touch target, even inside a tappable switch row.
     fn reset_mark(
         &self,
@@ -212,10 +230,7 @@ impl Chat {
         reset: impl Fn(&mut Chat, &mut Context<Chat>) + 'static,
     ) -> Stateful<Div> {
         let owner = self.settings_nav.page;
-        self.button(id, format!("Сбросить: {title}"))
-            .size(self.form_height())
-            .min_h(self.form_height()).min_w(self.form_height())
-            .child(icon("rotate-cw", 16., theme().quiet))
+        self.setting_icon(id, format!("Сбросить: {title}"), "undo-2", false, 20.)
             .on_click(cx.listener(move |chat, _, _, cx| {
                 cx.stop_propagation();
                 if chat.settings_idle(owner) {
@@ -350,7 +365,7 @@ impl Chat {
             let line = switch_line(name, true, self.form_height())
                 .id(("stamp", field as usize))
                 .when(self.reorder.is_some_and(|(_, at)| at == i), |d| {
-                    d.bg(rgb(theme().edge))
+                    d.bg(choice_fill())
                 });
             fields = fields.child(cell(
                 self.switch_row(
@@ -482,6 +497,7 @@ impl Chat {
         let pressed = fill.blend(rgb(theme().ink).opacity(0.02).into());
         let trigger = row()
             .id(("settings-choice", index))
+            .group("choice-trigger")
             .role(Role::Button)
             .aria_label(label)
             .aria_description(title)
@@ -494,7 +510,7 @@ impl Chat {
                     .id("selector-face")
                     .relative()
                     .bg(if open { pressed } else { fill })
-                    .active(move |d| d.bg(pressed))
+                    .group_active("choice-trigger", move |d| d.bg(pressed))
                     .border_color(selector_border())
                     .child(canvas(move |b, _, _| measured.set(b), |_, _, _, _| {})
                         .absolute().inset_0())
@@ -510,7 +526,13 @@ impl Chat {
                     cx.notify();
                 }
             }));
-        adjustable_row(title, reset, self.form_height(), 220., trigger)
+        // A selector is content-sized, unlike a slider. Wrap once, between
+        // caption and control, only when their actual widths no longer fit.
+        form_line(self.form_height())
+            .flex_wrap()
+            .child(shared::setting_title().gap_1().max_w_full()
+                .child(div().min_w_0().child(title)).children(reset))
+            .child(trigger.ml_auto())
     }
 
     // The existing animated menu layer and Back handling serve every short
@@ -722,32 +744,18 @@ impl Chat {
             .gap(px(metrics::COMPACT_ROW_GAP))
             .overflow_y_scroll()
             .track_scroll(scroll)
-            .child(
-                div()
-                    .flex_none()
-                    .px_2()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme().quiet))
-                    .child("Клиент"),
-            )
+            .child(shared::navigation_heading("Клиент", rgb(theme().quiet).into()).flex_none())
             .children(Tab::available(self.paired).iter().map(|&tab| {
                 let selected = owner.tab() == Some(tab);
-                self.line(("settings-nav", tab as usize), tab.title())
+                let item = self.line(("settings-nav", tab as usize), tab.title());
+                shared::navigation_item(item, self.control_radius())
                     .aria_selected(selected)
-                    .w_full()
-                    .px_2()
-                    .gap_2()
-                    .border_1()
-                    .border_color(transparent_black())
-                    .text_sm()
+                    .when(!sidebar, |d| d.min_h(px(self.look.rows().session)))
                     .line_height(px(metrics::CAPTION_LINE))
                     .text_color(rgb(theme().ink))
                     .when(selected, |d| d.bg(rgb(theme().selected)))
                     .when(!selected, |d| d.hover(|s| s.bg(rgb(theme().hover))))
-                    .child(icon(tab.icon(), 16., theme().quiet))
+                    .child(icon(tab.icon(), 14., theme().quiet))
                     .child(div().flex_1().min_w_0().truncate().child(tab.title()))
                     .when(!sidebar, |d| {
                         d.child(icon("chevron-right", metrics::CARET, theme().dim))
@@ -770,6 +778,7 @@ impl Chat {
     fn settings_header(&self, title: &'static str, cx: &Context<Self>) -> Div {
         row()
             .min_h(px(46.))
+            .pr_4()
             .flex_none()
             .child(
                 self.button("back", "Назад")
@@ -831,13 +840,13 @@ impl Chat {
                 let body = match tab {
                     Tab::Chat => self.chat_options(cx),
                     Tab::Appearance => self.appearance_options(cx),
-                    Tab::Widgets => self.widget_options(cx),
+                    Tab::Widgets => self.widget_options(width < rem * 22., cx),
                     Tab::Connection => self.connection_options(cx),
                 };
                 (tab.title(), body)
             }
             Page::Theme => ("Тема", self.theme_options(cx)),
-            Page::Widget(widget, _) => (widgets::name(widget), self.widget_preferences(widget, cx)),
+            Page::Widget(widget, _) => (widget.title(), self.widget_preferences(widget, cx)),
         };
         let scroll = self.settings_nav.scroll();
         let content = col()
@@ -981,7 +990,7 @@ impl Chat {
             label(max as f32).child(format!("{} {unit}", "0".repeat(max.to_string().len()))),
         )
         .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
-        adjustable_row(title, reset, self.form_height(), 120., slider)
+        slider_row(title, reset, self.form_height(), slider)
     }
 
     fn commit_size(&mut self, key: Control, position: Option<usize>) {

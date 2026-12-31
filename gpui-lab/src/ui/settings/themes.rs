@@ -29,6 +29,7 @@ impl Chat {
             .child(shared::setting_title().flex_none().child("Тема"))
             .child(
                 row()
+                    .flex_1()
                     .min_w_0()
                     .justify_end()
                     .gap_2()
