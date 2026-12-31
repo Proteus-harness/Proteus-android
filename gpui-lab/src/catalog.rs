@@ -484,6 +484,14 @@ impl SessionGroup {
         }
     }
 
+    // Random access for virtualized drawer rows must not walk the mapped range.
+    pub(crate) fn index(&self, offset: usize) -> Option<usize> {
+        match self {
+            Self::Contiguous(range) => (offset < range.len()).then(|| range.start + offset),
+            Self::Scattered(indices) => indices.get(offset).copied(),
+        }
+    }
+
     pub(crate) fn indexes(&self) -> impl Iterator<Item = usize> + '_ {
         let (range, indices): (_, Option<&[usize]>) = match self {
             Self::Contiguous(range) => (range.clone(), None),
@@ -847,6 +855,23 @@ mod tests {
 #[cfg(test)]
 mod session_search_tests {
     use super::*;
+
+    #[test]
+    fn session_group_random_access_matches_iterator() {
+        for group in [
+            SessionGroup::Contiguous(0..0),
+            SessionGroup::Contiguous(9..1),
+            SessionGroup::Contiguous(12..31),
+            SessionGroup::Contiguous(usize::MAX - 12..usize::MAX),
+            SessionGroup::Scattered(vec![]),
+            SessionGroup::Scattered(vec![4]),
+            SessionGroup::Scattered(vec![0, 2, 3, 17, usize::MAX]),
+        ] {
+            for offset in (0..32).chain([usize::MAX - 1, usize::MAX]) {
+                assert_eq!(group.index(offset), group.indexes().nth(offset));
+            }
+        }
+    }
 
     fn card(index: usize) -> wire::Chat {
         wire::Chat {

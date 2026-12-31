@@ -503,6 +503,13 @@ impl<T: From<String>> Cache<T> {
     }
 
     pub(crate) fn answer<'a>(&mut self, source: &'a str, streaming: bool) -> AnswerProjection<'a, T> {
+        // A retained exact rich projection has already rejected plain prose.
+        // For a wide settled answer, avoid reclassifying all bytes before
+        // consulting the same cache. Streaming and small text are unchanged.
+        let checked = !streaming && (16 * 1024..Self::MAX_ENTRY_BYTES).contains(&source.len());
+        if checked && let Some(blocks) = self.finished_hit(source) {
+            return AnswerProjection::Blocks(Projection::Retained(blocks));
+        }
         // A closing Markdown marker can follow a long prose prefix. The
         // same classifier must reject any definite markup byte. Probe a
         // short suffix of wide answers too, without changing the rich path.
@@ -519,7 +526,7 @@ impl<T: From<String>> Cache<T> {
             // message; do not allocate a temporary String and block vector.
             AnswerProjection::Plain(source)
         } else {
-            AnswerProjection::Blocks(self.rich_blocks(source, streaming))
+            AnswerProjection::Blocks(self.rich_blocks(source, streaming, !checked))
         }
     }
 
@@ -582,7 +589,16 @@ impl<T: From<String>> Cache<T> {
         }
     }
 
-    fn rich_blocks(&mut self, source: &str, streaming: bool) -> Projection<T> {
+    #[inline(always)]
+    fn finished_hit(&mut self, source: &str) -> Option<Arc<Vec<Block<T>>>> {
+        let index = self.finished.iter().position(|entry| entry.source.as_ref() == source)?;
+        let hit = self.finished.remove(index).expect("located cache entry");
+        let result = hit.blocks.clone();
+        self.finished.push_back(hit);
+        Some(result)
+    }
+
+    fn rich_blocks(&mut self, source: &str, streaming: bool, lookup: bool) -> Projection<T> {
         if streaming || source.len() >= Self::MAX_ENTRY_BYTES || source.is_empty() {
             if (96 * 1024 + 1..=384 * 1024).contains(&source.len())
                 && let Some(paragraphs) = wide_wrapped_prose(source)
@@ -591,11 +607,8 @@ impl<T: From<String>> Cache<T> {
             }
             return Projection::Transient(parse_blocks(source));
         }
-        if let Some(index) = self.finished.iter().position(|entry| entry.source.as_ref() == source) {
-            let hit = self.finished.remove(index).expect("located cache entry");
-            let result = hit.blocks.clone();
-            self.finished.push_back(hit);
-            return Projection::Retained(result);
+        if lookup && let Some(blocks) = self.finished_hit(source) {
+            return Projection::Retained(blocks);
         }
         let parsed = parse_blocks(source);
         let header = size_of::<Vec<Block<T>>>() + 2 * size_of::<usize>();
@@ -2890,8 +2903,13 @@ fn literal_ordered_items<'a>(
         } else {
             // The first marker has at most nine digits. Later typed
             // ordinals don't affect rendering, including around tasks.
-            let prefix = format!("{}.", first + offset);
-            prefix.as_str().into()
+            use std::fmt::Write as _;
+            let number = first + offset;
+            // Keep the previously exact retained capacity, without
+            // allocating and copying another formatted String.
+            let mut prefix = String::with_capacity(number.checked_ilog10().unwrap_or(0) as usize + 2);
+            write!(&mut prefix, "{number}.").expect("writing into a string");
+            prefix
         };
         out.push(Block::Paragraph {
             text: Text { value: text.to_owned(), ..Text::default() },
@@ -2936,6 +2954,7 @@ fn literal_ordered_lists_preserve_first_ordinal_and_task_positions() {
         "0. First item.\n900. Second item.\n7. Third item.",
     ] {
         let result = literal_ordered_list(source).unwrap();
+        assert!(result.iter().all(|block| matches!(block, Block::Paragraph { prefix, .. } if prefix.capacity() == prefix.len())));
         let Node::Root(doc) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
         let mut reference = Vec::new();
         for c in doc.children { collect(&mut reference, c, 0, "", false); }
@@ -3306,7 +3325,121 @@ fn nested_literal_lists_after_intro_preserve_exact_depth_and_tasks() {
     }
 }
 
+// A closed, bounded strong tail cannot make the literal paragraphs before
+// its whitespace separator participate in inline or block syntax.
+#[inline(never)]
+fn bold_tail_plain(source: &str) -> Option<Vec<Block>> {
+    const TAIL_BYTES: usize = 96;
+    let source = source.strip_suffix('\n').unwrap_or(source);
+    let rest = source.strip_suffix("**")?;
+    let base = rest.ceil_char_boundary(rest.len().saturating_sub(TAIL_BYTES + 2));
+    let open = base + rest[base..].rfind("**")?;
+    let label = &rest[open + 2..];
+    if label.is_empty() || label.bytes().any(|byte| {
+        byte.is_ascii_control() || matches!(byte, b'*' | b'\\' | b'[' | b']' | b'<' | b'>')
+    }) {
+        return None;
+    }
+    let head = &rest[..open];
+    let (body, separator) = if let Some(body) = head.strip_suffix("\n\n") {
+        (body, None)
+    } else if let Some(body) = head.strip_suffix('\n') {
+        (body, Some('\n'))
+    } else if let Some(body) = head.strip_suffix(' ') {
+        (body, Some(' '))
+    } else {
+        return None;
+    };
+    let paragraphs = body.split("\n\n");
+    let mut count = 0;
+    for paragraph in paragraphs.clone() {
+        if !paragraph.split('\n').all(plain_source) {
+            return None;
+        }
+        count += 1;
+    }
+    let Node::Root(mut doc) = to_mdast(&source[open..], &ParseOptions::gfm()).ok()? else {
+        return None;
+    };
+    if doc.children.len() != 1 {
+        return None;
+    }
+    let Node::Paragraph(paragraph) = doc.children.pop()? else { return None };
+    if !matches!(paragraph.children.as_slice(), [Node::Strong(_)]) {
+        return None;
+    }
+    let mut text = paragraph_text(paragraph.children);
+    let mut out = Vec::with_capacity(count + usize::from(separator.is_none()));
+    if let Some(separator) = separator {
+        let (head, last) = body.rsplit_once("\n\n").map_or((None, body), |(head, last)| (Some(head), last));
+        if let Some(head) = head {
+            out.extend(head.split("\n\n").map(literal_paragraph));
+        }
+        let offset = last.len() + 1;
+        let mut value = String::with_capacity(offset + text.value.len());
+        value.push_str(last);
+        value.push(separator);
+        value.push_str(&text.value);
+        text.value = value;
+        for (span, _) in &mut text.spans {
+            span.start += offset;
+            span.end += offset;
+        }
+    } else {
+        out.extend(paragraphs.map(literal_paragraph));
+    }
+    out.push(Block::Paragraph {
+        text, prefix: String::new(), heading: 0, quote: false, depth: 0,
+    });
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_bold_tail_matches_full_gfm_across_literal_boundaries() {
+    let line = "Literal output. Проверка результата. 🧠";
+    for body in [
+        format!("{}done.", "Ordinary result. ".repeat(513)),
+        std::iter::repeat_n(line, 256).collect::<Vec<_>>().join("\n"),
+        std::iter::repeat_n(line, 256).collect::<Vec<_>>().join("\n\n"),
+    ] {
+        for separator in [" ", "\n", "\n\n"] {
+            for label in ["Result", "Результат 🦀", "a `code` result", "a &amp; result", "a _styled_ result"] {
+                for end in ["", "\n"] {
+                    let source = format!("{body}{separator}**{label}**{end}");
+                    let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
+                    let mut expected = Vec::new();
+                    collect_children(&mut expected, doc.children, 0, "", false);
+                    let direct = bold_tail_plain(&source).unwrap();
+                    assert_eq!(format!("{direct:?}"), format!("{expected:?}"), "{separator:?} {label} {end:?}");
+                }
+            }
+        }
+    }
+    for source in [
+        "Text **rich** before **tail**",
+        "Text with [reference][id] before **tail**",
+        "Text ** tail**",
+        "Text  **tail**",
+        "Text\r\n**tail**",
+        "Text\n\n\n**tail**",
+        "Text **multiple** **tails**",
+        "Text***tail**",
+        "Text**tail**",
+    ] {
+        assert!(bold_tail_plain(source).is_none(), "{source:?}");
+    }
+}
+
 fn parse_blocks(source: &str) -> Vec<Block> {
+    if (8 * 1024..=256 * 1024).contains(&source.len())
+        && (source.ends_with("**") || source.ends_with("**\n"))
+        && PLAIN_BYTES[usize::from(source.as_bytes()[0])] != MARKUP
+        && let Some(paragraphs) = bold_tail_plain(source)
+    {
+        return paragraphs;
+    }
+
     if source.starts_with("> ")
         && (8 * 1024..=96 * 1024).contains(&source.len())
         && let Some(paragraphs) = literal_quoted_paragraphs(source)
@@ -4346,6 +4479,28 @@ mod tests {
         assert!(matches!(&layout[2],Block::Table(rows, _, _) if rows[1][1]=="2"));
         assert!(matches!(&layout[3],Block::Code(lang,src,_) if lang=="sh" && src=="ls -l"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_wide_rich_source_reuses_exact_projection_without_changing_lru() {
+    let mut cache = Cache::<Arc<str>>::default();
+    let prose = "x".repeat(24 * 1024);
+    let first = format!("{prose} **bold** {prose}");
+    let second = format!("{prose} __else__ {prose}");
+    let AnswerProjection::Blocks(Projection::Retained(a)) = cache.answer(&first, false) else { panic!() };
+    let AnswerProjection::Blocks(Projection::Retained(b)) = cache.answer(&second, false) else { panic!() };
+    assert_eq!(cache.finished.back().unwrap().source.as_ref(), second);
+    let AnswerProjection::Blocks(Projection::Retained(redraw)) = cache.answer(&first.clone(), false) else { panic!() };
+    assert!(Arc::ptr_eq(&a, &redraw));
+    assert_eq!(cache.finished.back().unwrap().source.as_ref(), first);
+    let same_len_plain = "x".repeat(first.len());
+    assert!(matches!(cache.answer(&same_len_plain, false), AnswerProjection::Plain(_)));
+    assert_eq!(cache.finished.back().unwrap().source.as_ref(), first);
+    assert!(matches!(cache.answer(&first, true), AnswerProjection::Blocks(Projection::Transient(_))));
+    assert_eq!(cache.finished.back().unwrap().source.as_ref(), first);
+    assert_eq!(cache.finished.front().unwrap().source.as_ref(), second);
+    assert!(!Arc::ptr_eq(&a, &b));
 }
 
 #[cfg(test)]

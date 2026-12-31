@@ -863,14 +863,36 @@ fn decode_history_rows<'de, D: serde::Deserializer<'de>, const DROP_TEXT: bool>(
     })
 }
 
-fn decode_catalog_rows<'de, D, T>(de: D) -> std::result::Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    let mut rows = decode_buffered_rows::<D, T, 0>(de, |row| row)?;
-    // The legacy Content tree knows the incoming sequence length before it
-    // reserves. Match its final footprint even for non-power-of-two lists.
+fn decode_catalog_rows<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<Chat>, D::Error> {
+    #[derive(Deserialize)]
+    struct CatalogChat {
+        id: String,
+        title: String,
+        workspace: String,
+        project: Uuid,
+        running: bool,
+        pending: usize,
+        updated_at_ms: u64,
+        // As with direct model choices, keep Content validation for
+        // unrecognized fields, without staging the known scalar fields.
+        #[serde(flatten)]
+        _extra: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+
+    let mut rows = decode_projected_rows::<D, CatalogChat, Chat, _, 0, { usize::MAX }>(
+        de, |c| Chat {
+            id: c.id,
+            title: c.title,
+            workspace: c.workspace,
+            project: c.project,
+            running: c.running,
+            pending: c.pending,
+            updated_at_ms: c.updated_at_ms,
+        },
+    )?;
+    // Keep the tagged decoder's final row capacities.
     rows.shrink_to_fit();
     Ok(rows)
 }
@@ -971,6 +993,46 @@ fn parse_catalog_rpc(bytes: &[u8]) -> Result<Reply> {
         return validate_reply(Reply::Chats { chats, folders, summaries });
     }
     parse(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn direct_catalog_keeps_tagged_row_bytes_capacity_and_unknown_field_checks() {
+    fn signature(reply: Result<Reply>) -> Option<(Vec<u8>, usize, Vec<[usize; 3]>)> {
+        let Reply::Chats { chats, folders, summaries } = reply.ok()? else { return None };
+        let bytes = serde_json::to_vec(&(&chats, folders, summaries)).unwrap();
+        let capacities = chats.iter().map(|c| [c.id.capacity(), c.title.capacity(), c.workspace.capacity()]).collect();
+        Some((bytes, chats.capacity(), capacities))
+    }
+    let rows: Vec<_> = (0..81).map(|i| serde_json::json!({
+        "id": format!("opaque-{i}"),
+        "title": format!("Диалог \"{i}\"\n🦀"),
+        "workspace": "/home/Proteus/проект",
+        "project": Uuid::from_u128(i as u128 + 1),
+        "running": i % 2 == 0,
+        "pending": i,
+        "updated_at_ms": 123456789_u64 + i as u64,
+        "unknown": {"rows": [{"number": 42}]},
+    })).collect();
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "type": "chats", "chats": rows, "folders": true, "summaries": true,
+    })).unwrap();
+    bytes.push(b'\n');
+    assert!(bytes.len() > MIN_DIRECT_CATALOG_BODY);
+    assert_eq!(signature(parse_rpc(&bytes)), signature(parse_catalog_rpc(&bytes)));
+
+    let row = r#"{"id":"abc","title":"t","workspace":"w","project":"00000000-0000-0000-0000-000000000001","running":false,"pending":0,"updated_at_ms":0}"#;
+    for extra in [
+        r#""unknown":[{"x":1,"x":2}]"#,
+        r#""unknown":{"number":1e999}"#,
+        r#""unknown":"\uD800""#,
+        r#""unknown":null,"unknown":false"#,
+        r#""pending":1"#,
+        r#""project":null"#,
+    ] {
+        let changed = format!(r#"{{"type":"chats","chats":[{row_without_close},{extra}}}]}}"#, row_without_close = &row[..row.len()-1]) + "\n";
+        assert_eq!(signature(parse_rpc(changed.as_bytes())), signature(parse_catalog_rpc(changed.as_bytes())));
+    }
 }
 
 #[derive(Deserialize)]
@@ -1108,57 +1170,134 @@ struct DirectChildPage {
     _extra: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
+// Keep the direct child and cursor projection on one row schema without
+// changing the established child decoder's concrete type and allocation path.
+macro_rules! direct_row {
+    ($row:ident, $text:ty) => {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Metadata<T> { Value(T) }
+        impl<T> Metadata<T> {
+            fn value(self) -> T { let Self::Value(value) = self; value }
+        }
+
+        #[derive(Deserialize)]
+        struct $row {
+            id: String,
+            role: Role,
+            text: $text,
+            streaming: bool,
+            #[serde(default)]
+            outside_context: bool,
+            prefix: Option<Metadata<HistoryCursor>>,
+            child: Option<Metadata<ChildLink>>,
+            timestamp_ms: Option<i64>,
+            tool_name: Option<String>,
+            tool_status: Option<String>,
+            tool_layout: Option<Metadata<ToolLayout>>,
+            tool_span: Option<Metadata<std::ops::Range<usize>>>,
+            turn: Option<Metadata<TurnInfo>>,
+            #[serde(flatten)]
+            _extra: BTreeMap<String, serde::de::IgnoredAny>,
+        }
+    };
+}
+
+macro_rules! project_direct_row {
+    ($row:ident, $text:expr) => {
+        Message {
+            id: $row.id,
+            role: $row.role,
+            text: $text,
+            streaming: $row.streaming,
+            outside_context: $row.outside_context,
+            prefix: $row.prefix.map(Metadata::value),
+            child: $row.child.map(Metadata::value),
+            timestamp_ms: $row.timestamp_ms,
+            tool_name: $row.tool_name,
+            tool_status: $row.tool_status,
+            tool_layout: $row.tool_layout.map(Metadata::value),
+            tool_span: $row.tool_span.map(Metadata::value),
+            turn: $row.turn.map(Metadata::value),
+        }
+    };
+}
+
 fn decode_child_rows<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<Vec<Message>, D::Error> {
     // Decode known display text straight into its final owner. Metadata
     // still uses the old Content checks for nested fields we don't display.
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Metadata<T> { Value(T) }
-    impl<T> Metadata<T> {
-        fn value(self) -> T { let Self::Value(value) = self; value }
-    }
-
-    #[derive(Deserialize)]
-    struct OwnedRow {
-        id: String,
-        role: Role,
-        text: String,
-        streaming: bool,
-        #[serde(default)]
-        outside_context: bool,
-        prefix: Option<Metadata<HistoryCursor>>,
-        child: Option<Metadata<ChildLink>>,
-        timestamp_ms: Option<i64>,
-        tool_name: Option<String>,
-        tool_status: Option<String>,
-        tool_layout: Option<Metadata<ToolLayout>>,
-        tool_span: Option<Metadata<std::ops::Range<usize>>>,
-        turn: Option<Metadata<TurnInfo>>,
-        #[serde(flatten)]
-        _extra: BTreeMap<String, serde::de::IgnoredAny>,
-    }
+    direct_row!(OwnedRow, String);
     // Leave at most three spare slots per page rather than rounding an
     // ordinary archive page up to the next geometric allocation.
-    let mut rows = decode_projected_rows::<D, OwnedRow, Message, _, MAX_REPLY_ROWS, 4>(de, |row| Message {
-        id: row.id,
-        role: row.role,
-        text: row.text,
-        streaming: row.streaming,
-        outside_context: row.outside_context,
-        prefix: row.prefix.map(Metadata::value),
-        child: row.child.map(Metadata::value),
-        timestamp_ms: row.timestamp_ms,
-        tool_name: row.tool_name,
-        tool_status: row.tool_status,
-        tool_layout: row.tool_layout.map(Metadata::value),
-        tool_span: row.tool_span.map(Metadata::value),
-        turn: row.turn.map(Metadata::value),
-    })?;
+    let mut rows = decode_projected_rows::<D, OwnedRow, Message, _, MAX_REPLY_ROWS, 4>(
+        de, |row| project_direct_row!(row, row.text),
+    )?;
     rows.shrink_to_fit();
     Ok(rows)
 }
+
+struct DiscardedText;
+impl<'de> Deserialize<'de> for DiscardedText {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct Text;
+        impl<'de> serde::de::Visitor<'de> for Text {
+            type Value = DiscardedText;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("message text")
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(DiscardedText)
+            }
+        }
+        de.deserialize_str(Text)
+    }
+}
+
+fn decode_cursor_rows<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<Message>, D::Error> {
+    direct_row!(CursorRow, DiscardedText);
+    decode_projected_rows::<D, CursorRow, Message, _, MAX_REPLY_ROWS, { usize::MAX }>(
+        de, |row| project_direct_row!(row, String::new()),
+    )
+}
+
+#[derive(Deserialize)]
+struct WideHistoryReply {
+    #[serde(rename = "type")]
+    _kind: HistoryReplyKind,
+    chat: String,
+    cursor: HistoryCursor,
+    page: WideHistoryPage,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct WideHistoryPage {
+    #[serde(deserialize_with = "decode_cursor_rows")]
+    messages: Vec<Message>,
+    older: Option<HistoryCursor>,
+    clipped: bool,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+fn parse_wide_cursor_history(bytes: &[u8]) -> Result<Reply> {
+    let body = bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?;
+    if (MAX_DIRECT_HISTORY_FRAME + 1..MAX_FRAME).contains(&body.len())
+        && let Ok(WideHistoryReply { chat, cursor, page, .. }) = serde_json::from_slice(body)
+        && cursor.text_end.is_none()
+    {
+        return validate_reply(Reply::History {
+            chat,
+            cursor,
+            page: HistoryPage { messages: page.messages, older: page.older, clipped: page.clipped },
+        });
+    }
+    parse(body)
+}
+
 
 fn parse_child_rpc(bytes: &[u8]) -> Result<Reply> {
     let bytes = bytes.strip_suffix(b"\n").ok_or(Failure::Protocol)?;
@@ -1245,7 +1384,13 @@ fn prefetch_history_continuation(
     query: &Query, chat: &str, bytes: &[u8],
 ) -> Result<HistoryContinuation> {
     let reply = match query {
-        Query::History(cursor) if cursor.text_end.is_none() => parse_history_rows::<true>(bytes)?,
+        Query::History(cursor) if cursor.text_end.is_none() => {
+            if bytes.len() > MAX_DIRECT_HISTORY_FRAME + 1 {
+                parse_wide_cursor_history(bytes)?
+            } else {
+                parse_history_rows::<true>(bytes)?
+            }
+        },
         _ => query.decode(chat, bytes)?,
     };
     if !query.accepts(chat, &reply) {

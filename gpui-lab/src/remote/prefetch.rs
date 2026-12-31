@@ -112,8 +112,11 @@ fn fits_decoded_page(chat: &String, page: &HistoryPage, charged_bytes: usize) ->
 
 fn buffer_page(step: Step, chat: &str, bytes: Vec<u8>, first: bool) -> Result<(BufferedPage, Option<Step>)> {
     let query = Query::History(step.cursor);
-    if !first && step.cursor.text_end.is_none()
-        && (16 * 1024..=MAX_DIRECT_HISTORY_FRAME + 1).contains(&bytes.len())
+    // Large heads can never be retained in decoded form. Deeper row
+    // pages also keep only their wire bytes. Both only need the validated
+    // continuation, not a second complete decoded page.
+    if step.cursor.text_end.is_none()
+        && ((!first && bytes.len() >= 16 * 1024) || bytes.len() > MAX_DECODED_HEAD_FRAME)
     {
         let next = step.follow(prefetch_history_continuation(&query, chat, &bytes)?);
         return Ok((BufferedPage::Wire(bytes.into_boxed_slice()), next));
@@ -201,16 +204,16 @@ impl Scheduler {
         }
     }
 
-    fn select(&mut self, chat: &str, head: Option<Step>) -> bool {
+    fn select(&mut self, chat: &str, head: Option<Step>) -> (bool, Option<Window>) {
         if self
             .window
             .as_ref()
             .is_some_and(|w| w.chat == chat && w.head() == head)
         {
-            return false;
+            return (false, None);
         }
         self.interrupt();
-        self.window = head.map(|_| Window {
+        let next = head.map(|_| Window {
             chat: chat.to_owned(),
             pages: VecDeque::new(),
             bytes: 0,
@@ -218,7 +221,8 @@ impl Scheduler {
             next: head,
             failed: false,
         });
-        self.window.is_some()
+        let wanted = next.is_some();
+        (wanted, std::mem::replace(&mut self.window, next))
     }
 
     fn stop(&mut self) -> Option<Window> {
@@ -333,7 +337,12 @@ impl Link {
             cursor,
             rows: older,
         });
-        if !self.ahead.state.lock().unwrap().select(chat, head) {
+        let (wanted, retired) = self.ahead.state.lock().unwrap().select(chat, head);
+        // The old speculative queue can own several MiB of wire buffers.
+        // Like stop_prefetch, retire it before allocator teardown so a
+        // foreground request never waits for that teardown under the lock.
+        drop(retired);
+        if !wanted {
             return;
         }
         // One worker per link, including across rapid watch changes. No GPUI
@@ -404,11 +413,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selecting_retires_the_old_queue_without_dropping_it_under_the_lock() {
+        let ahead = ReadAhead::default();
+        let old_head = rows(301);
+        let new_head = rows(601);
+        {
+            let mut state = ahead.state.lock().unwrap();
+            assert!(state.select("old", Some(old_head)).0);
+            state.window.as_mut().unwrap().push(
+                old_head, BufferedPage::Wire(vec![7; 256 * 1024].into_boxed_slice()), None,
+            );
+        }
+        let (wanted, retired) = ahead.state.lock().unwrap().select("new", Some(new_head));
+        assert!(wanted);
+        let retired = retired.expect("old queue detached");
+        assert_eq!(retired.bytes, 256 * 1024);
+        assert_eq!(retired.head(), Some(old_head));
+        {
+            let mut state = ahead.state.lock().unwrap();
+            assert_eq!(state.wanted(), Some(new_head));
+            assert_eq!(state.window.as_ref().unwrap().bytes, 0);
+            let (wanted, retired) = state.select("new", Some(new_head));
+            assert!(!wanted && retired.is_none());
+        }
+        drop(retired);
+    }
+
+    #[test]
     fn stopping_detaches_the_same_pages_before_dropping_them() {
         let ahead = ReadAhead::default();
         let step = rows(101);
         let mut state = ahead.state.lock().unwrap();
-        assert!(state.select("old", Some(step)));
+        assert!(state.select("old", Some(step)).0);
         let window = state.window.as_mut().unwrap();
         window.push(step, BufferedPage::Wire(vec![7; 256 * 1024].into_boxed_slice()), None);
         state.interactive = 1;
@@ -431,7 +467,7 @@ mod tests {
     fn inline_ack_holds_and_releases_the_same_foreground_permit() {
         let ahead = ReadAhead::default();
         let step = rows(101);
-        assert!(ahead.state.lock().unwrap().select("a", Some(step)));
+        assert!(ahead.state.lock().unwrap().select("a", Some(step)).0);
         let q = Query::Do(Action::Cancel("run".into()));
         for reply in [
             b"{\"type\":\"ok\"}\n".as_slice(),
@@ -535,7 +571,7 @@ mod tests {
         let ahead = ReadAhead::default();
         {
             let mut state = ahead.state.lock().unwrap();
-            assert!(state.select("a", Some(first)));
+            assert!(state.select("a", Some(first)).0);
             state.window.as_mut().unwrap().push(first, prepared, following);
         }
         let actual = ahead.foreground("a", &Query::History(first.cursor), || panic!("cached")).unwrap();
@@ -550,6 +586,96 @@ mod tests {
         let large = escapey_page(first, Some(next), 8, &"a\n".repeat(26_214));
         assert!(large.len() > MAX_DECODED_HEAD_FRAME);
         assert!(matches!(buffer_page(first, "a", large, true).unwrap().0, BufferedPage::Wire(_)));
+    }
+
+    #[test]
+    fn large_wire_only_rows_do_not_keep_decoded_text_during_prefetch() {
+        let first = rows(201);
+        let next = rows(101);
+        let raw = escapey_page(first, Some(next), 32, &"a\nя".repeat(7_000));
+        assert!(raw.len() > MAX_DECODED_HEAD_FRAME && raw.len() <= MAX_FRAME);
+        let query = Query::History(first.cursor);
+        let expected = query.decode("a", &raw).unwrap();
+        let Reply::History { page: expected, .. } = expected else { panic!("history") };
+        let Reply::History { page: projected, .. } = parse_wide_cursor_history(&raw).unwrap()
+            else { panic!("projected history") };
+        assert!(projected.messages.iter().all(|row| row.text.is_empty()));
+        assert_eq!(HistoryContinuation::from_page(&expected), HistoryContinuation::from_page(&projected));
+
+        for first_page in [true, false] {
+            let (page, following) = buffer_page(first, "a", raw.clone(), first_page).unwrap();
+            assert!(matches!(&page, BufferedPage::Wire(_)));
+            assert_eq!(following, Some(next));
+            let Reply::History { page: delivered, .. } = page.deliver("a", &query).unwrap()
+                else { panic!("history") };
+            assert_eq!(serde_json::to_vec(&expected).unwrap(), serde_json::to_vec(&delivered).unwrap());
+        }
+
+        let mut malformed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        malformed["page"]["messages"][3]["text"] = json!(123);
+        let mut bad = serde_json::to_vec(&malformed).unwrap();
+        bad.push(b'\n');
+        for first_page in [true, false] {
+            assert!(matches!(buffer_page(first, "a", bad.clone(), first_page), Err(Failure::Protocol)));
+            assert!(matches!(buffer_page(first, "wrong", raw.clone(), first_page), Err(Failure::Protocol)));
+        }
+    }
+
+    #[test]
+    fn cursor_projection_keeps_exact_wire_size_boundaries() {
+        let first = rows(201);
+        let next = rows(101);
+        let base = escapey_page(first, Some(next), 8, "plain text");
+        for len in [
+            16 * 1024 - 1, 16 * 1024,
+            MAX_DIRECT_HISTORY_FRAME + 1, MAX_DIRECT_HISTORY_FRAME + 2,
+            MAX_DECODED_HEAD_FRAME, MAX_DECODED_HEAD_FRAME + 1,
+            MAX_FRAME, MAX_FRAME + 1,
+        ] {
+            let mut raw = base.clone();
+            assert_eq!(raw.pop(), Some(b'\n'));
+            raw.resize(len - 1, b' ');
+            raw.push(b'\n');
+            for first_page in [true, false] {
+                let result = buffer_page(first, "a", raw.clone(), first_page);
+                if len > MAX_FRAME {
+                    assert!(matches!(result, Err(Failure::Protocol)));
+                    continue;
+                }
+                let (page, following) = result.unwrap();
+                assert_eq!(page.wire_len(), len);
+                assert_eq!(following, Some(next));
+                assert_eq!(matches!(&page, BufferedPage::Decoded{..}),
+                    first_page && len <= MAX_DECODED_HEAD_FRAME);
+                let Reply::History { page, .. } = page.deliver("a", &Query::History(first.cursor)).unwrap()
+                    else { panic!("history") };
+                assert!(page.messages.iter().all(|row| row.text == "plain text"));
+            }
+        }
+    }
+
+    #[test]
+    fn large_text_fragment_prefetch_preserves_length_validation() {
+        let mut step = rows(201);
+        let text = "я\n".repeat(200_000);
+        let left = 123;
+        step.cursor.text_end = Some(text.len() + left);
+        let continuation = HistoryCursor { text_end: Some(left), ..step.cursor };
+        let mut raw = serde_json::to_vec(&json!({
+            "type":"history","chat":"a","cursor":step.cursor,
+            "page":{"messages":[{"id":"part","role":"assistant","text":text,"streaming":false,"prefix":continuation}],
+                "clipped":true},
+        })).unwrap();
+        raw.push(b'\n');
+        assert!(raw.len() > MAX_DECODED_HEAD_FRAME);
+        for first_page in [true, false] {
+            let (page, next) = buffer_page(step, "a", raw.clone(), first_page).unwrap();
+            assert!(matches!(&page, BufferedPage::Wire(_)));
+            assert_eq!(next, Some(Step { cursor: continuation, rows: step.rows }));
+            let Reply::History { page, .. } = page.deliver("a", &Query::History(step.cursor)).unwrap()
+                else { panic!("history") };
+            assert_eq!(page.messages[0].text, text);
+        }
     }
 
     #[test]
@@ -615,14 +741,14 @@ mod tests {
         let next = rows(101);
         {
             let mut state = ahead.state.lock().unwrap();
-            assert!(state.select("a", Some(first)));
+            assert!(state.select("a", Some(first)).0);
             let w = state.window.as_mut().unwrap();
             w.push(
                 first,
                 BufferedPage::Wire(frame(first, Some(next)).into_boxed_slice()),
                 Some(next),
             );
-            assert!(!state.select("a", Some(first)));
+            assert!(!state.select("a", Some(first)).0);
         }
         let query = Query::History(first.cursor);
         assert!(matches!(
@@ -647,14 +773,14 @@ mod tests {
         let mut replacement = first;
         replacement.cursor.epoch = Uuid::from_u128(3);
         replacement.rows = Some(replacement.cursor);
-        ahead.state.lock().unwrap().select("a", Some(first));
+        let _ = ahead.state.lock().unwrap().select("a", Some(first));
         ahead
             .foreground("a", &Query::History(first.cursor), || {
                 let mut state = ahead.state.lock().unwrap();
                 assert_eq!(state.wanted(), None);
-                state.select("", None);
+                let _ = state.select("", None);
                 assert!(state.window.is_none());
-                state.select("a", Some(replacement));
+                let _ = state.select("a", Some(replacement));
                 Ok(frame(first, None))
             })
             .unwrap();
@@ -669,13 +795,13 @@ mod tests {
         let third = rows(201);
         {
             let mut state = ahead.state.lock().unwrap();
-            assert!(state.select("a", Some(first)));
+            assert!(state.select("a", Some(first)).0);
             let w = state.window.as_mut().unwrap();
             w.push(first, BufferedPage::Wire(frame(first, Some(second)).into_boxed_slice()), Some(second));
             assert_eq!(w.wanted(), Some(second));
             w.push(second, BufferedPage::Wire(frame(second, Some(third)).into_boxed_slice()), Some(third));
             assert_eq!(state.wanted(), None);
-            assert!(!state.select("a", Some(first)));
+            assert!(!state.select("a", Some(first)).0);
         }
         // Non-history traffic and repeated watch snapshots earn nothing.
         assert!(matches!(
@@ -699,14 +825,14 @@ mod tests {
         let w = state.window.as_mut().unwrap();
         assert_eq!(w.credit, 3 * CREDIT_PER_READ);
         assert_eq!(w.bytes, 0);
-        assert!(state.select("a", Some(rows(95))));
+        assert!(state.select("a", Some(rows(95))).0);
         assert_eq!(state.window.as_ref().unwrap().credit, INITIAL_CREDIT);
     }
 
     #[test]
     fn caps_pause_until_consumption_and_failures_do_not_spin() {
         let mut state = Scheduler::default();
-        state.select("a", Some(rows(MAX_PAGES + 1)));
+        let _ = state.select("a", Some(rows(MAX_PAGES + 1)));
         let w = state.window.as_mut().unwrap();
         // Exercise the independent hard queue limit after a long read.
         w.credit = MAX_PAGES;
@@ -723,7 +849,7 @@ mod tests {
         w.bytes = 0;
         w.failed = true;
         assert_eq!(w.wanted(), None);
-        assert!(!state.select("a", Some(rows(MAX_PAGES))));
+        assert!(!state.select("a", Some(rows(MAX_PAGES))).0);
         assert_eq!(state.wanted(), None);
     }
 }

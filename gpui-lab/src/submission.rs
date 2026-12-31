@@ -4,7 +4,7 @@ use crate::{
     draft::Draft,
     remote::{SendText, Upload},
 };
-use std::sync::Arc;
+use std::{cell::OnceCell, ops::Range, sync::Arc};
 use uuid::Uuid;
 
 type Attachment = Option<Arc<Upload>>;
@@ -39,11 +39,53 @@ impl Original {
     }
 }
 
+// Recoverable input survives many composer repaints unchanged. Cache only
+// the display coordinates in the existing immutable owner, not a second
+// text/filename allocation or another owner of the recovery data.
+enum Caption {
+    Text(Range<usize>),
+    File(usize),
+}
+
+struct Retained {
+    id: Uuid,
+    original: Original,
+    caption: OnceCell<Caption>,
+}
+
+impl Retained {
+    fn new(id: Uuid, original: Original) -> Self {
+        Self { id, original, caption: OnceCell::new() }
+    }
+
+    fn caption(&self) -> &str {
+        let source = self.original.text();
+        let name = self.original.file.as_ref().map_or("", |file| file.name.as_str());
+        match self.caption.get_or_init(|| {
+            let mut file = false;
+            let shown = draft_caption(source, || {
+                file = true;
+                name
+            });
+            if file {
+                Caption::File(shown.len())
+            } else {
+                // The formatter returned a slice of the immutable text.
+                let start = shown.as_ptr().addr() - source.as_ptr().addr();
+                Caption::Text(start..start + shown.len())
+            }
+        }) {
+            Caption::Text(range) => &source[range.clone()],
+            Caption::File(end) => &name[..*end],
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Submissions {
     pending: Option<Original>,
     pending_edit: Option<String>,
-    retained: Vec<(Uuid, Original)>,
+    retained: Vec<Retained>,
 }
 impl Submissions {
     pub fn begin(
@@ -86,7 +128,7 @@ impl Submissions {
         let mut input = Draft::default();
         input.paste(text);
         let id = Uuid::new_v4();
-        self.retained.push((id, Original { input, file: None, sending: None }));
+        self.retained.push(Retained::new(id, Original { input, file: None, sending: None }));
         if show {
             self.restore(id, editor, file);
         }
@@ -105,7 +147,7 @@ impl Submissions {
         if editor.text.is_empty() && file.is_none() {
             old.restore(editor, file);
         } else {
-            self.retained.push((Uuid::new_v4(), old));
+            self.retained.push(Retained::new(Uuid::new_v4(), old));
         }
         true
     }
@@ -114,21 +156,16 @@ impl Submissions {
     }
     /// The bounded captions painted in the unsent-draft drawer.
     pub fn drafts(&self) -> impl Iterator<Item = (Uuid, &str)> {
-        self.retained.iter().map(|(id, draft)| {
-            let caption = draft_caption(draft.text(), || {
-                draft.file.as_ref().map_or("", |f| f.name.as_str())
-            });
-            (*id, caption)
-        })
+        self.retained.iter().map(|draft| (draft.id, draft.caption()))
     }
     pub fn restore(&mut self, id: Uuid, editor: &mut Draft, file: &mut Attachment) {
-        let Some(index) = self.retained.iter().position(|d| d.0 == id) else {
+        let Some(index) = self.retained.iter().position(|d| d.id == id) else {
             return;
         };
-        let (_, old) = self.retained.remove(index);
+        let old = self.retained.remove(index).original;
         if !editor.text.is_empty() || file.is_some() {
             self.retained
-                .push((Uuid::new_v4(), Original::take(editor, file)));
+                .push(Retained::new(Uuid::new_v4(), Original::take(editor, file)));
         }
         old.restore(editor, file);
     }
@@ -231,6 +268,36 @@ mod tests {
             let expected = text.trim().lines().next().unwrap_or(attachment)
                 .chars().take(200).collect::<String>();
             assert_eq!(draft_caption(&text, || attachment), expected);
+        }
+    }
+
+    #[test]
+    fn immutable_recovery_caption_reuses_exact_source_or_attachment_after_restore() {
+        for text in [
+            "\u{3000}".repeat(50_000),
+            "\r\n\u{3000}".repeat(20_000) + "Начало 🦀\r\nПродолжение",
+            format!("{}{}", "界🪶".repeat(300), " ".repeat(64 * 1024)),
+            "short".into(),
+        ] {
+            let mut drafts = Submissions::default();
+            let mut editor = Draft::default();
+            let mut file = Some(Arc::new(Upload {name: "Пример 🪶.txt".repeat(100),bytes:vec![1]}));
+            drafts.begin_edit("earlier queue input");
+            drafts.finish_edit(false, &mut editor, &mut file);
+            let first = drafts.drafts().next().unwrap().0;
+            editor.paste(text.clone());
+            let expected = text.trim().lines().next().unwrap_or(&file.as_ref().unwrap().name)
+                .chars().take(200).collect::<String>();
+            let ptr = editor.text.as_ptr();
+            drafts.restore(first, &mut editor, &mut file);
+            assert_eq!(editor.text, "earlier queue input");
+            let (saved, shown) = drafts.drafts().next().unwrap();
+            assert_eq!(shown, expected);
+            assert_eq!(drafts.drafts().next().unwrap().1, expected);
+            assert!(drafts.retained[0].caption.get().is_some());
+            drafts.restore(saved, &mut editor, &mut file);
+            assert_eq!(editor.text, text);
+            assert_eq!(editor.text.as_ptr(), ptr);
         }
     }
 

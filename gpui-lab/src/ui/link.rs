@@ -66,6 +66,10 @@ impl Chat {
         }
         if projects_changed || labels_changed {
             self.session_search.get_mut().invalidate();
+        } else {
+            // A fresh catalog can change running badges without moving rows
+            // or altering labels. It also supersedes any older watch memo.
+            self.session_search.get_mut().invalidate_activity();
         }
         self.folders_supported = folders;
     }
@@ -551,8 +555,11 @@ impl Chat {
                                 state.title = chat.selected_title().to_owned();
                             }
                             let previous = chat.ready.then_some(&chat.thread.tail);
-                            if chat.session_summary_hint.apply(&mut chat.sessions, &state, previous) {
+                            let summary = chat.session_summary_hint.apply(&mut chat.sessions, &state, previous);
+                            if summary.title_changed {
                                 chat.session_search.get_mut().invalidate();
+                            } else if summary.running_changed {
+                                chat.session_search.get_mut().invalidate_activity();
                             }
                             chat.replace(state, !chat.ready && !resume, w, cx);
                             chat.ready = true;

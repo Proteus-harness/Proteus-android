@@ -3,6 +3,7 @@
 use crate::catalog::{SessionGroup, SessionSearch};
 use crate::wire::{Chat, State};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
     rc::Rc,
@@ -109,6 +110,9 @@ pub(crate) struct SessionLayout {
     sections: Vec<Section>,
     hits: Vec<usize>,
     pub len: usize,
+    // Layout identity fences membership; a catalog/watch activity edge
+    // separately retires the observations without rebuilding the search.
+    wide_busy: RefCell<Vec<(usize, bool)>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,6 +136,35 @@ impl SessionLayout {
         };
         let section = &self.sections[index];
         if section.open { return false; }
+        if section.count >= 256 {
+            // A running first member already settles the badge, including
+            // filtered/scattered groups. Don't consult a memo in that case.
+            return cards[section.first].running
+                || self.wide_folder_busy(section, groups, cards);
+        }
+        self.scan_folder_busy(section, groups, cards)
+    }
+
+    #[inline(never)]
+    fn wide_folder_busy<T>(
+        &self, section: &Section, groups: &[SessionGroup], cards: &[SessionEntry<T>],
+    ) -> bool {
+        const MAX_CACHED: usize = 32;
+        let mut cache = self.wide_busy.borrow_mut();
+        if let Some((_, running)) = cache.iter().find(|&&(row, _)| row == section.row) {
+            return *running;
+        }
+        let running = self.scan_folder_busy(section, groups, cards);
+        if cache.len() == MAX_CACHED {
+            cache.remove(0);
+        }
+        cache.push((section.row, running));
+        running
+    }
+
+    fn scan_folder_busy<T>(
+        &self, section: &Section, groups: &[SessionGroup], cards: &[SessionEntry<T>],
+    ) -> bool {
         if self.hits.is_empty() {
             groups[section.group].indexes().any(|i| cards[i].running)
         } else {
@@ -155,8 +188,7 @@ impl SessionLayout {
         }
         let offset = row - section.row - 1;
         let index = if self.hits.is_empty() {
-            // Both contiguous and scattered indexes are mapped ranges.
-            groups.get(section.group)?.indexes().nth(offset)?
+            groups.get(section.group)?.index(offset)?
         } else {
             self.hits[section.hits_start + offset]
         };
@@ -164,20 +196,31 @@ impl SessionLayout {
     }
 }
 
-/// Lives beside the catalog's existing search invalidation points. Only
-/// positions are cached: selected, running, requests and drafts are live.
+/// Lives beside the catalog's search and activity invalidation points.
+/// Selection, requests and drafts remain live; wide collapsed activity
+/// observations are retired independently of the positional layout.
 #[derive(Default)]
 pub(crate) struct SessionDrawer {
     search: SessionSearch,
     query: String,
     search_collapsed: HashSet<Uuid>,
     layout: Option<Rc<SessionLayout>>,
+    // A fold retires row addresses immediately but leaves the exact
+    // membership available until the next layout.
+    refold: Option<Rc<SessionLayout>>,
 }
 
 impl SessionDrawer {
     pub fn invalidate(&mut self) {
         self.search.invalidate();
         self.layout = None;
+        self.refold = None;
+    }
+
+    pub(crate) fn invalidate_activity(&self) {
+        if let Some(layout) = &self.layout {
+            layout.wide_busy.borrow_mut().clear();
+        }
     }
 
     pub fn current(&self, layout: &Rc<SessionLayout>) -> bool {
@@ -193,7 +236,26 @@ impl SessionDrawer {
         if !folds.remove(&project) {
             folds.insert(project);
         }
-        self.layout = None;
+        if let Some(layout) = self.layout.take() {
+            self.refold = Some(layout);
+        }
+    }
+
+    #[inline(never)]
+    fn refold<T: AsRef<str>>(
+        previous: &SessionLayout,
+        cards: &[SessionEntry<T>],
+        folds: &HashSet<Uuid>,
+    ) -> SessionLayout {
+        let mut len = 0;
+        let sections = previous.sections.iter().map(|s| {
+            let open = !folds.contains(&cards[s.first].project);
+            let row = len;
+            len += 1 + if open { s.count } else { 0 };
+            Section { row, group: s.group, first: s.first, hits_start: s.hits_start,
+                count: s.count, open }
+        }).collect();
+        SessionLayout { sections, hits: previous.hits.clone(), len, wide_busy: Default::default() }
     }
 
     pub fn rows<T: AsRef<str>>(
@@ -208,6 +270,7 @@ impl SessionDrawer {
             self.query = query.to_owned();
             self.search_collapsed.clear();
             self.layout = None;
+            self.refold = None;
         }
         if let Some(layout) = &self.layout {
             return layout.clone();
@@ -217,6 +280,11 @@ impl SessionDrawer {
         } else {
             &self.search_collapsed
         };
+        if let Some(previous) = self.refold.take() {
+            let layout = Rc::new(Self::refold(&previous, cards, folds));
+            self.layout = Some(layout.clone());
+            return layout;
+        }
         let mut filter = self.search.filter(cards, groups, query);
         let mut layout = SessionLayout::default();
         for (group, entries) in groups.iter().enumerate() {
@@ -330,6 +398,12 @@ where
 #[derive(Default)]
 pub(crate) struct SessionSummaryHint(Option<NonZeroUsize>);
 
+#[derive(Default)]
+pub(crate) struct SummaryChange {
+    pub(crate) title_changed: bool,
+    pub(crate) running_changed: bool,
+}
+
 impl SessionSummaryHint {
     pub(crate) fn clear(&mut self) {
         self.0 = None;
@@ -340,7 +414,7 @@ impl SessionSummaryHint {
         chats: &mut [SessionEntry<T>],
         state: &State,
         previous: Option<&State>,
-    ) -> bool
+    ) -> SummaryChange
     where
         T: AsRef<str> + for<'a> From<&'a str>,
     {
@@ -353,7 +427,7 @@ impl SessionSummaryHint {
                 && before.run_id.is_some() == running
                 && before.requests.len() == pending
         }) {
-            return false;
+            return SummaryChange::default();
         }
         let summary = if chats.len() < 128 {
             chats.iter_mut().find(|s| s.id.as_ref() == state.chat)
@@ -364,14 +438,15 @@ impl SessionSummaryHint {
             self.0 = index.and_then(|i| NonZeroUsize::new(i + 1));
             index.map(|i| &mut chats[i])
         };
-        let Some(summary) = summary else { return false };
+        let Some(summary) = summary else { return SummaryChange::default() };
         let title_changed = summary.title.as_ref() != state.title;
         if title_changed {
             summary.title = T::from(state.title.as_str());
         }
+        let running_changed = summary.running != running;
         summary.running = running;
         summary.pending = pending;
-        title_changed
+        SummaryChange { title_changed, running_changed }
     }
 }
 
@@ -384,7 +459,7 @@ pub(crate) fn apply_watch_summary<T>(
 where
     T: AsRef<str> + for<'a> From<&'a str>,
 {
-    SessionSummaryHint::default().apply(chats, state, previous)
+    SessionSummaryHint::default().apply(chats, state, previous).title_changed
 }
 
 #[cfg(test)]
@@ -451,6 +526,45 @@ mod drawer_tests {
     }
 
     #[test]
+    fn folding_filtered_sections_reflows_only_current_membership() {
+        let mut cards: Vec<_> = (0..5000).map(|i| entry(
+            i, (i % 11 + 1) as u128, if i % 3 == 0 { "match" } else { "other" },
+        )).collect();
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let mut folds = HashSet::new();
+        let query = "match";
+        let old = drawer.rows(&cards, &groups, query, &folds);
+        let project = cards[0].project;
+        drawer.toggle(project, &mut folds);
+        assert!(!drawer.current(&old));
+        let changed = drawer.rows(&cards, &groups, query, &folds);
+        assert!(drawer.current(&changed));
+        assert!(!drawer.current(&old));
+        assert_eq!(changed.hits, old.hits);
+        let mut fresh = SessionDrawer::default();
+        let _ = fresh.rows(&cards, &groups, query, &folds);
+        fresh.toggle(project, &mut folds);
+        fresh.invalidate(); // force the full projection just like a catalog change
+        let expected = fresh.rows(&cards, &groups, query, &folds);
+        assert_eq!(changed.len, expected.len);
+        for i in 0..=changed.len {
+            assert_eq!(changed.line(i, &groups), expected.line(i, &groups));
+        }
+        // Multiple toggles before the next layout, then a query/catalog edge.
+        drawer.toggle(project, &mut folds);
+        drawer.toggle(project, &mut folds);
+        cards[0].title = "new".into();
+        drawer.invalidate();
+        let renamed = drawer.rows(&cards, &groups, query, &folds);
+        assert!(!renamed.hits.contains(&0));
+        drawer.toggle(project, &mut folds);
+        let other = drawer.rows(&cards, &groups, "other", &folds);
+        assert!(other.hits.iter().all(|&i| cards[i].title == "other"));
+        assert!(other.sections.iter().all(|s| s.open));
+    }
+
+    #[test]
     fn virtual_tail_and_badge_updates_reuse_the_single_project_run() {
         let mut cards: Vec<_> = (0..10_000).map(|i| entry(i, 1, "title")).collect();
         let groups = session_groups(&cards);
@@ -514,6 +628,96 @@ mod drawer_tests {
         assert!(closed.folder_busy(0, &groups, &cards));
         cards[0].running = false;
         assert!(!closed.folder_busy(0, &groups, &cards));
+    }
+
+
+    // The UI updates activity independently of the layout's title/position
+    // proof. A cached negative must not hide a new run, even after a list
+    // refresh that retained the exact same layout.
+    #[test]
+    fn wide_collapsed_activity_memo_follows_watch_and_catalog_edges() {
+        let mut cards: Vec<_> = (0..512).map(|i| entry(i, 1, "title")).collect();
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let folds = HashSet::from([cards[0].project]);
+        let layout = drawer.rows(&cards, &groups, "", &folds);
+        assert!(!layout.folder_busy(0, &groups, &cards));
+        assert_eq!(*layout.wide_busy.borrow(), [(0, false)]);
+
+        let start = State {
+            chat: cards[511].id.clone(), title: cards[511].title.clone(),
+            run_id: Some("run".into()), ..Default::default()
+        };
+        let mut hint = SessionSummaryHint::default();
+        let change = hint.apply(&mut cards, &start, None);
+        assert!(!change.title_changed && change.running_changed);
+        drawer.invalidate_activity();
+        assert!(layout.folder_busy(0, &groups, &cards));
+        assert_eq!(*layout.wide_busy.borrow(), [(0, true)]);
+        let same = hint.apply(&mut cards, &start, Some(&start));
+        assert!(!same.title_changed && !same.running_changed);
+        assert!(drawer.current(&layout));
+
+        let finish = State { run_id: None, ..start.clone() };
+        let change = hint.apply(&mut cards, &finish, Some(&start));
+        assert!(!change.title_changed && change.running_changed);
+        drawer.invalidate_activity();
+        assert!(!layout.folder_busy(0, &groups, &cards));
+
+        let list: Vec<_> = cards.iter().enumerate().map(|(i, card)| Chat {
+            id: card.id.clone(), title: card.title.clone(), workspace: card.workspace.clone(),
+            project: card.project, running: i == 510, pending: 0, updated_at_ms: 0,
+        }).collect();
+        assert_eq!(refresh_session_cards(&mut cards, list, None), (false, false));
+        drawer.invalidate_activity();
+        assert!(layout.folder_busy(0, &groups, &cards));
+        assert!(Rc::ptr_eq(&layout, &drawer.rows(&cards, &groups, "", &folds)));
+    }
+
+    #[test]
+    fn wide_filtered_activity_cache_respects_matching_scattered_members() {
+        let mut cards: Vec<_> = (0..1200).map(|i| entry(
+            i, 1 + (i % 2) as u128, if i % 4 == 0 { "match" } else { "other" },
+        )).collect();
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let mut folds = HashSet::from([cards[0].project]);
+        let ordinary = drawer.rows(&cards, &groups, "", &folds);
+        assert!(!ordinary.folder_busy(0, &groups, &cards));
+        let _ = drawer.rows(&cards, &groups, "match", &folds);
+        drawer.toggle(cards[0].project, &mut folds);
+        let filtered = drawer.rows(&cards, &groups, "match", &folds);
+        assert!(!drawer.current(&ordinary));
+        assert!(!filtered.folder_busy(0, &groups, &cards));
+        cards[1198].running = true; // same folder, excluded by query
+        drawer.invalidate_activity();
+        assert!(!filtered.folder_busy(0, &groups, &cards));
+        cards[1196].running = true; // same folder, included by query
+        drawer.invalidate_activity();
+        assert!(filtered.folder_busy(0, &groups, &cards));
+        cards[1196].running = false;
+        drawer.invalidate_activity();
+        assert!(!filtered.folder_busy(0, &groups, &cards));
+        assert!(drawer.rows(&cards, &groups, "", &folds).folder_busy(0, &groups, &cards));
+    }
+
+    #[test]
+    fn collapsed_activity_cache_is_bounded_and_does_not_scan_the_open_folder() {
+        let cards: Vec<_> = (0..40 * 256).map(|i| entry(i, (i / 256 + 1) as u128, "title")).collect();
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let mut folds: HashSet<_> = cards.iter().map(|card| card.project).collect();
+        folds.remove(&cards[0].project);
+        let layout = drawer.rows(&cards, &groups, "", &folds);
+        assert!(!layout.folder_busy(0, &groups, &cards));
+        assert!(layout.wide_busy.borrow().is_empty());
+        for row in 257..layout.len {
+            assert!(!layout.folder_busy(row, &groups, &cards));
+        }
+        assert_eq!(layout.wide_busy.borrow().len(), 32);
+        assert!(layout.wide_busy.borrow().capacity() <= 32);
+        drawer.invalidate_activity();
+        assert!(layout.wide_busy.borrow().is_empty());
     }
 
     #[test]
@@ -696,7 +900,7 @@ fn cached_watch_summary_resolves_the_exact_first_session_after_catalog_refresh()
     };
     let mut entries = prepare_catalog::<std::sync::Arc<str>>((0..140).map(row).collect());
     let mut hint = SessionSummaryHint::default();
-    assert!(hint.apply(&mut entries, &state, None));
+    assert!(hint.apply(&mut entries, &state, None).title_changed);
     assert_eq!(hint.0.map(std::num::NonZeroUsize::get), Some(139));
     assert!(entries[138].running);
 
@@ -707,16 +911,16 @@ fn cached_watch_summary_resolves_the_exact_first_session_after_catalog_refresh()
     refreshed[3].id = state.chat.clone();
     refresh_session_cards(&mut entries, refreshed, Some(&state));
     let renamed = State { title: "Watched replacement".into(), run_id: None, ..state.clone() };
-    assert!(hint.apply(&mut entries, &renamed, Some(&state)));
+    assert!(hint.apply(&mut entries, &renamed, Some(&state)).title_changed);
     assert_eq!(hint.0.map(std::num::NonZeroUsize::get), Some(4));
     assert_eq!(entries[3].title.as_ref(), "Watched replacement");
     assert_eq!(entries[138].title.as_ref(), "Title 138");
 
     let other = State { chat: "row-139".into(), title: "another".into(), ..State::default() };
-    assert!(hint.apply(&mut entries, &other, Some(&renamed)));
+    assert!(hint.apply(&mut entries, &other, Some(&renamed)).title_changed);
     assert_eq!(entries[139].title.as_ref(), "another");
-    assert!(!hint.apply(&mut entries, &other, Some(&other)));
+    assert!(!hint.apply(&mut entries, &other, Some(&other)).title_changed);
     let missing = State { chat: "unknown".into(), ..other };
-    assert!(!hint.apply(&mut entries, &missing, None));
+    assert!(!hint.apply(&mut entries, &missing, None).title_changed);
     assert!(hint.0.is_none());
 }

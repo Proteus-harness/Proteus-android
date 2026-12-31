@@ -405,6 +405,30 @@ fn selection_bytes(text: &str, anchor: usize, head: usize) -> Range<usize> {
     from_utf16(text, anchor.min(head)..anchor.max(head), true)
 }
 
+// Android sends the selection and composing region in one transaction.
+// On a long draft those nearby ranges share the same expensive prefix.
+// Prove a small encompassing UTF-8 slice once, then round both boundaries
+// inside it with the existing edit/caret rules.
+#[inline(never)]
+fn nearby_composing_ranges(
+    text: &str, anchor: usize, head: usize, mark_start: usize, mark_end: usize,
+) -> Option<(Range<usize>, Range<usize>)> {
+    const SHARED_PREFIX_UNITS: usize = 8 * 1024;
+    const MAX_LOCAL_UNITS: usize = 1024;
+    let start = anchor.min(head).min(mark_start).min(mark_end);
+    let end = anchor.max(head).max(mark_start).max(mark_end);
+    if start < SHARED_PREFIX_UNITS || end - start > MAX_LOCAL_UNITS {
+        return None;
+    }
+    let (bytes, units) = from_utf16_ranges(text, start..end, true);
+    let slice = &text[bytes.clone()];
+    let local = |a: usize, b: usize| {
+        let range = selection_bytes(slice, a.saturating_sub(units.start), b.saturating_sub(units.start));
+        bytes.start + range.start..bytes.start + range.end
+    };
+    Some((local(anchor, head), local(mark_start, mark_end)))
+}
+
 impl Draft {
     pub(crate) fn select_utf16(&mut self, anchor: usize, head: usize) {
         self.selection = selection_bytes(&self.text, anchor, head);
@@ -426,6 +450,15 @@ impl Draft {
     // One complete EditText transaction. Only the first seven separators are
     // protocol; arbitrary user text (including colons and NUL) follows.
     pub(crate) fn apply_proxy_edit(&mut self, token: u64, event: &str) -> bool {
+        if self.text.len() >= 8 * 1024 {
+            self.proxy_transaction::<true>(token, event)
+        } else {
+            self.proxy_transaction::<false>(token, event)
+        }
+    }
+
+    #[inline(never)]
+    fn proxy_transaction<const PAIR: bool>(&mut self, token: u64, event: &str) -> bool {
         let mut parts = event.splitn(8, ':');
         let mut number = || parts.next()?.parse::<u64>().ok();
         let (Some(id), Some(anchor), Some(head), Some(start), Some(end), Some(a), Some(b)) =
@@ -437,9 +470,30 @@ impl Draft {
         if a != b || !text.is_empty() {
             self.edit(Some(a as usize..b as usize), text, false, None);
         }
+        if PAIR && start < end && self.text.len() >= 8 * 1024
+            && self.apply_nearby_composing_ranges(
+                anchor as usize, head as usize, start as usize, end as usize,
+            )
+        {
+            return true;
+        }
         self.select_utf16(anchor as usize, head as usize);
         self.marked = (start < end).then(|| selection_bytes(&self.text, start as usize, end as usize))
             .filter(|r| !r.is_empty());
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_nearby_composing_ranges(
+        &mut self, anchor: usize, head: usize, start: usize, end: usize,
+    ) -> bool {
+        let Some((selection, marked)) = nearby_composing_ranges(&self.text, anchor, head, start, end) else {
+            return false;
+        };
+        self.reversed = anchor > head && !selection.is_empty();
+        self.selection = selection;
+        self.marked = (!marked.is_empty()).then_some(marked);
         true
     }
 
@@ -1859,6 +1913,46 @@ mod ime_proxy_tests {
         assert!(d.apply_proxy_edit(1, "1:1:1:0:0:1:3:"));
         assert_eq!(d.text, "яz");
         assert_eq!(d.selection, 2..2);
+    }
+
+    #[test]
+    fn nearby_composing_selection_preserves_edit_rounding_and_reuses_prefix() {
+        use super::{nearby_composing_ranges, selection_bytes};
+        for prefix in [
+            "x".repeat(8192),
+            "Д".repeat(8192),
+            "🦀".repeat(8192),
+            "aЯ🧪".repeat(4096),
+        ] {
+            let base = prefix.encode_utf16().count();
+            let text = prefix + "я😀z🦀👩‍🚀";
+            for a in base - 2..=base + 14 {
+                for b in base - 2..=base + 14 {
+                    for m in [base-1, base+1, base+2, base+6, base+13] {
+                        for n in [m, m + 1, m + 3] {
+                            if let Some((selection, mark)) = nearby_composing_ranges(&text, a, b, m, n) {
+                                assert_eq!(selection, selection_bytes(&text, a, b));
+                                assert_eq!(mark, selection_bytes(&text, m, n));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut d = Draft::default();
+            d.paste(text.clone());
+            let revision = d.text_revision();
+            for (a, b, m, n) in [(base+2,base+2,base+1,base+3), (base+3,base+1,base+2,base+4),
+                (base+14,base+12,base+13,base+15), (usize::MAX-2,usize::MAX-1,usize::MAX-3,usize::MAX)]
+            {
+                assert!(d.apply_proxy_edit(9, &format!("9:{a}:{b}:{m}:{n}:0:0:")));
+                let selection = selection_bytes(&text, a, b);
+                let mark = selection_bytes(&text, m, n);
+                assert_eq!(d.selection, selection);
+                assert_eq!(d.reversed, a > b && !selection.is_empty());
+                assert_eq!(d.marked, (!mark.is_empty()).then_some(mark));
+                assert_eq!(d.text_revision(), revision);
+            }
+        }
     }
 
     #[test]
