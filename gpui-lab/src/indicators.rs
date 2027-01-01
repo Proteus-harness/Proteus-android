@@ -1,5 +1,5 @@
 //! Widget display settings belong to the phone, never to the Desktop session.
-use crate::wire::TurnInfo;
+use crate::wire::{CacheStats, Setting, TurnInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -14,9 +14,9 @@ pub enum Ring {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Usage {
+    #[default]
     Title,
     Icon,
-    #[default]
     Cache,
     Input,
     Output,
@@ -47,7 +47,7 @@ impl Default for Preferences {
             hide_empty_speed: true,
             hide_zero_credits: true,
             decimal_speed: false,
-            usage: Usage::Cache,
+            usage: Usage::default(),
             exact_tokens: false,
             bare_tokens: false,
         }
@@ -71,59 +71,102 @@ impl Preferences {
             Some(n) => format!("{:.0} TPS", n.round()),
         }
     }
-    pub fn tokens(&self, turn: Option<&TurnInfo>) -> String {
-        let count = |value: Option<u64>| {
-            let Some(n) = value else {
-                return "—".to_string();
-            };
-            let Ok(n) = i64::try_from(n) else {
-                return n.to_string();
-            };
-            if self.exact_tokens {
-                crate::context::format::exact(Some(n))
-            } else {
-                compact_tokens(Some(n))
-            }
+    pub fn speed_label(&self, turn: Option<&TurnInfo>, live: Option<&TurnInfo>) -> String {
+        let mut label = self.speed(turn.and_then(|t| t.tps));
+        if is_live(turn, live) {
+            label.insert(0, '≈');
+        }
+        label
+    }
+
+    /// Only a session snapshot may supply numbers on this face. Missing
+    /// measurements select the ordinary icon + title, not a zero or a dash.
+    pub fn usage_face(&self, totals: Option<&TurnInfo>, cache: Option<&CacheStats>) -> UsageFace {
+        let input = totals.and_then(|t| t.input_tokens);
+        let output = totals.and_then(|t| t.output_tokens);
+        let count = |value: u64| match i64::try_from(value) {
+            Err(_) => value.to_string(),
+            Ok(n) if self.exact_tokens => crate::context::format::exact(Some(n)),
+            Ok(n) => compact_tokens(Some(n)),
         };
-        let cache = || {
-            turn.and_then(crate::context::cache_percent)
-                .unwrap_or_else(|| "—".into())
-        };
-        let input = || count(turn.and_then(|t| t.input_tokens));
-        let output = || count(turn.and_then(|t| t.output_tokens));
-        match self.usage {
-            Usage::Icon => String::new(),
-            Usage::Title => "Объём".to_owned(),
-            Usage::Input => input(),
-            Usage::Output => output(),
-            Usage::Cache => cache(),
+        let hit = || session_hit(cache).map(|n| format!("{n}%"));
+        let text = match self.usage {
+            Usage::Title => None,
+            Usage::Icon => return UsageFace::Icon,
+            Usage::Input => input.map(count),
+            Usage::Output => output.map(count),
+            Usage::Cache => hit(),
+            Usage::All if input.is_none() && output.is_none() => None,
             Usage::All => {
-                // The full badge is formatted on the phone for each visible
-                // update. Write the cache, blanks and short numbers into the
-                // final label, retaining the shared formatters for wide counts.
-                let cache = std::fmt::from_fn(|out| {
-                    match turn.and_then(|t| {
-                        crate::turn_caption::cache_hit_percent(t.cached_input_tokens?, t.input_tokens?)
-                    }) {
-                        Some(percent) => write!(out, "{percent}%"),
-                        None => out.write_str("—"),
-                    }
-                });
-                let amount = |value: Option<u64>| std::fmt::from_fn(move |out| match value {
-                    None => out.write_str("—"),
-                    Some(n) if n < 1000 || n > i64::MAX as u64 => write!(out, "{n}"),
-                    _ => out.write_str(&count(value)),
-                });
-                let input = amount(turn.and_then(|t| t.input_tokens));
-                let output = amount(turn.and_then(|t| t.output_tokens));
-                if self.bare_tokens {
+                let dash = || "—".to_owned();
+                let cache = hit().unwrap_or_else(dash);
+                let input = input.map(count).unwrap_or_else(dash);
+                let output = output.map(count).unwrap_or_else(dash);
+                Some(if self.bare_tokens {
                     format!("{cache} · {input} · {output}")
                 } else {
                     format!("Cache hit {cache} · Вх {input} · Вых {output}")
-                }
+                })
             }
-        }
+        };
+        text.map_or(UsageFace::Title, UsageFace::Text)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UsageFace {
+    Title,
+    Icon,
+    Text(String),
+}
+
+/// Total input may include requests without a cache measurement. Only
+/// cache.input and cache.hits describe the same population of requests.
+pub(crate) fn session_hit(cache: Option<&CacheStats>) -> Option<impl std::fmt::Display + use<>> {
+    let c = cache?;
+    crate::turn_caption::cache_hit_percent(c.hits, c.input)
+}
+
+pub(crate) fn rate_percent(value: Option<f64>) -> Option<String> {
+    let ratio = value.filter(|n| (0.0..=1.0).contains(n))?;
+    let tenths = (ratio * 1000.).round() as u16;
+    Some(match tenths {
+        0 if ratio > 0. => "<0,1 %".into(),
+        1000 if ratio < 1. => ">99,9 %".into(),
+        n if n % 10 == 0 => format!("{} %", n / 10),
+        n => format!("{},{} %", n / 10, n % 10),
+    })
+}
+
+pub(crate) fn is_live(turn: Option<&TurnInfo>, live: Option<&TurnInfo>) -> bool {
+    turn.zip(live).is_some_and(|(a, b)| std::ptr::eq(a, b))
+}
+
+/// The wire sends a model name, not the Desktop route ID. Do not attribute a
+/// bare name shared by multiple providers (or a multi-model turn) to one route.
+/// `history` is newest first: a newer unmeasured answer supersedes an older one.
+pub(crate) fn speed_sample<'a>(
+    field: &Setting,
+    selected: &str,
+    live: Option<&'a TurnInfo>,
+    mut history: impl Iterator<Item = &'a TurnInfo>,
+) -> Option<&'a TurnInfo> {
+    let choice = field.options.iter().find(|o| o.value == selected && !selected.is_empty())?;
+    let name = choice.name.trim();
+    let ambiguous = field.options.iter().any(|o| o.value != selected && o.name.trim() == name);
+    let matches = |t: &TurnInfo| {
+        let model = t.model.trim();
+        !model.is_empty() && !model.contains(" · ") && (
+            (!selected.starts_with("route:") && model == selected)
+            || (!ambiguous && model == name)
+            || choice.group.as_deref().is_some_and(|group| {
+                model.strip_prefix(group).and_then(|s| s.strip_prefix('/')) == Some(name)
+            })
+        )
+    };
+    live.filter(|t| matches(t) && t.tps.is_some_and(|n| n.is_finite() && n > 0.))
+        .or_else(|| history.find(|t| matches(t))
+            .filter(|t| t.tps.is_some_and(|n| n.is_finite() && n >= 0.)))
 }
 
 pub(crate) mod quota {
@@ -294,13 +337,63 @@ mod tests {
             tps: None,
             model: String::new(),
         };
-        assert_eq!(prefs.tokens(Some(&sample)), "Cache hit 99,7% · Вх 19.2k · Вых 77");
+        let cache = CacheStats {
+            requests: 3, input: 19204, hits: 19155, unmeasured: 1,
+            mean: Some(0.5), recent: None, last: Some(1.),
+        };
+        assert_eq!(prefs.usage_face(Some(&sample), Some(&cache)),
+            UsageFace::Text("Cache hit 99,7% · Вх 19.2k · Вых 77".into()));
         prefs.exact_tokens = true;
         prefs.bare_tokens = true;
-        assert_eq!(prefs.tokens(Some(&sample)), "99,7% · 19\u{202f}204 · 77");
-        assert_eq!(prefs.tokens(None), "— · — · —");
-        let incomplete = TurnInfo {cached_input_tokens: None, ..sample};
-        assert_eq!(prefs.tokens(Some(&incomplete)), "— · 19\u{202f}204 · 77");
+        assert_eq!(prefs.usage_face(Some(&sample), Some(&cache)),
+            UsageFace::Text("99,7% · 19\u{202f}204 · 77".into()));
+        assert_eq!(prefs.usage_face(None, None), UsageFace::Title);
+        assert_eq!(prefs.usage_face(Some(&sample), None),
+            UsageFace::Text("— · 19\u{202f}204 · 77".into()));
+    }
+
+    #[test]
+    fn cache_uses_only_measured_input_and_does_not_confuse_average_with_total() {
+        let prefs = Preferences { usage: Usage::Cache, ..Default::default() };
+        let totals: TurnInfo = serde_json::from_str(r#"{"input_tokens":2000,"cached_input_tokens":100}"#).unwrap();
+        let mut cache = CacheStats {
+            requests: 3, input: 1000, hits: 100, unmeasured: 1,
+            mean: Some(0.5), recent: None, last: Some(0.),
+        };
+        let face = |c: Option<&CacheStats>| prefs.usage_face(Some(&totals), c);
+        assert_eq!(face(None), UsageFace::Title);
+        assert_eq!(face(Some(&cache)), UsageFace::Text("10%".into()));
+        assert_eq!(rate_percent(cache.mean).as_deref(), Some("50 %"));
+        assert_eq!(rate_percent(cache.last).as_deref(), Some("0 %"));
+        for n in [-0.1, 1.01, f64::NAN] { assert_eq!(rate_percent(Some(n)), None); }
+        cache.hits = 0;
+        assert_eq!(face(Some(&cache)), UsageFace::Text("0%".into()));
+        cache.input = 0;
+        assert_eq!(face(Some(&cache)), UsageFace::Title);
+    }
+
+    #[test]
+    fn tps_follows_selected_model_and_never_revives_a_superseded_measurement() {
+        let mut settings: Vec<Setting> = serde_json::from_str(include_str!("preview-options.json")).unwrap();
+        let field = &mut settings[0];
+        let turn = |name: &str, tps| TurnInfo {
+            model: name.into(), tps, input_tokens: None, output_tokens: None, cached_input_tokens: None,
+        };
+        let a = turn(&field.options[0].name, Some(24.));
+        let b = turn(&field.options[1].name, Some(12.));
+        let missing = turn(&b.model, None);
+        let prefs = Preferences::default();
+        assert!(speed_sample(field, "a", None, [&a].into_iter()).is_none()); // duplicate provider label
+        field.options.pop();
+        let speed = |id: &str, live: Option<&TurnInfo>, rows: [&TurnInfo; 2]| {
+            let sample = speed_sample(field, id, live, rows.into_iter());
+            prefs.speed_label(sample, live)
+        };
+        assert_eq!(speed("b", Some(&a), [&a, &a]), "— TPS");
+        assert_eq!(speed("b", None, [&a, &b]), "12 TPS");
+        assert_eq!(speed("b", None, [&missing, &b]), "— TPS");
+        assert_eq!(speed("b", Some(&b), [&a, &missing]), "≈12 TPS");
+        assert_eq!(speed("a", Some(&missing), [&a, &b]), "24 TPS");
     }
 
     #[test]
@@ -384,8 +477,8 @@ mod tests {
             r#"{"input_tokens":23000000,"cached_input_tokens":11500000,"output_tokens":521}"#,
         )
         .unwrap();
-        assert_eq!(b.indicators.tokens(Some(&t)), "50% · 23m · 521");
-        assert_eq!(Preferences::default().tokens(None), "—");
+        assert_eq!(b.indicators.usage_face(Some(&t), None), UsageFace::Text("— · 23m · 521".into()));
+        assert_eq!(Preferences::default().usage_face(None, None), UsageFace::Title);
         assert_eq!(Preferences::default().speed(Some(0.02)), "<1 TPS");
         let bad = Appearance::load(r#"{"corners":5,"indicators":{"quota":"unknown"}}"#);
         assert_eq!(bad.corners, 5.);

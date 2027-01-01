@@ -298,11 +298,17 @@ impl Chat {
                 }
                 TranscriptFlag::AutoScroll => {
                     chat.look.autoscroll = value;
-                    chat.list.set_follow_mode(if value {
-                        FollowMode::Tail
-                    } else {
-                        FollowMode::Normal
-                    });
+                    // GPUI's Tail setter itself jumps to the end. Arm it but
+                    // restore the exact top unless the last row is already here.
+                    let top = chat.list.logical_scroll_top();
+                    let viewport = chat.list.viewport_bounds();
+                    let at_end = viewport.size.height > px(0.) && chat.list.item_count()
+                        .checked_sub(1).and_then(|i| chat.list.bounds_for_item(i))
+                        .is_some_and(|b| b.bottom() <= viewport.bottom() + px(0.5));
+                    chat.list.set_follow_mode(if value { FollowMode::Tail } else { FollowMode::Normal });
+                    if value && !at_end && top.item_ix < chat.items.len() {
+                        chat.list.scroll_to(top);
+                    }
                 }
             },
         )
@@ -464,7 +470,12 @@ impl Chat {
     fn apply_selection(&mut self, field: &dyn choices::Choice, index: usize, cx: &mut Context<Self>) {
         self.motion_menu = None;
         let motion = self.look.motion;
+        let scale = self.look.ui_percent;
         if field.set(&mut self.look, index) {
+            if self.look.ui_percent != scale {
+                crate::host::set_ui_scale_percent(self.look.ui_percent);
+                self.list.remeasure();
+            }
             if self.look.motion != motion {
                 cx.set_global(self.look.motion);
                 if let Some(view) = &self.thinking {
@@ -480,12 +491,13 @@ impl Chat {
         let owner = self.settings_nav.page;
         let target = match owner {
             Page::Widget(widget, _) => Page::Widget(widget, Some(index)),
+            Page::Tab(Tab::Chat) => owner,
             _ => Page::Tab(Tab::Appearance),
         };
-        let open = owner == target && self.motion_menu.is_some();
+        let open = owner == target && self.motion_menu.is_some() && self.choice_index == index;
         let title = field.title();
         let current = field.current(&self.look);
-        let label = field.label(current);
+        let label: SharedString = if current == field.len() { format!("{}%", self.look.ui_percent).into() } else { field.label(current).into() };
         let default = field.current(&Appearance::default());
         let reset = (current != default).then(|| {
             self.reset_mark(("reset-choice", index), title, cx, move |chat, cx| {
@@ -499,6 +511,7 @@ impl Chat {
             .on_click(cx.listener(move |chat, _, _, cx| {
                 cx.stop_propagation();
                 if chat.settings_idle(owner) {
+                    chat.choice_index = index;
                     chat.settings_nav.page = target;
                     chat.motion_anchor = anchor.clone();
                     chat.motion_menu = Some(anchor.get());
@@ -550,6 +563,8 @@ impl Chat {
         let owner = self.settings_nav.page;
         let (field, key) = match owner {
             Page::Tab(Tab::Providers) => return self.effort_options(frame, w, cx),
+            Page::Tab(Tab::Chat) => (choices::SEND, 0),
+            Page::Tab(Tab::Appearance) if self.choice_index == 1 => (choices::SCALE, 1),
             Page::Tab(Tab::Appearance) => (choices::MOTION, 0),
             Page::Widget(widget, Some(i)) => (choices::for_widget(widget)[i], i + 1),
             _ => return div(),
@@ -695,13 +710,16 @@ impl Chat {
             .gap_5()
             .child(section("Диалог").child(dialog))
             .child(self.caption_options(cx))
+            .child(section("Поле ввода")
+                .child(self.card().child(self.selector(0, choices::SEND, cx)))
+                .child(small().child("Для внешней клавиатуры. Shift+Enter и клавиша ввода на экране переносят строку.")))
     }
 
     fn appearance_options(&self, cx: &Context<Self>) -> Div {
         let appearance = self
             .card()
             .child(self.theme_link(cx))
-            .child(cell(self.numeric("Масштаб интерфейса", Control::Interface, cx), true))
+            .child(cell(self.selector(1, choices::SCALE, cx), true))
             .child(cell(self.numeric("Скругление углов", Control::Radius, cx), true))
             .child(cell(self.selector(0, choices::MOTION, cx), true))
             .child(cell(
@@ -831,6 +849,10 @@ impl Chat {
             .min_w_0()
             .text_size(px(14.))
             .line_height(px(20.));
+        let shell = shell.when(self.save_failed.get(), |d| d.child(
+            small().px_3().py_1().text_color(rgb(theme().danger))
+                .child("Не удалось сохранить оформление на телефоне"),
+        ));
         let shell = if let Some(rail) = sidebar {
             shell.flex_row().child(
                 col()
@@ -945,13 +967,6 @@ impl Chat {
     fn numeric(&self, title: &'static str, control: Control, cx: &Context<Self>) -> Div {
         let defaults = Appearance::default();
         let (min, max, value, unit, changed) = match control {
-            Control::Interface => (
-                85,
-                130,
-                self.scrub(control).map_or(self.look.ui_percent as usize, |n| 85 + n * 5),
-                "%",
-                self.look.ui_percent != defaults.ui_percent,
-            ),
             Control::Font => (
                 12,
                 22,
@@ -987,7 +1002,7 @@ impl Chat {
             )
         });
         let owner = self.settings_nav.page;
-        let stride = if control == Control::Interface { 5 } else { 1 };
+        let stride = 1;
         let step = |increase: bool| {
             let entity = cx.entity();
             move |_: Option<&accesskit::ActionData>, _: &mut Window, cx: &mut App| {
@@ -1011,15 +1026,11 @@ impl Chat {
             .aria_max_numeric_value(max as f64)
             .aria_numeric_value(value as f64)
             .aria_value(format!("{value} {unit}"));
-        // Keep the live font preview, but reserve space at the largest size
-        // so neither a new digit nor the preview itself moves the track.
-        let label = |size: f32| div().when(control == Control::Font, |d| {
-            d.text_size(px(size)).line_height(px(max as f32))
-        });
+        // Keep numeric controls at the interface size, not the chat font size.
         let slider = shared::settings_slider(
             track,
-            label(self.chat_size()).child(format!("{value} {unit}")),
-            label(max as f32).child(format!("{} {unit}", "0".repeat(max.to_string().len()))),
+            div().child(format!("{value} {unit}")),
+            div().child(format!("{} {unit}", "0".repeat(max.to_string().len()))),
         )
         .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
         slider_row(title, reset, self.form_height(), slider)
@@ -1028,10 +1039,7 @@ impl Chat {
     fn commit_size(&mut self, key: Control, position: Option<usize>) {
         if write_size(&mut self.look, key, position) {
             self.persist();
-            if key == Control::Interface {
-                crate::host::set_ui_scale_percent(self.look.ui_percent);
-            }
-            if matches!(key, Control::Font | Control::Interface) {
+            if matches!(key, Control::Font) {
                 self.list.remeasure();
             }
         }

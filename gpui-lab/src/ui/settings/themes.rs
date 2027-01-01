@@ -18,6 +18,17 @@ fn swatch(colors: &Palette) -> Div {
 }
 
 impl Chat {
+    pub(in crate::ui) fn set_palette(&mut self, dark: bool, cx: &mut Context<Self>) {
+        self.look.resolve_theme(dark);
+        if self.look.theme != theme().name {
+            palette::select(&self.look.theme);
+            self.os.bar_icons(!dark);
+            cx.refresh_windows();
+        }
+        self.persist();
+        cx.notify();
+    }
+
     pub(super) fn theme_link(&self, cx: &Context<Self>) -> Stateful<Div> {
         form_line(self.form_height())
             .id("choose-theme")
@@ -50,15 +61,33 @@ impl Chat {
     }
 
     pub(super) fn theme_options(&self, cx: &Context<Self>) -> Div {
-        let mut page = col().gap_5();
-        for (dark, name) in [(true, "Тёмные"), (false, "Светлые")] {
+        let mut modes = self.card();
+        for (index, (system, dark, title)) in [
+            (true, false, "Как в системе"), (false, true, "Тёмная"), (false, false, "Светлая"),
+        ].into_iter().enumerate() {
+            let active = system == self.look.system_theme && (system || dark == theme().dark);
+            let option = form_line(self.form_height()).id(("theme-mode", index))
+                .role(Role::Button).aria_label(title).aria_selected(active)
+                .rounded(self.control_radius()).active(|d| d.bg(rgb(theme().hover)))
+                .child(div().flex_1().child(title))
+                .when(active, |r| r.child(icon("check", 16., theme().ink)))
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    if chat.settings_idle(Page::Theme) {
+                        chat.look.system_theme = system;
+                        chat.set_palette(if system { chat.os.dark_mode() } else { dark }, cx);
+                    }
+                }));
+            modes = modes.child(cell(option, index != 0));
+        }
+        let mut page = col().gap_5().child(section("Тема").child(modes));
+        for (dark, name) in [(true, "Тёмная палитра"), (false, "Светлая палитра")] {
             let mut card = self.card();
             for (i, colors) in palette::THEMES
                 .iter()
                 .filter(|c| c.dark == dark)
                 .enumerate()
             {
-                let current = colors.name == self.look.theme;
+                let current = colors.name == if dark { &self.look.dark_palette } else { &self.look.light_palette };
                 let line = form_line(self.form_height())
                     .id(colors.name)
                     .role(Role::Button)
@@ -70,15 +99,11 @@ impl Chat {
                     .child(div().min_w_0().flex_1().child(colors.label))
                     .when(current, |r| r.child(icon("check", 16., theme().ink)))
                     .on_click(cx.listener(move |chat, _, _, cx| {
-                        if !chat.settings_idle(Page::Theme) || chat.look.theme == colors.name {
+                        if !chat.settings_idle(Page::Theme) {
                             return;
                         }
-                        chat.look.theme = colors.name.to_owned();
-                        palette::select(colors.name);
-                        chat.os.bar_icons(!colors.dark);
-                        chat.persist();
-                        cx.refresh_windows();
-                        cx.notify();
+                        chat.look.prefer_palette(colors.name);
+                        chat.set_palette(if chat.look.system_theme { chat.os.dark_mode() } else { dark }, cx);
                     }));
                 card = card.child(cell(line, i > 0));
             }

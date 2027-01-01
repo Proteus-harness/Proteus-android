@@ -72,6 +72,14 @@ impl Chat {
         .occlude()
         .child(div().flex_1().min_w_0().whitespace_normal().child(text))
         .child(
+            self.icon_target("copy-action", "Копировать", "copy", theme().dim)
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    if chat.receipts.serial == serial {
+                        chat.copy(text.to_owned(), usize::MAX, false, cx);
+                    }
+                })),
+        )
+        .child(
             self.icon_target("close-action", "Закрыть", "x", theme().dim)
                 .on_click(cx.listener(move |chat, _, _, cx| {
                     if chat.receipts.serial == serial {

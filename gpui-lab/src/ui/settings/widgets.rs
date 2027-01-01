@@ -64,22 +64,23 @@ impl Chat {
                         }
                     ),
                     "pin",
-                    placement.pinned,
+                    placement.visible && placement.pinned,
                     metrics::FACE_HEIGHT,
                 )
-                .aria_toggled(placement.pinned.into())
-                .on_click(cx.listener(move |chat, _, _, cx| {
-                    if chat.settings_idle(Page::Tab(Tab::Widgets)) {
-                        let p = chat.look.widgets.entry_mut(widget);
-                        p.pinned = !p.pinned;
+                .aria_toggled((placement.visible && placement.pinned).into())
+                .when(!placement.visible, |d| d.opacity(0.4))
+                .when(placement.visible, |d| d.on_click(cx.listener(move |chat, _, _, cx| {
+                    if chat.settings_idle(Page::Tab(Tab::Widgets)) && chat.look.widgets.toggle_pin(widget) {
                         chat.persist();
                         cx.notify();
                     }
-                }));
+                })));
+            let locked = placement.visible && placement.pinned;
             let switch = self
                 .button(
                     ("visible", widget as usize),
-                    &format!("Показывать: {title}"),
+                    &format!("{}: {title}", if locked { "Сначала открепите виджет" }
+                        else if placement.visible { "Скрыть виджет" } else { "Восстановить виджет" }),
                 )
                 .role(Role::Switch)
                 .aria_toggled(placement.visible.into())
@@ -88,14 +89,13 @@ impl Chat {
                 .min_h(height)
                 .justify_end()
                 .child(toggle(placement.visible, self.radii(), cx))
-                .on_click(cx.listener(move |chat, _, _, cx| {
-                    if chat.settings_idle(Page::Tab(Tab::Widgets)) {
-                        let p = chat.look.widgets.entry_mut(widget);
-                        p.visible = !p.visible;
+                .when(locked, |d| d.opacity(0.4))
+                .when(!locked, |d| d.on_click(cx.listener(move |chat, _, _, cx| {
+                    if chat.settings_idle(Page::Tab(Tab::Widgets)) && chat.look.widgets.toggle_visibility(widget) {
                         chat.persist();
                         cx.notify();
                     }
-                }));
+                })));
             rows = rows.child(cell(
                 shared::setting_line()
                     .min_h(height)
@@ -127,36 +127,29 @@ impl Chat {
             )
             .child(rows)
             .child(small().child(
-                "Удерживайте виджет в чате, чтобы переместить его. Булавка фиксирует положение.",
+                "Удерживайте виджет в чате, чтобы переместить его. Чтобы скрыть виджет, сначала открепите его.",
             ));
         let scale = self
             .card()
-            .children(self.widget_sample(None))
+            .child(self.widget_sample(None))
             .child(self.numeric("Масштаб", Control::Scale, cx));
         col().gap_5().child(scale).child(arrangement)
     }
 
-    /// Preview the actual measurements and live scale, without registering
-    /// chat hit boxes or popup anchors on the settings page.
-    fn widget_sample(&self, only: Option<Widget>) -> Option<Div> {
-        if !self.demo && self.active.is_none() {
-            return None;
-        }
-        let turn = self
-            .thread
-            .tail
-            .live_usage
-            .as_ref()
-            .or_else(|| self.thread.last_turn());
+    /// Show the live strip when possible. A format page always has sample
+    /// data, even when the actual widget is hidden or has no reading.
+    fn widget_sample(&self, only: Option<Widget>) -> Div {
+        let sample = only.is_some() || (!self.demo && self.active.is_none());
+        let turn = if sample { None } else { self.badge_turn() };
         let mut items = Vec::new();
         for strip in Strip::ALL {
             for p in self.look.widgets.0 {
                 if strip.contains(&p)
-                    && only.map_or_else(|| self.visible(&p, turn), |w| w == p.widget)
+                    && only.map_or_else(|| if sample { p.visible } else { self.visible(&p, turn) }, |w| w == p.widget)
                 {
                     items.push(
                         self.widget_slot(strip)
-                            .child(self.badge_surface(p.widget, strip, turn, true)),
+                            .child(self.badge_surface(p.widget, strip, turn, sample)),
                     );
                 }
             }
@@ -166,26 +159,20 @@ impl Chat {
         if items.is_empty() {
             items.push(small().child("В чате нет видимых виджетов"));
         }
-        Some(
-            row().min_w_0().px_3().h(px(48.)).justify_center().child(
-                row()
-                    .id(("widget-sample", only.map_or(Layout::COUNT, |w| w as usize)))
-                    .min_w_0()
-                    .max_w_full()
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .children(items),
-            ),
-        )
+        let strip = row()
+            .id(("widget-sample", only.map_or(Layout::COUNT, |w| w as usize)))
+            .min_w_0()
+            .max_w_full()
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .children(items);
+        col().min_w_0().px_3()
+            .child(small().child("Предпросмотр"))
+            .child(row().min_w_0().h(px(48.)).justify_center().child(strip))
     }
 
-    // Keep variant-specific settings out of the scrollable list of widgets.
-    // The preview reads the very same measurement and format as the dock.
     pub(super) fn widget_preferences(&self, widget: Widget, cx: &Context<Self>) -> Div {
-        let page = col().gap_5().children(
-            self.widget_sample(Some(widget))
-                .map(|sample| self.card().child(sample)),
-        );
+        let page = col().gap_5().child(self.card().child(self.widget_sample(Some(widget))));
         let mut controls = self.card();
         for (i, &field) in choices::for_widget(widget).iter().enumerate() {
             controls = controls.child(cell(self.selector(i, field, cx), i > 0));

@@ -14,6 +14,7 @@ pub(crate) struct SessionEntry<T> {
     pub title: T,
     pub workspace: T,
     pub project: Uuid,
+    pub archived: bool,
     pub running: bool,
     pub pending: usize,
 }
@@ -41,6 +42,7 @@ impl<T: From<String>> SessionEntry<T> {
             title: chat.title.into(),
             workspace: workspace(chat.workspace),
             project: chat.project,
+            archived: chat.archived,
             running: chat.running,
             pending: chat.pending,
         }
@@ -100,6 +102,8 @@ struct Section {
     group: usize,
     first: usize,
     hits_start: usize,
+    more: Option<(usize, usize, bool)>,
+    extra: Option<usize>,
     count: usize,
     open: bool,
 }
@@ -108,6 +112,8 @@ struct Section {
 pub(crate) struct SessionLayout {
     sections: Vec<Section>,
     hits: Vec<usize>,
+    archive: Vec<usize>,
+    archive_start: usize,
     pub len: usize,
 }
 
@@ -118,6 +124,8 @@ pub(crate) enum SessionLine {
         count: usize,
         open: bool,
     },
+    More { first: usize, hidden: usize, all: bool },
+    Archive { count: usize, open: bool },
     Chat(usize),
 }
 
@@ -144,6 +152,13 @@ impl SessionLayout {
         if row >= self.len {
             return None;
         }
+        if row >= self.archive_start {
+            return Some(if row == self.archive_start {
+                SessionLine::Archive { count: self.archive.len(), open: self.len > row + 1 }
+            } else {
+                SessionLine::Chat(self.archive[row - self.archive_start - 1])
+            });
+        }
         let end = self.sections.partition_point(|s| s.row <= row);
         let section = &self.sections[end - 1];
         if row == section.row {
@@ -154,6 +169,14 @@ impl SessionLayout {
             });
         }
         let offset = row - section.row - 1;
+        if let Some((more, hidden, all)) = section.more {
+            if row == more {
+                return Some(SessionLine::More { first: section.first, hidden, all });
+            }
+            if !all && offset == PROJECT_ROWS {
+                return section.extra.map(SessionLine::Chat);
+            }
+        }
         let index = if self.hits.is_empty() {
             // Both contiguous and scattered indexes are mapped ranges.
             groups.get(section.group)?.indexes().nth(offset)?
@@ -168,13 +191,42 @@ impl SessionLayout {
 /// positions are cached: selected, running, requests and drafts are live.
 #[derive(Default)]
 pub(crate) struct SessionDrawer {
+    expanded: HashSet<Uuid>,
+    selected: Option<String>,
+    archived: bool,
     search: SessionSearch,
     query: String,
     search_collapsed: HashSet<Uuid>,
     layout: Option<Rc<SessionLayout>>,
 }
 
+const PROJECT_ROWS: usize = 5;
+
 impl SessionDrawer {
+    pub fn select(&mut self, id: Option<&str>) {
+        if self.selected.as_deref() != id {
+            self.selected = id.map(str::to_owned);
+            self.layout = None;
+        }
+    }
+
+    pub fn more(&mut self, project: Option<Uuid>) {
+        if let Some(project) = project {
+            if !self.expanded.remove(&project) {
+                self.expanded.insert(project);
+            }
+        } else {
+            self.archived = !self.archived;
+        }
+        self.layout = None;
+    }
+
+    pub fn clear_search(&mut self) {
+        self.query.clear();
+        self.search_collapsed.clear();
+        self.invalidate();
+    }
+
     pub fn invalidate(&mut self) {
         self.search.invalidate();
         self.layout = None;
@@ -219,9 +271,16 @@ impl SessionDrawer {
         };
         let mut filter = self.search.filter(cards, groups, query);
         let mut layout = SessionLayout::default();
+        // Keep original catalog positions for stale-tap validation. In the
+        // common unfiltered case without an archive, retain the ranges only.
+        let mixed = cards.iter().any(|card| card.archived);
+        if mixed {
+            layout.archive.extend((0..cards.len()).filter(|&i| cards[i].archived
+                && (query.is_empty() || filter.includes(i, &cards[i]))));
+        }
         for (group, entries) in groups.iter().enumerate() {
             let hits_start = layout.hits.len();
-            let (first, count) = if query.is_empty() {
+            let (first, count) = if !mixed && query.is_empty() {
                 match entries {
                     SessionGroup::Contiguous(range) => (range.start, range.len()),
                     SessionGroup::Scattered(indices) => (indices[0], indices.len()),
@@ -229,14 +288,31 @@ impl SessionDrawer {
             } else {
                 layout
                     .hits
-                    .extend(entries.indexes().filter(|&i| filter.includes(i, &cards[i])));
+                    .extend(entries.indexes().filter(|&i| !cards[i].archived && (query.is_empty() || filter.includes(i, &cards[i]))));
                 let Some(&first) = layout.hits.get(hits_start) else {
                     continue;
                 };
                 (first, layout.hits.len() - hits_start)
             };
             let open = !folds.contains(&cards[first].project);
+            let limited = open && query.is_empty() && count > PROJECT_ROWS;
+            let all = self.expanded.contains(&cards[first].project);
+            let extra = if limited && !all && let Some(active) = self.selected.as_deref() {
+                let matches = |&i: &usize| cards[i].id.as_ref() == active;
+                if mixed {
+                    layout.hits[hits_start + PROJECT_ROWS..].iter().copied().find(matches)
+                } else {
+                    entries.indexes().skip(PROJECT_ROWS).find(matches)
+                }
+            } else { None };
+            let visible = if !open { 0 } else if limited && !all {
+                PROJECT_ROWS + usize::from(extra.is_some())
+            } else { count };
+            let more = (limited && (all || count > visible))
+                .then_some((layout.len + 1 + visible, count - visible, all));
             layout.sections.push(Section {
+                extra,
+                more,
                 row: layout.len,
                 group,
                 first,
@@ -244,7 +320,14 @@ impl SessionDrawer {
                 count,
                 open,
             });
-            layout.len += 1 + if open { count } else { 0 };
+            layout.len += 1 + visible + usize::from(more.is_some());
+        }
+        layout.archive_start = layout.len;
+        if !layout.archive.is_empty() {
+            layout.len += 1;
+            if self.archived || !query.is_empty() {
+                layout.len += layout.archive.len();
+            }
         }
         let layout = Rc::new(layout);
         self.layout = Some(layout.clone());
@@ -280,10 +363,13 @@ where
         // A fresh list still owns the exact position, ID and project.
         // Reuse only equal immutable display strings, not a whole old row.
         if card.id.as_ref() != chat.id {
+            labels_changed = true;
             card.id = chat.id.into();
         }
         projects_changed |= card.project != chat.project;
         card.project = chat.project;
+        labels_changed |= card.archived != chat.archived;
+        card.archived = chat.archived;
 
         let old_workspace = card.workspace.as_ref();
         let previous_label = workspace.as_ref();
@@ -399,7 +485,7 @@ mod drawer_tests {
             title: title.into(),
             workspace: "same".into(),
             project: Uuid::from_u128(project),
-            running: false,
+            archived: false, running: false,
             pending: 0,
         }
     }
@@ -451,6 +537,27 @@ mod drawer_tests {
     }
 
     #[test]
+    fn archive_and_active_outside_preview_preserve_catalog_ids_and_search() {
+        let mut cards: Vec<_> = (0..9).map(|i| entry(i, 1, "chat")).collect();
+        cards[2].archived = true;
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let folds = HashSet::new();
+        drawer.select(Some("opaque-8"));
+        let rows = drawer.rows(&cards, &groups, "", &folds);
+        assert_eq!(rows.len, 9);
+        assert_eq!(rows.line(3, &groups), Some(Item(3)));
+        assert_eq!(rows.line(6, &groups), Some(Item(8)));
+        assert_eq!(rows.line(7, &groups), Some(super::SessionLine::More { first: 0, hidden: 2, all: false }));
+        assert_eq!(rows.line(8, &groups), Some(super::SessionLine::Archive { count: 1, open: false }));
+        drawer.more(None);
+        let rows = drawer.rows(&cards, &groups, "", &folds);
+        assert_eq!(rows.line(9, &groups), Some(Item(2)));
+        let rows = drawer.rows(&cards, &groups, "chat", &folds);
+        assert_eq!(rows.line(10, &groups), Some(Item(2)));
+    }
+
+    #[test]
     fn virtual_tail_and_badge_updates_reuse_the_single_project_run() {
         let mut cards: Vec<_> = (0..10_000).map(|i| entry(i, 1, "title")).collect();
         let groups = session_groups(&cards);
@@ -459,8 +566,11 @@ mod drawer_tests {
         let rows = drawer.rows(&cards, &groups, "", &folds);
         assert_eq!(rows.sections.len(), 1);
         assert!(rows.hits.is_empty());
+        assert_eq!(rows.len, 7);
+        drawer.more(Some(cards[0].project));
+        let rows = drawer.rows(&cards, &groups, "", &folds);
         assert_eq!(rows.line(10_000, &groups), Some(Item(9_999)));
-        assert_eq!(rows.line(10_001, &groups), None);
+        assert_eq!(rows.line(10_002, &groups), None);
         cards[9_999].running = true;
         cards[9_999].pending = 3;
         assert!(Rc::ptr_eq(&rows, &drawer.rows(&cards, &groups, "", &folds)));
@@ -541,7 +651,7 @@ mod tests {
             title: format!("Chat {id} has a recorded title"),
             workspace: "A shared human-readable workspace caption".into(),
             project: uuid::Uuid::from_u128(project),
-            running: false,
+            archived: false, running: false,
             pending: 0,
             updated_at_ms: 42,
         };
@@ -579,7 +689,7 @@ mod tests {
             title: "Одинаковое длинное название чата".into(),
             workspace: "Общее отображаемое имя проекта".into(),
             project: Uuid::from_u128(7),
-            running: false,
+            archived: false, running: false,
             pending: 0,
             updated_at_ms: 0,
         };
@@ -626,7 +736,7 @@ mod tests {
     fn shared_caption_runs_keep_identity_and_split_on_a_real_label_change() {
         let row = |id: &str, workspace: &str| Chat {
             id: id.into(), title: "Test".into(), workspace: workspace.into(),
-            project: Uuid::from_u128(1), running: false, pending: 0, updated_at_ms: 0,
+            project: Uuid::from_u128(1), archived: false, running: false, pending: 0, updated_at_ms: 0,
         };
         let a = "/long/workspace/path/with-a-shared-caption";
         let b = "/long/workspace/path/with-a-different-caption";
@@ -653,7 +763,7 @@ mod tests {
                 title: "Толстая запись".into(),
                 workspace: label.into(),
                 project: Uuid::from_u128(project),
-                running: false,
+                archived: false, running: false,
                 pending: 0,
                 updated_at_ms: 0,
             }
@@ -684,7 +794,7 @@ fn cached_watch_summary_resolves_the_exact_first_session_after_catalog_refresh()
         title: format!("Title {i}"),
         workspace: "Workspace".into(),
         project: uuid::Uuid::from_u128(1),
-        running: false,
+        archived: false, running: false,
         pending: 0,
         updated_at_ms: 0,
     };

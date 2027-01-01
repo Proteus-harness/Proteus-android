@@ -104,7 +104,7 @@ impl Chat {
         }
         let face = open.then(|| {
             self.widget_slot(gap.strip)
-                .child(self.badge_surface(drag.preview.widget, gap.strip, turn, true))
+                .child(self.badge_surface(drag.preview.widget, gap.strip, turn, false))
                 .opacity(metrics::SOURCE_OPACITY)
         });
         Some(
@@ -208,7 +208,7 @@ impl Chat {
             _ => false,
         };
         let face = self
-            .badge_surface(id, strip, turn, true)
+            .badge_surface(id, strip, turn, false)
             .id("widget-face")
             .when(active, |d| d.bg(choice_fill()))
             .when(!active, |d| {

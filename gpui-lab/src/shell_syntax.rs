@@ -9,7 +9,7 @@ use crate::palette;
 
 type WideSpan = (Range<usize>, u32);
 
-// An admitted tool detail is at most 16 KiB. Keep its byte coordinates
+// An admitted tool detail is at most 40,000 bytes. Keep its byte coordinates
 // and syntax role inline, not a machine-sized range and string pointer.
 // The wide path retains exact offsets for any larger standalone text.
 struct CompactSpan {

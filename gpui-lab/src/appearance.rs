@@ -88,6 +88,10 @@ appearance_fields! {
     scale: f32 => f64,
     ui_percent: u8,
     theme: String,
+    dark_palette: String,
+    light_palette: String,
+    system_theme: bool,
+    ctrl_enter: bool,
     text_size: u8,
     compact_tools: bool,
     large_rows: bool,
@@ -111,6 +115,10 @@ impl Default for Appearance {
             scale: 1.,
             ui_percent: 100,
             theme: crate::palette::THEMES[0].name.to_owned(),
+            dark_palette: crate::palette::THEMES[0].name.to_owned(),
+            light_palette: "Proteus Light".to_owned(),
+            system_theme: false,
+            ctrl_enter: false,
             text_size: 16,
             compact_tools: true,
             large_rows: false,
@@ -155,6 +163,16 @@ impl Appearance {
         }
     }
 
+    pub fn prefer_palette(&mut self, name: &str) {
+        let colors = crate::palette::find(name);
+        let stored = if colors.dark { &mut self.dark_palette } else { &mut self.light_palette };
+        *stored = colors.name.to_owned();
+    }
+
+    pub fn resolve_theme(&mut self, dark: bool) {
+        self.theme.clone_from(if dark { &self.dark_palette } else { &self.light_palette });
+    }
+
     pub fn load(saved: &str) -> Self {
         // Quickly decline differently shaped input before speculating on the
         // typed path. This guard only affects speed, not accepted settings.
@@ -186,7 +204,8 @@ impl Appearance {
             // preferences. Leave correctly typed values and migrations alone.
             o.retain(|key, value| match key.as_str() {
                 "corners" | "scale" => value.is_number(),
-                "theme" => value.is_string(),
+                "theme" | "dark_palette" | "light_palette" => value.is_string(),
+                "system_theme" | "ctrl_enter" => value.is_boolean(),
                 "text_size" | "ui_percent" => u8::deserialize(&*value).is_ok(),
                 "compact_tools" | "large_rows" | "autoscroll" | "show_time" | "show_tps" | "show_model"
                 | "show_input" | "show_output" | "show_cache" | "show_tokens" => value.is_boolean(),
@@ -256,7 +275,13 @@ impl Appearance {
                 }
             }
         }
-        self.ui_percent = (self.ui_percent.clamp(85, 130) + 2) / 5 * 5;
+        self.ui_percent = self.ui_percent.clamp(75, 200);
+        if !crate::palette::find(&self.dark_palette).dark { self.dark_palette.clear(); }
+        self.dark_palette = crate::palette::find(&self.dark_palette).name.to_owned();
+        if crate::palette::find(&self.light_palette).dark { self.light_palette = "Proteus Light".into(); }
+        if !self.system_theme {
+            self.prefer_palette(&self.theme.clone());
+        }
         self.theme = crate::palette::find(&self.theme).name.to_owned();
         self.text_size = self.text_size.clamp(12, 22);
         self.corners = self.corners.round().clamp(0., 32.);
@@ -334,6 +359,18 @@ pub fn tick(fraction: f32, count: usize) -> usize {
 mod tests {
     use super::*;
     #[test]
+    fn saved_light_and_dark_palettes_follow_android_independently() {
+        let mut a = Appearance::load(r#"{"theme":"Tokyo Night","ui_percent":115}"#);
+        a.system_theme = true;
+        a.resolve_theme(false);
+        assert_eq!(a.theme, "Proteus Light");
+        let mut b = Appearance::load(&serde_json::to_string(&a).unwrap());
+        b.resolve_theme(true);
+        assert_eq!(b.theme, "Tokyo Night");
+        assert_eq!(b.ui_percent, 115);
+    }
+
+    #[test]
     fn palette_and_interface_scale_do_not_replace_legacy_widget_or_chat_preferences() {
         let old = Appearance::load(r#"{"scale":0.85,"text_size":17,"corners":10}"#);
         assert_eq!(old.ui_percent, 100);
@@ -347,7 +384,7 @@ mod tests {
         assert_eq!((restored.scale, restored.text_size, restored.corners), (0.85, 17, 10.));
         let invalid = Appearance::load(r#"{"theme":"removed","ui_percent":255,"text_size":13}"#);
         assert_eq!(invalid.theme, "Proteus Graphite");
-        assert_eq!((invalid.ui_percent, invalid.text_size), (130, 13));
+        assert_eq!((invalid.ui_percent, invalid.text_size), (200, 13));
         let damaged = Appearance::load(r#"{"theme":[],"ui_percent":null,"corners":4}"#);
         assert_eq!((damaged.ui_percent, damaged.corners), (100, 4.));
     }

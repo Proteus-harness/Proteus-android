@@ -204,3 +204,28 @@ fn inspecting_a_single_tool_keeps_its_growing_chain_open() {
     assert!(thread.open.contains(call.key()));
     assert!(!thread.open.contains("tool-2"));
 }
+
+/// The host supplies opaque row IDs, never raw call IDs. Walk only backwards
+/// within this turn. A clipped or retired parent cannot hide its children.
+pub(crate) fn tool_depth(thread: &Thread, index: usize, group_start: usize) -> Option<usize> {
+    let floor = index.saturating_sub(512);
+    let mut current = index;
+    let mut depth = 0;
+    while depth < 4 {
+        let Some(id) = thread.rows[current].tool_layout.as_ref().and_then(|l| l.parent.as_deref()) else { break };
+        depth += 1;
+        let Some(parent) = (floor..current).rev()
+            .take_while(|&i| !matches!(thread.rows[i].role, Role::User))
+            .find(|&i| thread.rows[i].id == id) else { break };
+        let row = &thread.rows[parent];
+        // Never strand an item in a separate virtual slot or behind a label
+        // which has no disclosure (e.g. an archived call without a watch).
+        if parent >= group_start && row.tool_name.as_deref() == Some("code_mode")
+            && (row.tool_layout.as_ref().is_some_and(|l| l.watch.is_some_and(|id| !id.is_nil()))
+                || crate::session::inline_tool_body(row)) && !thread.open.contains(id) {
+            return None;
+        }
+        current = parent;
+    }
+    Some(depth)
+}

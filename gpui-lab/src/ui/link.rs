@@ -2,7 +2,7 @@
 //! replies from a previous visit even if the user reopens the same chat.
 use super::*;
 use crate::completion::Completion;
-use crate::platform::Pick;
+use crate::platform::{Pick, PICK_FILE, PICK_IMAGES};
 use crate::session_catalog::{prepare_catalog, refresh_session_cards};
 use crate::remote::{Action, Failure, Frames, Identity, Link, Query, Reply, Ticket};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -74,6 +74,13 @@ impl Chat {
         if self.picking || self.pending || self.connecting {
             return;
         }
+        if matches!(kind, PICK_FILE | PICK_IMAGES) {
+            if self.panel != Some(Panel::Attach) { return; }
+            if self.attachment.0.len() >= crate::remote::MAX_ATTACHMENTS {
+                self.show_action("До 4 вложений, суммарно до 5 МиБ", cx);
+                return;
+            }
+        }
         self.dismiss(w, cx);
         let Ok(rx) = self.os.pick(kind) else {
             self.show_action("Не удалось открыть приложение Android", cx);
@@ -92,23 +99,21 @@ impl Chat {
                 chat.picking = false;
                 match item {
                     Ok(Pick::Code(s)) => chat.pair(s, w, cx),
-                    Ok(Pick::File(file))
-                        if !file.bytes.is_empty()
-                            && !file.name.is_empty()
-                            && file.name.len() <= 200
-                            && !file
-                                .name
-                                .chars()
-                                .any(|c| c.is_control() || matches!(c, '/' | '\\')) =>
-                    {
-                        chat.attachment = Some(Arc::new(file))
+                    Ok(Pick::Files(files)) => {
+                        if let Err(error) = chat.attachment.append(files) {
+                            chat.show_action(if error == Failure::TooLarge {
+                                "До 4 непустых вложений, суммарно до 5 МиБ"
+                            } else { "Недопустимое имя или формат вложения" }, cx);
+                        }
                     }
                     Ok(Pick::Error(Failure::TooLarge)) => {
-                        chat.show_action("Выберите файл меньше 5 МБ", cx)
+                        chat.show_action("До 4 непустых вложений, суммарно до 5 МиБ", cx)
                     }
                     Ok(Pick::Cancel) => {}
                     _ => {
-                        chat.show_action(if kind == 51 {
+                        chat.show_action(if kind == PICK_IMAGES {
+                            "Не удалось добавить изображения. Выберите PNG, JPEG, GIF или WebP"
+                        } else if kind == PICK_FILE {
                             "Не удалось прочитать файл"
                         } else {
                             "Не удалось прочитать QR-код. Можно вставить ссылку."
@@ -322,6 +327,8 @@ impl Chat {
         self.session_summary_hint.clear();
         self.sessions = Vec::new();
         self.session_collapsed.clear();
+        *self.session_search.get_mut() = Default::default();
+        self.bookmarks.clear();
         self.watch_summaries = false;
         self.session_groups.take();
         self.active = None;
@@ -331,7 +338,7 @@ impl Chat {
         self.saved = Default::default();
         self.submissions = Submissions::default();
         self.editor = Draft::default();
-        self.attachment = None;
+        self.attachment = Attachments::default();
         self.unconfirmed = false;
         self.demo = false;
         self.paired = false;
@@ -441,9 +448,14 @@ impl Chat {
         // old read-only transcript painted until we have an authenticated
         // replacement. The new watch UUID invalidates old paging handles.
         let resume = self.active.as_ref() == Some(&id) && self.thread.tail.chat == id;
+        if !resume && self.ready && self.active.as_deref() == Some(&self.thread.tail.chat) {
+            self.remember_place();
+        }
+        self.copying = None;
+        self.held_pan = None;
         let reopening = resume.then(|| self.thread.take_reopening_input()).flatten();
         if let Some(old) = self.active.take()
-            && (self.unconfirmed || !self.editor.text.is_empty() || self.attachment.is_some()
+            && (self.unconfirmed || !self.editor.text.is_empty() || !self.attachment.0.is_empty()
                 || self.submissions.has_retained())
         {
             // Keep the delivery warning even if the user cleared the composer.
@@ -451,7 +463,7 @@ impl Chat {
                 old,
                 (
                     std::mem::take(&mut self.editor),
-                    self.attachment.take(),
+                    std::mem::take(&mut self.attachment),
                     self.unconfirmed,
                     std::mem::take(&mut self.submissions),
                 ),
@@ -468,6 +480,9 @@ impl Chat {
         self.os.desktop_watching(self.visit);
         if !resume {
             self.reset_transcript();
+            if let Some(index) = self.bookmarks.iter().position(|(key, _)| key == &id) {
+                self.returning = self.bookmarks.remove(index).map(|(_, at)| (at, 8));
+            }
             self.list.set_follow_mode(FollowMode::Tail);
         } else {
             self.thread.cancel_tool_detail();
@@ -564,6 +579,7 @@ impl Chat {
                             chat.ready = true;
                             chat.retry = 0;
                             if failure.is_none() {
+                                chat.continue_read(w, cx);
                                 chat.prefetch_history();
                                 chat.apply_deferred(w, cx);
                                 chat.apply_tool_detail(w, cx);
@@ -767,6 +783,7 @@ impl Chat {
             }
         } else {
             if origin == HistoryLoad::Tap {
+                self.returning = None;
                 // An explicit reading action must beat an outstanding send's
                 // default scroll, even before the history result arrives.
                 self.note_manual_history_intent();
@@ -812,7 +829,7 @@ impl Chat {
         }
         // Check the exact same write conditions before taking the draft.
         let (text, attachment) = self.submissions.begin(&mut self.editor, &mut self.attachment);
-        self.query_with_link(Query::Do(Action::Send(text, attachment)), link, w, cx);
+        self.query_with_link(Query::Do(Action::Send(text, attachment.into_body())), link, w, cx);
     }
 
     pub(super) fn query(&mut self, q: Query, w: &mut Window, cx: &mut Context<Self>) {
@@ -915,6 +932,9 @@ impl Chat {
                 if let Some(cursor) = history {
                     let current = chat.thread.previous();
                     if !chat.pager.finish(cursor, current) {
+                        chat.held_pan = None;
+                        chat.returning = None;
+                        chat.copying = None;
                         if let Some(next) = chat.pager.take_manual_after_retired(current) {
                             chat.load_earlier(next, HistoryLoad::Tap, w, cx);
                         }
@@ -1073,7 +1093,14 @@ impl Chat {
                     }
                     _ => unreachable!(),
                 }
-                if history.is_some() {
+                if let Some(cursor) = history {
+                    if let Some(pan) = chat.held_pan.take().and_then(|held| held.resume(cursor, chat.scroll_revision.get()))
+                        && chat.pager.failed.is_none() && chat.panel.is_none() && chat.selected.is_none()
+                        && !chat.list.is_following_tail() && chat.child.is_none() && w.is_window_active()
+                    {
+                        chat.pan.set(pan);
+                    }
+                    chat.continue_read(w, cx);
                     chat.prefetch_history();
                 }
                 chat.apply_deferred(w, cx);

@@ -86,6 +86,8 @@ impl Chat {
             doc.poll = None;
         }
         self.glide = None;
+        self.copying = None;
+        self.held_pan = None;
         let parent = cx.weak_entity();
         self.child = Some(cx.new(|cx| {
             let mut view = Self::view(self.os.clone(), self.look.clone(), w, cx);

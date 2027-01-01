@@ -820,7 +820,7 @@ mod session_group_tests {
                     title: "Identical displayed title".into(),
                     workspace: "Identical workspace".into(),
                     project: uuid::Uuid::from_u128(project),
-                    running: false,
+                    archived: false, running: false,
                     pending: 0,
                     updated_at_ms: 0,
                 });
@@ -846,7 +846,7 @@ mod session_group_tests {
                 title: format!("Title {i}"),
                 workspace: "same project title".into(),
                 project: uuid::Uuid::from_u128(project),
-                running: false,
+                archived: false, running: false,
                 pending: 0,
                 updated_at_ms: 0,
             })
@@ -904,7 +904,7 @@ mod session_search_tests {
             title: if index % 4 == 0 { "Проверка".into() } else { format!("Сессия {index}") },
             workspace: if index % 9 == 0 { "Узел проверки".into() } else { "Одинаковый проект".into() },
             project: uuid::Uuid::from_u128((index % 17 + 1) as u128),
-            running: false,
+            archived: false, running: false,
             pending: 0,
             updated_at_ms: index as u64,
         }
@@ -941,7 +941,7 @@ mod session_search_tests {
             title: "Default title".into(),
             workspace: "Default project".into(),
             project: uuid::Uuid::from_u128((i % 4) as u128 + 1),
-            running: false,
+            archived: false, running: false,
             pending: 0,
             updated_at_ms: 0,
         }).collect();

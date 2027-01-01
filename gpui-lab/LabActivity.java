@@ -39,6 +39,15 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     private static final int COMPLETION_ID = 1;
     private static final int REQUEST_NOTIFICATIONS = 0x6000;
     private static final int REQUEST_BACKGROUND = 0x6001;
+    private static native void nightChanged(boolean dark);
+    public boolean darkMode() {
+        return (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+            == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+    @Override public void onConfigurationChanged(android.content.res.Configuration next) {
+        super.onConfigurationChanged(next);
+        nightChanged(darkMode());
+    }
     static native void backgroundChanged(boolean enabled);
     static native boolean cancelRun(long ticket);
     // Process-wide: the watch can outlive the Activity. A permission dialog

@@ -8,6 +8,24 @@ impl Chat {
         row().w_full().min_w_0().h(px(self.look.rows().session))
     }
 
+    pub(in crate::ui) fn first_search_hit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.panel != Some(Panel::Sessions) || !self.show_search
+            || self.search.text.trim().is_empty() || self.search.marked.is_some() || self.loading {
+            return;
+        }
+        let groups = self.session_groups.get_or_init(|| crate::catalog::session_groups(&self.sessions));
+        let drawer = self.session_search.get_mut();
+        drawer.select(self.active.as_deref());
+        let layout = drawer.rows(&self.sessions, groups, &self.search.text, &self.session_collapsed);
+        for row in 0..layout.len {
+            if let Some(SessionLine::Chat(i)) = layout.line(row, groups) {
+                let id = self.sessions[i].id.clone();
+                self.select_from_sessions(id.as_str(), i, self.visit, w, cx);
+                break;
+            }
+        }
+    }
+
     pub(super) fn sessions(&self, cx: &Context<Self>) -> Div {
         let content = col().relative().min_h_0().overflow_hidden();
         if self.sessions.is_empty() {
@@ -24,6 +42,7 @@ impl Chat {
         } else {
             ""
         };
+        self.session_search.borrow_mut().select(self.active.as_deref());
         let layout = self.session_search.borrow_mut().rows(
             &self.sessions,
             groups,
@@ -53,6 +72,10 @@ impl Chat {
                                     layout.folder_busy(row, g, &chat.sessions)
                                 }), &layout, cx)
                                 .into_any_element(),
+                            Some(SessionLine::Archive { count, open }) => chat
+                                .session_more(None, count, open, &layout, cx).into_any_element(),
+                            Some(SessionLine::More { first, hidden, all }) => chat
+                                .session_more(Some(first), hidden, all, &layout, cx).into_any_element(),
                             Some(SessionLine::Chat(i)) => {
                                 chat.session_item(i, narrow, cx).into_any_element()
                             }
@@ -126,6 +149,35 @@ impl Chat {
                     chat.session_search
                         .get_mut()
                         .toggle(project, &mut chat.session_collapsed);
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn session_more(&self, first: Option<usize>, count: usize, open: bool,
+        layout: &Rc<SessionLayout>, cx: &Context<Self>) -> Stateful<Div> {
+        let project = first.map(|i| self.sessions[i].project);
+        let title = if project.is_none() {
+            format!("Архив · {count}")
+        } else if open {
+            "Свернуть".to_owned()
+        } else {
+            format!("Показать больше · {count}")
+        };
+        let visit = self.visit;
+        let layout = layout.clone();
+        self.session_slot()
+            .id(("more-sessions", first.unwrap_or(usize::MAX)))
+            .role(Role::Button).aria_label(title.clone()).aria_expanded(open)
+            .rounded(self.control_radius()).active(|d| d.bg(rgb(theme().hover)))
+            .child(self.session_face().px_2().text_color(rgb(theme().quiet))
+                .when(project.is_some(), |r| r.pl_7())
+                .when(project.is_none(), |r| r.child(motion::chevron("archive-arrow", open, 13., cx)))
+                .child(small().child(title)))
+            .on_click(cx.listener(move |chat, _, _, cx| {
+                if chat.visit == visit && chat.panel == Some(Panel::Sessions)
+                    && chat.dragging.is_none() && chat.session_search.get_mut().current(&layout) {
+                    chat.session_search.get_mut().more(project);
                     cx.notify();
                 }
             }))

@@ -21,7 +21,7 @@ use crate::{
     draft::Draft,
     submission::Submissions,
     platform::Platform,
-    remote::{Action, Link, Query, Upload},
+    remote::{Action, Attachments, Link, Query, Upload},
     session::{Row, Thread},
     shared, wire,
 };
@@ -92,7 +92,7 @@ struct OptionsView {
 }
 
 type SessionCard = crate::session_catalog::SessionEntry<SharedString>;
-type Saved = (Draft, Option<Arc<Upload>>, bool, Submissions);
+type Saved = (Draft, Attachments, bool, Submissions);
 pub struct Chat {
     child: Option<Entity<Chat>>,
     document: Option<child::Document>,
@@ -141,8 +141,10 @@ pub struct Chat {
     saved: HashMap<String, Saved>,
     editor: Draft,
     request_draft: Draft,
+    save_failed: std::cell::Cell<bool>,
+    pending_choice: Option<String>,
     question: usize,
-    attachment: Option<Arc<Upload>>,
+    attachment: Attachments,
     focus: FocusHandle,
     editor_epoch: u64,
     root: FocusHandle,
@@ -152,6 +154,11 @@ pub struct Chat {
     glide: Option<Glide>,
     scroll_revision: Cell<u64>,
     pan: Cell<crate::scroll::Pan>,
+    held_pan: Option<crate::scroll::HeldPan>,
+    bookmarks: std::collections::VecDeque<(String, transcript::SavedAnchor)>,
+    returning: Option<(transcript::SavedAnchor, u8)>,
+    copying: Option<(String, u8, std::time::Instant)>,
+    tool_pages: HashMap<String, usize>,
     field_scroll: [ScrollHandle; 3],
     selected: Option<Selection>,
     panel: Option<Panel>,
@@ -161,6 +168,7 @@ pub struct Chat {
     look: Appearance,
     settings_nav: Navigation<ScrollHandle>,
     provider_view: settings::ProviderView,
+    choice_index: usize,
     motion_menu: Option<Bounds<Pixels>>,
     motion_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     effort_thumb: std::rc::Rc<std::cell::Cell<Option<f32>>>,
@@ -184,12 +192,21 @@ pub struct Chat {
 }
 impl Chat {
     pub fn new(os: Arc<Platform>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let look = Appearance::load(&os.preferences());
+        let mut look = Appearance::load(&os.preferences());
+        if look.system_theme { look.resolve_theme(os.dark_mode()); }
         crate::host::set_ui_scale_percent(look.ui_percent);
         crate::palette::select(&look.theme);
         os.bar_icons(!theme().dark);
         cx.set_global(look.motion);
         let mut chat = Self::view(os, look, window, cx);
+        let scheme = crate::platform::night_changes();
+        cx.spawn(async move |this, cx| {
+            while let Ok(dark) = scheme.recv().await {
+                if this.update(cx, |chat, cx| {
+                    if chat.look.system_theme { chat.set_palette(dark, cx); }
+                }).is_err() { break; }
+            }
+        }).detach();
         let changes = crate::platform::background_changes();
         cx.spawn(async move |this, cx| {
             while let Ok(enabled) = changes.recv().await {
@@ -259,8 +276,10 @@ impl Chat {
             saved: HashMap::new(),
             editor: Draft::default(),
             request_draft: Draft::default(),
+            save_failed: Default::default(),
+            pending_choice: None,
             question: 0,
-            attachment: None,
+            attachment: Attachments::default(),
             root,
             focus: cx.focus_handle(),
             editor_epoch: 0,
@@ -270,6 +289,11 @@ impl Chat {
             glide: None,
             scroll_revision: Cell::default(),
             pan: Cell::default(),
+            held_pan: None,
+            bookmarks: Default::default(),
+            returning: None,
+            copying: None,
+            tool_pages: Default::default(),
             field_scroll: Default::default(),
             selected: None,
             panel: None,
@@ -284,6 +308,7 @@ impl Chat {
             look,
             settings_nav: Navigation::default(),
             provider_view: Default::default(),
+            choice_index: 0,
             motion_menu: None,
             motion_anchor: Default::default(),
             effort_thumb: Default::default(),
@@ -307,6 +332,7 @@ impl Chat {
         };
         cx.observe_window_activation(window, |chat, w, cx| {
             let active = w.is_window_active();
+            if active && chat.look.system_theme { chat.set_palette(chat.os.dark_mode(), cx); }
             // List/header titles tick even when the selected chat is idle.
             if !active { motion::pause(cx); } else { cx.notify(); }
             if let Some(activity) = &chat.thinking {
@@ -330,12 +356,13 @@ impl Chat {
         chat
     }
     fn persist(&self) {
-        let _ = self.os.save(&serde_json::to_string(&self.look).unwrap());
+        self.save_failed.set(serde_json::to_string(&self.look)
+            .map_or(true, |value| self.os.save(&value).is_err()));
     }
     fn clear_search(&mut self) {
         self.show_search = false;
         self.search = Draft::default();
-        *self.session_search.get_mut() = Default::default();
+        self.session_search.get_mut().clear_search();
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -359,6 +386,7 @@ impl Chat {
         if !self.demo {
             self.providers = None;
         }
+        self.pending_choice = None;
         self.panel = None;
         self.context_cell = None;
         self.folders = None;
@@ -391,13 +419,25 @@ impl Chat {
         }
         let keep = composer_overlay(Some(panel)) && composer_overlay(self.panel) && !self.show_search;
         self.reset_panel(keep, window, cx);
+        self.held_pan = None;
         self.panel = Some(panel);
         if panel == Panel::ModelList {
             *self.model_viewport.get_mut() = Default::default();
         }
         self.queued_catalog = model_refresh;
+        if panel == Panel::Appearance {
+            use crate::appearance::settings_nav::{Page, Tab};
+            let safe = safe_area(window);
+            let width = window.viewport_size().width - safe.left - safe.right;
+            if self.settings_nav.page == Page::Index && width >= window.rem_size() * 42. {
+                let provider = self.demo || (self.active.is_some() && self.picker_supported);
+                self.settings_page(Page::Tab(if provider { Tab::Providers } else { Tab::Appearance }), cx);
+                if provider { self.load_providers(window, cx); }
+            }
+        }
     }
     fn copy(&mut self, text: String, id: usize, partial: bool, cx: &mut Context<Self>) {
+        self.copying = None;
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied = Some((id, partial));
         self.feedback = Some(cx.spawn(async move |this, cx| {
@@ -460,7 +500,7 @@ impl Chat {
                         }
                     })),
             ))
-            .child(self.icon_target("filter", "Поиск чатов", "search", theme().quiet)
+            .child(self.icon_target("filter", "Поиск по сессиям", "search", theme().quiet)
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search
                     {
@@ -669,6 +709,7 @@ impl Render for Chat {
         self.thread.release_closed_tool_detail(|id| {
             animation_time.is_some_and(|now| self.disclosures.progress(id, false, now).is_some())
         });
+        self.tool_pages.retain(|id, _| self.thread.open.contains(id));
         let safe = safe_area(w);
         let focused = self.focus.is_focused(w);
         let ime = px(gpui_mobile::keyboard_height() / w.scale_factor());
@@ -756,6 +797,12 @@ impl Render for Chat {
                                 .pb(bottom)
                                 .map(|body| {
                                     let chat = self.active.is_some() || self.demo;
+                                    let body = if chat {
+                                        // Place input and transcript in the same Desktop-width
+                                        // column. Keep the header and rail at window width.
+                                        body.when(w.viewport_size().width > px(820.), |d| d.px((w.viewport_size().width
+                                            - safe.left - safe.right - px(820.)).max(px(0.)) / 2.))
+                                    } else { body };
                                     body.when(chat, |d| d.child(self.transcript(jump, w, cx)))
                                         .when(self.panel.is_none(), |d| {
                                             d.children(self.connection_status(cx).map(|status| {

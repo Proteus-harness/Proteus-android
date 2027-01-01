@@ -30,7 +30,7 @@ pub fn system_motion() -> bool {
 
 /// Called by Chat on the GPUI thread, at launch and on committed changes.
 pub(crate) fn set_ui_scale_percent(percent: u8) {
-    let percent = (percent.clamp(85, 130) + 2) / 5 * 5;
+    let percent = percent.clamp(75, 200);
     host::set_ui_scale_percent(percent);
 }
 
