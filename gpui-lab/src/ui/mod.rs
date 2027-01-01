@@ -135,6 +135,8 @@ pub struct Chat {
     queued_catalog: Option<CatalogRefresh>,
     loading: bool,
     picking: bool,
+    tray: crate::attachment_tray::Tray,
+    input_inset: Pixels,
     demo: bool,
     retry: u8,
     retry_deadline: Option<Instant>,
@@ -186,7 +188,7 @@ pub struct Chat {
     popup_widget: Widget,
     context_cell: Option<usize>,
     context_chart: crate::context::ChartMemo,
-    popup_anchor: Option<Bounds<Pixels>>,
+    popup_anchor: widgets::PopupAnchor,
     geometry: widgets::Geometry,
     dragging: Option<Box<widgets::Drag>>,
     reorder: Option<(usize, usize)>,
@@ -278,6 +280,8 @@ impl Chat {
             queued_catalog: None,
             loading: false,
             picking: false,
+            tray: Default::default(),
+            input_inset: px(0.),
             demo: false,
             retry: 0,
             retry_deadline: None,
@@ -334,7 +338,7 @@ impl Chat {
             popup_widget: Widget::Model,
             context_cell: None,
             context_chart: Default::default(),
-            popup_anchor: None,
+            popup_anchor: Default::default(),
             geometry: widgets::Geometry::default(),
             dragging: None,
             reorder: None,
@@ -712,13 +716,21 @@ impl Render for Chat {
         let ime = px(gpui_mobile::keyboard_height() / w.scale_factor());
         // Focus is released before Android finishes hiding the keyboard.
         // Follow its actual bottom edge on the way down as well as up.
-        let bottom = ime.max(safe.bottom);
+
         self.advance_glide(w, cx);
         self.receipts.sample(w, cx);
         let drawer = self.rail_frame(w, cx);
         let pc_menu = motion::frame(&mut self.peers.layer, self.peers.menu.then_some(()), w, cx);
         let target = self.panel.filter(|p| *p != Panel::Sessions);
         let panel = motion::frame(&mut self.panel_layer, target, w, cx);
+        let attachment = panel.filter(|p| p.value == Panel::Attach);
+        let bottom = px(self.tray.sample(
+            Instant::now(), self.panel == Some(Panel::Attach), focused && self.panel.is_none(),
+            ime.into(), safe.bottom.into(), (w.viewport_size().height - safe.top).into(),
+            attachment.map_or(0., |f| f.opacity),
+        ));
+        self.input_inset = bottom;
+        if self.tray.waiting() { w.request_animation_frame(); }
         if panel.is_none_or(|frame| frame.value != Panel::ModelList) {
             *self.model_viewport.get_mut() = Default::default();
         }
@@ -805,6 +817,12 @@ impl Render for Chat {
                                             - safe.left - safe.right - px(820.)).max(px(0.)) / 2.))
                                     } else { body };
                                     body.when(chat, |d| d.child(self.transcript(jump, w, cx)))
+                                        .when(self.panel == Some(Panel::Attach), |d| d.child(
+                                            div().absolute().inset_0().id("tray-backdrop").occlude()
+                                                .on_click(cx.listener(|chat, _, w, cx| {
+                                                    if chat.panel == Some(Panel::Attach) { chat.dismiss(w, cx); }
+                                                })),
+                                        ))
                                         .when(self.panel.is_none(), |d| {
                                             d.children(self.connection_status(cx).map(|status| {
                                                 shared::chat_status(w).child(status)
@@ -860,9 +878,7 @@ impl Chat {
         }
         // If Android delivered Back to GPUI while the IME is still visible,
         // hide only the keyboard. A later Back can close the sheet or search.
-        if self.panel.is_some() && composer_overlay(self.panel) && !self.show_search {
-            self.back(w, cx);
-        } else if (self.motion_menu.is_none() || self.show_search)
+        if (self.motion_menu.is_none() || self.show_search)
             && self.dragging.is_none()
             && self.focus.is_focused(w)
             && gpui_mobile::keyboard_height() > 0.
@@ -927,6 +943,11 @@ impl Chat {
             return self.dismiss_popup(w, cx);
         }
         if self.panel.is_none() && self.selected.is_none() && self.demo {
+            // Nothing edited in the offline preview belongs to a future PC.
+            self.visit = self.visit.wrapping_add(1);
+            self.editor = Draft::default();
+            self.attachment = Default::default();
+            self.picking = false;
             self.demo = false;
             self.replace_session_catalog(Vec::new(), false, false);
             self.session_collapsed.clear();

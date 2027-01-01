@@ -1,10 +1,11 @@
 {
   "repository": "https://github.com/Proteus-harness/Proteus-desktop",
-  "commit": "68090ec1db7a5c1aa5d4f88be36b4ee41c3e1f05",
+  "commit": "974853f7a45199cf23392125ac091ec6c25a94cc",
   "sha256": {
     "assets/icon.png": "bec15b3fa17df1f3fce610e17031d86d594af488bb663817b2eb29bf783b9340",
     "src/ui/theme/palettes/phone.json": "ca7e5a5bdbc2543da319bbc737c1e7239fbea8d28f9047ce54bd8d35a645e63b",
     "vendor/gpui-fast-wgpu/src/fast/colr_v1.rs": "66dad8c6c10af5541044cc2519e3193bad82a0b03320afc3bb8555bcdba34d4f",
+    "vendor/gpui-fast/src/window/text_edge_fade.rs": "909e9cf805bac17eb4be18c9cc140f2692972c7bf8e224033be9444b5c57eb54",
     "src/turn_caption.rs": "00448fc40d85a78be3b1412dd81aee94deaeb8a6ea1fbc655edc87f53b27271c",
     "crates/remote/src/wire.rs": "373870fccd6d715c72964fe655f12c7e93c1374e7f8218e52529b63c76a45a35",
     "src/transcript/tool_members.rs": "3118aadd32e484a348014224880d43319c255465daf99d37a7b8cd1ed73bbd89",

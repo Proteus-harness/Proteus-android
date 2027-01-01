@@ -25,10 +25,6 @@ pub(crate) use crate::control_metrics::CornersFor;
 
 // Desktop gets hover and switch paint from the native GPUI components.
 impl CornersFor {
-    pub fn menu_hover(self) -> f32 {
-        (self.control() - crate::control_metrics::MENU_PAD).max(0.)
-    }
-
     pub fn switch(self) -> (f32, f32) {
         let track = self.control().clamp(0., 10.);
         (track, (track - 2.).max(0.))
@@ -38,16 +34,15 @@ impl CornersFor {
 #[cfg(test)]
 #[test]
 fn desktop_control_and_menu_corners_follow_even_odd_and_zero_surfaces() {
-    for (r, control, padding, hover, switch) in [
-        (0., 0., 4., 0., (0., 0.)),
-        (3., 1.5, 4., 0., (1.5, 0.)),
-        (16., 8., 5., 4., (8., 6.)),
-        (32., 16., 10., 12., (10., 8.)),
+    for (r, control, padding, switch) in [
+        (0., 0., 4., (0., 0.)),
+        (3., 1.5, 4., (1.5, 0.)),
+        (16., 8., 5., (8., 6.)),
+        (32., 16., 10., (10., 8.)),
     ] {
         let corners = CornersFor(r);
         assert_eq!(corners.control(), control);
         assert_eq!(corners.menu_padding(), padding);
-        assert_eq!(corners.menu_hover(), hover);
         assert_eq!(corners.switch(), switch);
     }
 }

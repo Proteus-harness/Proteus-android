@@ -328,6 +328,24 @@ impl Platform {
             Ok(())
         })
     }
+    pub fn last_chat(&self, peer: &str) -> String {
+        self.access(|env, activity| {
+            let key = env.new_string(peer)?;
+            let value = env.call_method(activity, jni_str!("lastChat"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"), &[JValue::Object(&key)])?.l()?;
+            env.cast_local::<JString>(value)?.try_to_string(env)
+        }).unwrap_or_default()
+    }
+    pub fn set_last_chat(&self, peer: &str, chat: &str) {
+        let _ = self.access(|env, activity| {
+            let key = env.new_string(peer)?;
+            let value = env.new_string(chat)?;
+            env.call_method(activity, jni_str!("lastChat"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                &[JValue::Object(&key), JValue::Object(&value)])?;
+            Ok(())
+        });
+    }
     pub fn pick(&self, kind: i32) -> Result<async_channel::Receiver<Pick>> {
         let (tx, rx) = async_channel::bounded(1);
         let token = getrandom::u64().map_err(|_| Failure::Storage)? as i64;

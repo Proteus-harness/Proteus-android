@@ -72,7 +72,48 @@ impl RenderOnce for DockModel {
         if self.model_end < label.len() && measure(label.clone()) > budget {
             label = SharedString::from(&label[..self.model_end]);
         }
-        row().min_w_0().max_w(budget).child(Faded(label))
+        row().min_w_0().max_w(budget).child(faded(label))
+    }
+}
+
+// The OS moves the dock while showing/hiding the keyboard. A screen-space
+// rectangle captured by the original tap would be left floating in the chat.
+// Project the last measured face onto this frame's viewport *before* layout;
+// a new measurement also corrects wrapping, rotation and changes in draft size.
+#[derive(Default, Clone)]
+pub(super) struct PopupAnchor {
+    face: Rc<Cell<Bounds<Pixels>>>,
+    lane: Option<Lane>, // None: the hidden-model warning, not the model badge.
+    pub(super) draft_revision: u64,
+}
+
+impl PopupAnchor {
+    fn edge(&self, w: &Window) -> Pixels {
+        let safe = safe_area(w);
+        if self.lane == Some(Lane::Header) {
+            safe.top
+        } else {
+            w.viewport_size().height - safe.bottom.max(px(gpui_mobile::keyboard_height() / w.scale_factor()))
+        }
+    }
+
+    fn record(&self, mut face: Bounds<Pixels>, w: &Window) -> bool {
+        face.origin.y -= self.edge(w);
+        self.face.replace(face) != face
+    }
+
+    // Only prepaint owns a GPUI view to invalidate. The initial click is
+    // outside a render pass and already notifies via Chat::open.
+    pub(super) fn measure(&self, lane: Option<Lane>, face: Bounds<Pixels>, w: &Window) {
+        if lane == self.lane && !face.is_empty() && self.record(face, w) {
+            w.request_animation_frame();
+        }
+    }
+
+    fn current(&self, w: &Window) -> Bounds<Pixels> {
+        let mut face = self.face.get();
+        face.origin.y += self.edge(w);
+        face
     }
 }
 
@@ -260,11 +301,11 @@ impl Chat {
             Widget::Speed if sample => self.look.indicators.speed(Some(48.)).into(),
             Widget::Speed => self.look.indicators.speed_label(turn, self.thread.tail.live_usage.as_ref()).into(),
         };
-        body.child(Faded(label))
+        body.child(faded(label))
     }
 
     pub(super) fn open_widget(
-        &mut self, id: Widget, anchor: Bounds<Pixels>, header: bool,
+        &mut self, id: Widget, anchor: Bounds<Pixels>, lane: Option<Lane>,
         w: &mut Window, cx: &mut Context<Self>,
     ) {
         if self.panel.is_some() || self.child.is_some() || self.dragging.is_some()
@@ -273,8 +314,12 @@ impl Chat {
             return;
         }
         self.popup_widget = id;
-        self.popup_anchor = Some(anchor);
-        self.geometry.popup_header = header;
+        self.popup_anchor = PopupAnchor {
+            lane,
+            draft_revision: self.editor.text_revision(),
+            ..Default::default()
+        };
+        self.popup_anchor.record(anchor, w);
         if id == Widget::Model {
             self.open_model_page(self.model_home(), w, cx);
             if !self.demo && self.link.is_some() {
@@ -323,8 +368,8 @@ impl Chat {
         let inset = safe
             .bottom
             .max(px(gpui_mobile::keyboard_height() / w.scale_factor()));
-        let anchor = self.popup_anchor.unwrap_or_default();
-        let header = self.geometry.popup_header;
+        let anchor = self.popup_anchor.current(w);
+        let header = self.popup_anchor.lane == Some(Lane::Header);
         let model = matches!(panel, Panel::Models | Panel::ModelList);
         let map = panel == Panel::Metrics && self.popup_widget == Widget::Context;
         let quota = panel == Panel::Metrics && self.popup_widget == Widget::Quota;

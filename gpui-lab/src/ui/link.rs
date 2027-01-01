@@ -3,9 +3,9 @@
 use super::*;
 use crate::completion::Completion;
 use super::peers::Change;
-use crate::remote::peers::Store;
+use crate::remote::peers::{LastChats, Store};
 use crate::platform::{Pick, PICK_FILE, PICK_IMAGES};
-use crate::session_catalog::{prepare_catalog, refresh_session_cards};
+use crate::session_catalog::{prepare_catalog, refresh_session_cards, start_chat};
 use crate::remote::{Action, Failure, Frames, Identity, Link, Query, Reply, Ticket};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use zeroize::Zeroizing;
@@ -179,7 +179,7 @@ impl Chat {
                     // implicit side effect of retrying or adding a second peer.
                     Err(_) if forget && hosts.active().is_none() => {
                         os.identity(Some(&[]))?;
-                        return Ok((Default::default(), None, None));
+                        return Ok((Default::default(), None, None, None));
                     }
                     Err(e) => return Err(e),
                 };
@@ -201,13 +201,22 @@ impl Chat {
                     }
                     return Err(Failure::Storage);
                 }
-                Ok((store.hosts(), store.take(), connected))
+                let roster = store.hosts();
+                let last_chats = (restore && hosts.active().is_none())
+                    .then(|| LastChats::load(roster, |peer| os.last_chat(peer)));
+                Ok((roster, store.take(), connected, last_chats))
             }).await;
             let _ = this.update_in(cx, |chat, w, cx| {
                 if chat.visit != generation { return; }
                 chat.peers.writing = false;
                 match result {
-                    Ok((roster, identity, link)) => {
+                    Ok((roster, identity, link, last_chats)) => {
+                        if let Some(last_chats) = last_chats {
+                            chat.peers.last_chats = last_chats;
+                        }
+                        if forget {
+                            chat.peers.last_chats.forget(hosts, |peer, id| chat.os.set_last_chat(peer, id));
+                        }
                         chat.adopt_hosts(roster,w,cx);
                         if let Some(identity) = identity {
                             chat.dial(identity, link, restore, w, cx);
@@ -275,13 +284,8 @@ impl Chat {
                         }
                         chat.link = Some(link);
                         chat.stop_retry();
-                        // Only restore an existing visit on reconnect. A different
-                        // session must never inherit an unconfirmed draft.
-                        if let Some(id) = chat
-                            .active
-                            .clone()
-                            .filter(|id| chat.sessions.iter().any(|s| s.id.as_str() == id.as_str()))
-                        {
+                        let target = chat.peers.last_chats.start(chat.peers.hosts, chat.active.as_deref());
+                        if let Some(id) = start_chat(&chat.sessions, target) {
                             chat.select(id, w, cx);
                         } else {
                             chat.open(Panel::Sessions, w, cx);
@@ -576,6 +580,12 @@ impl Chat {
                             let previous = chat.ready.then_some(&chat.thread.tail);
                             if chat.session_summary_hint.apply(&mut chat.sessions, &state, previous) {
                                 chat.session_search.get_mut().invalidate();
+                            }
+                            // Only the first authenticated snapshot of this visit commits
+                            // the selection. A tap or a refused watch is not a visit.
+                            if !chat.ready && chat.active.as_deref() == Some(state.chat.as_str()) {
+                                chat.peers.last_chats.watched(chat.peers.hosts, &state.chat,
+                                    |peer, id| chat.os.set_last_chat(peer, id));
                             }
                             let first = !chat.ready && !resume;
                             chat.replace(state, first, w, cx);

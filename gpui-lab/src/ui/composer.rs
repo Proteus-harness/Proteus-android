@@ -61,7 +61,7 @@ impl Chat {
             return;
         }
         if let Some(packet) = event.strip_prefix("hardware:") {
-            if old.target == InputTarget::Chat && old.token != 0 && self.panel.is_none()
+            if old.target == InputTarget::Chat && old.token != 0 && composer_overlay(self.panel)
                 && old.marked.is_none() && self.focus.is_focused(w)
                 && let Some((token, key @ ("enter" | "ctrl-enter"))) = packet.split_once(':')
                 && token.parse() == Ok(old.token)
@@ -336,7 +336,7 @@ impl Chat {
 
     fn chat_draft_height(&self, w: &Window) -> f32 {
         let safe = safe_area(w);
-        let bottom = safe.bottom.max(px(gpui_mobile::keyboard_height() / w.scale_factor()));
+        let bottom = self.input_inset;
         let mut room = f32::from(w.viewport_size().height - safe.top - bottom) - 200.;
         if !self.attachment.0.is_empty() { room -= 52.; }
         if self.submissions.has_retained() { room -= 100.; }
@@ -345,7 +345,7 @@ impl Chat {
     }
 
     pub(super) fn can_send(&self) -> bool {
-        self.ready
+        self.ready && !self.demo
             && !self.model_blocked()
             && self.thread.tail.requests.is_empty()
             && !self.pending
@@ -357,7 +357,9 @@ impl Chat {
         if self.visit != visit {
             return;
         }
-        if self.panel.is_some() {
+        if self.panel == Some(Panel::Attach) {
+            self.dismiss(w, cx);
+        } else if self.panel.is_some() {
             if composer_overlay(self.panel) {
                 self.dismiss_popup(w, cx);
             } else {
@@ -386,6 +388,14 @@ impl Chat {
     }
 
     pub(super) fn changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // Dismiss only for an actual composer edit. Selection, finishing an
+        // IME composition without changing text, and picker search are not edits
+        // to this draft. Keep the same keyboard token and marked text alive.
+        if self.panel.is_some() && composer_overlay(self.panel) && !self.show_search
+            && self.editor.text_revision() != self.popup_anchor.draft_revision
+        {
+            self.dismiss_popup(w, cx);
+        }
         w.notify_text_input_changed(&self.focus);
         if self.panel == Some(Panel::Sessions) && self.show_search {
             self.sessions_scroll.set_offset(Point::default());
@@ -570,6 +580,9 @@ impl Chat {
                     }
                     _ => caret..caret,
                 };
+                if this.panel == Some(Panel::Attach) {
+                    this.resume_draft(w, cx);
+                }
                 this.input_mut().selection = selection;
                 this.input_mut().reversed = false;
                 this.input_mut().marked = None;
@@ -655,11 +668,15 @@ impl Chat {
         };
         let anchor = Rc::new(Cell::new(Bounds::default()));
         let measured = anchor.clone();
+        let popup = self.popup_anchor.clone();
         row().relative().id("blocked-model").role(Role::Button).aria_label(label)
             .min_w_0().max_w_full().min_h(px(self.look.rows().picker))
             .px_1().gap_1().rounded(self.control_radius())
             .active(|d| d.bg(rgb(theme().hover)))
-            .child(canvas(move |b, _, _| measured.set(b), |_, _, _, _| {}).absolute().inset_0())
+            .child(canvas(move |b, w, _| {
+                measured.set(b);
+                popup.measure(None, b, w);
+            }, |_, _, _, _| {}).absolute().inset_0())
             .child(icon("circle-alert", 14., theme().warning))
             .child(small().min_w_0().text_color(rgb(theme().ink)).child(label))
             .child(icon("chevron-right", 14., theme().quiet))
@@ -671,7 +688,7 @@ impl Chat {
                     return;
                 }
                 if has_models {
-                    chat.open_widget(Widget::Model, anchor.get(), false, w, cx);
+                    chat.open_widget(Widget::Model, anchor.get(), None, w, cx);
                 } else {
                     use crate::appearance::settings_nav::{Page, Tab};
                     chat.open(Panel::Appearance, w, cx);
@@ -679,6 +696,13 @@ impl Chat {
                     chat.load_providers(w, cx);
                 }
             }))
+    }
+
+    fn resume_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(w, cx);
+        self.tray.resume(Instant::now());
+        self.focus.focus(w, cx);
+        cx.notify();
     }
 
     pub(super) fn composer(
@@ -692,7 +716,7 @@ impl Chat {
         let ready = self.can_send();
         let bar = self.bar_metrics();
         let safe = safe_area(w);
-        let bottom = safe.bottom.max(px(gpui_mobile::keyboard_height() / w.scale_factor()));
+        let bottom = self.input_inset;
         let room = w.viewport_size().height - safe.top - bottom;
         let width = w.viewport_size().width - safe.left - safe.right;
         let short = room < px(230.);
@@ -757,13 +781,21 @@ impl Chat {
             hit("attach", if self.picking { "Загружаю вложения" } else { "Вложения и буфер обмена" })
                 .ml(-extra).pl(extra)
                 .child(face(if self.picking { "loader-circle" } else { "plus" }, t.ink,
-                    (!self.demo && !self.picking).then_some(t.attach_pressed)))
-                .when(!self.demo && !self.picking, |d| {
-                    d.on_click(cx.listener(move |chat, _, w, cx| {
-                        if chat.visit == visit && !chat.picking {
-                            chat.open(Panel::Attach, w, cx);
-                        }
-                    }))
+                    (!self.picking).then_some(t.attach_pressed)))
+                .when(!self.picking, |d| {
+                    d.on_mouse_down(MouseButton::Left, widgets::preserve_editor)
+                        .on_click(cx.listener(move |chat, _, w, cx| {
+                            if chat.visit != visit || chat.picking { return; }
+                            if chat.panel == Some(Panel::Attach) {
+                                if chat.tray.replaces_keyboard() { chat.resume_draft(w, cx); }
+                                else { chat.dismiss(w, cx); }
+                            } else if chat.panel.is_none() {
+                                let safe = safe_area(w);
+                                chat.tray.open(gpui_mobile::keyboard_height() / w.scale_factor(),
+                                    safe.bottom.into(), (w.viewport_size().height - safe.top).into());
+                                chat.open(Panel::Attach, w, cx);
+                            }
+                        }))
                 }),
         );
         // One right-hand slot. Touch keyboards can still queue via the + sheet.
@@ -841,10 +873,10 @@ impl Chat {
                     })))
             })
             .map(|body| {
-                let editor = if self.demo || self.panel == Some(Panel::Request) || self.show_search {
+                let editor = if self.panel == Some(Panel::Request) || self.show_search {
                     // Another field owns the keyboard. Keep the same line breaks,
                     // placeholder and scroll offset behind it, but no input handler.
-                    let text = if self.demo { "" } else { self.editor.text.as_str() };
+                    let text = self.editor.text.as_str();
                     chat_field(div(), self.chat_size())
                         .when(text.is_empty(), |d| {
                             d.text_color(Hsla::from(rgb(theme().quiet)).opacity(0.65))

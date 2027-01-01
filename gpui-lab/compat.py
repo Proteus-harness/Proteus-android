@@ -275,6 +275,27 @@ def text_layout_engine(text):
 
 
 def window_layout_engine(text):
+    # Use the exact Desktop sprite mask. Glyphs are shaped and rasterized
+    # once. Only glyphs crossing the final em need extra clipped spans.
+    source = Path('../branding/text_edge_fade.rs').read_text()
+    text = replace_once(text, '    text_rendering_mode: Rc<Cell<TextRenderingMode>>,',
+                        '    text_edge_fade: Option<text_edge_fade::TextEdgeFade>,\n'
+                        '    text_rendering_mode: Rc<Cell<TextRenderingMode>>,')
+    text = replace_once(text, '            text_rendering_mode: cx.text_rendering_mode.clone(),',
+                        '            text_edge_fade: None,\n'
+                        '            text_rendering_mode: cx.text_rendering_mode.clone(),')
+    # Only intercept text; in particular do not change the sprites used by
+    # SVG icons or image previews, even though they share the same atlas.
+    for kind, count in [('MonochromeSprite {', 2), ('SubpixelSprite {', 1),
+                        ('PolychromeSprite {', 2), ('Underline {', 2), ('underline);', 3)]:
+        call = 'self.next_frame.scene.insert_primitive(' + kind
+        if text.count(call) != count or text.index(call) > text.index('    pub fn paint_svg('):
+            raise ValueError(f'Review GPUI text primitive: {kind}')
+        # The first instance of each sprite is the text path, followed by
+        # SVG and image variants. Underline primitives are always text.
+        text = text.replace(call, 'self.paint_text_primitive(' + kind,
+                            1 if 'Sprite' in kind else count)
+    text += '\nmod text_edge_fade {\n' + source + '\n}\n'
     return replace_once(text, '    layout_engine: Option<TaffyLayoutEngine>,',
                         '    pub(crate) layout_engine: Option<TaffyLayoutEngine>,')
 

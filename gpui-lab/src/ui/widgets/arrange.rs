@@ -13,9 +13,6 @@ type Slot = Rc<Cell<Option<Rect>>>;
 pub(in crate::ui) struct Geometry {
     strips: [Slot; Strip::ALL.len()],
     badges: [Slot; Layout::COUNT],
-    // The dock can also open a hidden (or header-mounted) model picker.
-    // Unlike the measured slots, the popup anchor lives across repaints.
-    pub(super) popup_header: bool,
     pub(super) popup_revision: u64,
 }
 
@@ -218,9 +215,15 @@ impl Chat {
         // 8px of vertical hit slop used to double the 8px menu separation.
         let face_bounds = Rc::new(Cell::new(None));
         let measured = face_bounds.clone();
+        let popup = active.then(|| self.popup_anchor.clone());
         self.widget_slot(strip)
             .relative()
-            .on_children_prepainted(move |bounds, _, _| measured.set(bounds.last().copied()))
+            .on_children_prepainted(move |bounds, w, _| {
+                measured.set(bounds.last().copied());
+                if let Some(popup) = &popup && let Some(face) = measured.get() {
+                    popup.measure(Some(strip.0), face, w);
+                }
+            })
             .id(("badge", id as usize))
             .group("widget")
             .role(Role::Button)
@@ -240,7 +243,7 @@ impl Chat {
                     && let Some(anchor) = face_bounds.get().map(|b| b.intersect(&slot))
                     && !anchor.is_empty()
                 {
-                    chat.open_widget(id, anchor, p.lane == Lane::Header, w, cx);
+                    chat.open_widget(id, anchor, Some(p.lane), w, cx);
                 }
             }))
     }
