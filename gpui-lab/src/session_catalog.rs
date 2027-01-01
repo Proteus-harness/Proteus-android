@@ -250,6 +250,8 @@ pub(crate) struct SessionDrawer {
     search_collapsed: HashSet<Uuid>,
     search_archive_collapsed: bool,
     layout: Option<Rc<SessionLayout>>,
+    // A reset retires old disclosure callbacks even if the tree survives.
+    pub(crate) controls_epoch: u64,
 }
 
 const PROJECT_ROWS: usize = 5;
@@ -276,6 +278,13 @@ impl SessionDrawer {
     }
 
     pub fn clear_search(&mut self) {
+        self.controls_epoch = self.controls_epoch.wrapping_add(1);
+        // reset_panel also runs when a preview commits and on dismissal.
+        // The ordinary tree already has the requested empty filter. Keep
+        // its ranges (and its archive/selection indexes) across those frames.
+        if self.query.is_empty() {
+            return;
+        }
         self.query.clear();
         self.search_collapsed.clear();
         self.search_archive_collapsed = false;
@@ -470,15 +479,33 @@ where
     (projects_changed, labels_changed)
 }
 
-/// One successful, exact lookup in the currently maintained catalog.
-/// Invalidate before replacing its rows or changing their IDs/order: a
-/// verified hit must still be the first occurrence of this opaque ID.
+/// Invalidate before replacing catalog rows, even for a badge-only refresh.
+/// The watch is the only other writer of running flags.
 #[derive(Default)]
-pub(crate) struct SessionSummaryHint(Option<NonZeroUsize>);
+pub(crate) struct SessionSummaryHint {
+    // First exact occurrence of the watched opaque ID in this catalog.
+    index: Option<NonZeroUsize>,
+    layout: std::rc::Weak<SessionLayout>,
+    busy: HashMap<usize, bool>,
+}
 
 impl SessionSummaryHint {
     pub(crate) fn clear(&mut self) {
-        self.0 = None;
+        *self = Self::default();
+    }
+
+    // A collapsed project can represent thousands of hidden chats. Scan it
+    // once, not once per animation frame. A different layout (including a
+    // search refinement) may map this row to a different set of matches.
+    pub(crate) fn folder_busy<T>(
+        &mut self, layout: &Rc<SessionLayout>, row: usize,
+        groups: &[SessionGroup], cards: &[SessionEntry<T>],
+    ) -> bool {
+        if self.layout.as_ptr() != Rc::as_ptr(layout) {
+            self.layout = Rc::downgrade(layout);
+            self.busy.clear();
+        }
+        *self.busy.entry(row).or_insert_with(|| layout.folder_busy(row, groups, cards))
     }
 
     pub(crate) fn apply<T>(
@@ -504,10 +531,10 @@ impl SessionSummaryHint {
         let summary = if chats.len() < 128 {
             chats.iter_mut().find(|s| s.id.as_ref() == state.chat)
         } else {
-            let index = self.0.map(|slot| slot.get() - 1)
+            let index = self.index.map(|slot| slot.get() - 1)
                 .filter(|&i| chats.get(i).is_some_and(|s| s.id.as_ref() == state.chat))
                 .or_else(|| chats.iter().position(|s| s.id.as_ref() == state.chat));
-            self.0 = index.and_then(|i| NonZeroUsize::new(i + 1));
+            self.index = index.and_then(|i| NonZeroUsize::new(i + 1));
             index.map(|i| &mut chats[i])
         };
         let Some(summary) = summary else { return false };
@@ -515,7 +542,10 @@ impl SessionSummaryHint {
         if title_changed {
             summary.title = T::from(state.title.as_str());
         }
-        summary.running = running;
+        if summary.running != running {
+            self.busy.clear();
+            summary.running = running;
+        }
         summary.pending = pending;
         title_changed
     }
@@ -709,6 +739,56 @@ mod drawer_tests {
     }
 
     #[test]
+    fn preview_commit_and_dismiss_reuse_the_unfiltered_tree() {
+        // Count real ID comparisons, independent of host speed or build mode.
+        // Each reset used to discard the tree and scan the entire hidden tail.
+        use std::cell::Cell;
+        struct Id(usize, Rc<Cell<usize>>);
+        impl AsRef<str> for Id {
+            fn as_ref(&self) -> &str {
+                self.1.set(self.1.get() + 1);
+                if self.0 == 9_999 { "selected" } else { "other" }
+            }
+        }
+        let reads = Rc::new(Cell::new(0));
+        let id = |i| Id(i, reads.clone());
+        let cards: Vec<_> = (0..10_000).map(|i| SessionEntry {
+            id: id(i), title: id(i), workspace: id(i), project: Uuid::nil(),
+            archived: i == 0, running: false, pending: 0, updated_at_ms: 0,
+        }).collect();
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let folds = HashSet::new();
+        drawer.select(Some("selected"));
+        // Baseline: the former clear_search invalidated on every reset.
+        let scan = 10_000 - 1 - PROJECT_ROWS;
+        for _ in 0..32 {
+            drawer.invalidate();
+            drawer.rows(&cards, &groups, "", &folds);
+        }
+        let before = reads.replace(0);
+        assert_eq!(before, 32 * scan);
+        let preview = drawer.rows(&cards, &groups, "", &folds);
+        let epoch = drawer.controls_epoch;
+        for _ in 0..32 {
+            drawer.clear_search();
+            drawer.select(Some("selected"));
+            let rows = drawer.rows(&cards, &groups, "", &folds);
+            assert_eq!(rows.line(6, &groups), Some(Item(9_999)));
+            assert!(Rc::ptr_eq(&preview, &rows));
+        }
+        eprintln!("32 resets, 10,000 chats: {before} -> {} ID comparisons", reads.get());
+        assert_eq!(reads.get(), 0);
+        assert_ne!(drawer.controls_epoch, epoch);
+        drawer.invalidate();
+        assert!(!drawer.current(&preview));
+        let refreshed = drawer.rows(&cards, &groups, "", &folds);
+        assert_eq!(reads.get(), scan);
+        drawer.select(None);
+        assert!(!drawer.current(&refreshed));
+    }
+
+    #[test]
     fn virtual_tail_and_badge_updates_reuse_the_single_project_run() {
         let mut cards: Vec<_> = (0..10_000).map(|i| entry(i, 1, "title")).collect();
         let groups = session_groups(&cards);
@@ -752,6 +832,34 @@ mod drawer_tests {
             drawer.rows(&cards, &groups, "new", &folds).line(1, &groups),
             Some(Item(73))
         );
+    }
+
+    #[test]
+    fn folded_activity_reuses_scans_until_watch_search_or_catalog_changes() {
+        let mut cards: Vec<_> = (0..10_000).map(|i| entry(i, 1, "idle")).collect();
+        cards[9_999].title = "last".into();
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let mut folds = HashSet::from([cards[0].project]);
+        let tree = drawer.rows(&cards, &groups, "", &folds);
+        let mut hint = SessionSummaryHint::default();
+        for _ in 0..60 {
+            assert!(!hint.folder_busy(&tree, 0, &groups, &cards));
+        }
+        assert_eq!(hint.busy.len(), 1);
+        let state = State {
+            chat: "opaque-9999".into(), title: "last".into(), run_id: Some("run".into()),
+            ..Default::default()
+        };
+        assert!(!hint.apply(&mut cards, &state, None)); // no rename
+        assert!(hint.folder_busy(&tree, 0, &groups, &cards));
+        drawer.rows(&cards, &groups, "idle", &folds);
+        drawer.toggle(cards[0].project, &mut folds);
+        let filtered = drawer.rows(&cards, &groups, "idle", &folds);
+        assert!(!hint.folder_busy(&filtered, 0, &groups, &cards));
+        hint.clear();
+        cards[0].running = true;
+        assert!(hint.folder_busy(&filtered, 0, &groups, &cards));
     }
 
     #[test]
@@ -958,7 +1066,7 @@ fn cached_watch_summary_resolves_the_exact_first_session_after_catalog_refresh()
     let mut entries = prepare_catalog::<std::sync::Arc<str>>((0..140).map(row).collect());
     let mut hint = SessionSummaryHint::default();
     assert!(hint.apply(&mut entries, &state, None));
-    assert_eq!(hint.0.map(std::num::NonZeroUsize::get), Some(139));
+    assert_eq!(hint.index.map(std::num::NonZeroUsize::get), Some(139));
     assert!(entries[138].running);
 
     // Same length and the old slot still has this ID, but the first
@@ -969,7 +1077,7 @@ fn cached_watch_summary_resolves_the_exact_first_session_after_catalog_refresh()
     refresh_session_cards(&mut entries, refreshed, Some(&state));
     let renamed = State { title: "Watched replacement".into(), run_id: None, ..state.clone() };
     assert!(hint.apply(&mut entries, &renamed, Some(&state)));
-    assert_eq!(hint.0.map(std::num::NonZeroUsize::get), Some(4));
+    assert_eq!(hint.index.map(std::num::NonZeroUsize::get), Some(4));
     assert_eq!(entries[3].title.as_ref(), "Watched replacement");
     assert_eq!(entries[138].title.as_ref(), "Title 138");
 
@@ -979,5 +1087,5 @@ fn cached_watch_summary_resolves_the_exact_first_session_after_catalog_refresh()
     assert!(!hint.apply(&mut entries, &other, Some(&other)));
     let missing = State { chat: "unknown".into(), ..other };
     assert!(!hint.apply(&mut entries, &missing, None));
-    assert!(hint.0.is_none());
+    assert!(hint.index.is_none());
 }

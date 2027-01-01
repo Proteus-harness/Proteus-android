@@ -2,6 +2,42 @@
 use super::*;
 use crate::session_catalog::{SessionActivity, SessionLayout, SessionLine, project_caption};
 
+// A single frame's list. Only positions are shared across frames; read
+// drafts, activity and pending counts at the time a row is built.
+struct SessionRows {
+    layout: Rc<SessionLayout>,
+    visit: u64,
+    searching: bool,
+    narrow: bool,
+    today: OnceCell<chrono::NaiveDate>,
+}
+
+impl SessionRows {
+    fn row(&self, chat: &mut Chat, index: usize, cx: &Context<Chat>) -> AnyElement {
+        let layout = &self.layout;
+        let Some(groups) = chat.session_groups.get().filter(|_| {
+            chat.visit == self.visit && chat.session_search.borrow().current(layout)
+        }) else {
+            return chat.session_slot().into_any_element();
+        };
+        let row = layout.drawer_row(index, self.searching);
+        match layout.line(row, groups) {
+            Some(SessionLine::Project { first, count, open }) => {
+                let busy = !open && chat.session_summary_hint.folder_busy(
+                    layout, row, groups, &chat.sessions,
+                );
+                chat.session_project(first, count, open, busy, layout, cx).into_any_element()
+            }
+            Some(SessionLine::Archive { count, open }) => chat
+                .session_more(None, count, open, layout, cx).into_any_element(),
+            Some(SessionLine::More { first, hidden, all }) => chat
+                .session_more(Some(first), hidden, all, layout, cx).into_any_element(),
+            Some(SessionLine::Chat(i)) => chat.session_item(i, self, cx).into_any_element(),
+            None => chat.session_slot().into_any_element(),
+        }
+    }
+}
+
 impl Chat {
     // UniformList measures one slot for all projects, sessions and retired rows.
     fn session_slot(&self) -> Div {
@@ -32,7 +68,7 @@ impl Chat {
         }
     }
 
-    pub(super) fn sessions(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn sessions(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let content = col().relative().min_h_0().overflow_hidden();
         if self.sessions.is_empty() {
             if self.loading || self.queued_catalog == Some(CatalogRefresh::Sessions) {
@@ -58,40 +94,35 @@ impl Chat {
         if layout.len == 0 {
             return content.child(small().p_2().child("Чаты не найдены"));
         }
-        let visit = self.visit;
-        let searching = !query.trim().is_empty();
+        let rows = Rc::new(SessionRows {
+            layout,
+            visit: self.visit,
+            searching: !query.trim().is_empty(),
+            narrow: width < px(238.),
+            today: OnceCell::new(),
+        });
         let list = uniform_list(
             "sessions-list",
-            layout.len,
-            cx.processor(move |chat, range: Range<usize>, window, cx| {
-                let safe = safe_area(window);
-                let room = window.viewport_size().width - safe.left - safe.right;
-                let narrow = crate::drawer::width(room.into()) < 238.;
-                let groups = chat.session_groups.get().filter(|_| {
-                    chat.visit == visit && chat.session_search.borrow().current(&layout)
-                });
-                range
-                    .map(|row| {
-                        let row = layout.drawer_row(row, searching);
-                        let line = groups.and_then(|g| layout.line(row, g));
-                        match line {
-                            Some(SessionLine::Project { first, count, open }) => chat
-                                .session_project(first, count, open, !open && groups.is_some_and(|g| {
-                                    layout.folder_busy(row, g, &chat.sessions)
-                                }), &layout, cx)
-                                .into_any_element(),
-                            Some(SessionLine::Archive { count, open }) => chat
-                                .session_more(None, count, open, &layout, cx).into_any_element(),
-                            Some(SessionLine::More { first, hidden, all }) => chat
-                                .session_more(Some(first), hidden, all, &layout, cx).into_any_element(),
-                            Some(SessionLine::Chat(i)) => {
-                                chat.session_item(i, narrow, cx).into_any_element()
-                            }
-                            // A retired measurement still needs a non-zero height.
-                            None => chat.session_slot().into_any_element(),
-                        }
-                    })
-                    .collect::<Vec<_>>()
+            rows.layout.len,
+            cx.processor(move |chat, range: Range<usize>, _, cx| {
+                // UniformList measures item zero in both request_layout and
+                // prepaint, even when offscreen. Measure just the fixed
+                // slot, not a whole folder (including its running scan). If
+                // this is actually a one-row viewport it still paints normally.
+                if range == (0..1) {
+                    let rows = rows.clone();
+                    let entity = cx.entity();
+                    let slot = canvas(
+                        move |bounds, w, cx| {
+                            let mut item = entity.update(cx, |chat, cx| rows.row(chat, 0, cx));
+                            item.prepaint_as_root(bounds.origin, bounds.size.into(), w, cx);
+                            item
+                        },
+                        |_, mut item, w, cx| item.paint(w, cx),
+                    ).w_full().h(px(chat.look.rows().session));
+                    return vec![slot.into_any_element()];
+                }
+                range.map(|i| rows.row(chat, i, cx)).collect::<Vec<_>>()
             }),
         )
         .with_sizing_behavior(ListSizingBehavior::Infer)
@@ -131,6 +162,7 @@ impl Chat {
         };
         let visit = self.visit;
         let layout = layout.clone();
+        let epoch = self.session_search.borrow().controls_epoch;
         let ink = if open { theme().ink } else { theme().quiet };
         self.session_slot()
             .id(ElementId::Uuid(project))
@@ -152,6 +184,7 @@ impl Chat {
                 if chat.visit == visit
                     && chat.panel == Some(Panel::Sessions)
                     && chat.dragging.is_none()
+                    && chat.session_search.get_mut().controls_epoch == epoch
                     && chat.session_search.get_mut().current(&layout)
                 {
                     chat.session_search
@@ -174,6 +207,7 @@ impl Chat {
         };
         let visit = self.visit;
         let layout = layout.clone();
+        let epoch = self.session_search.borrow().controls_epoch;
         self.session_slot()
             .id(("more-sessions", first.unwrap_or(usize::MAX)))
             .role(Role::Button).aria_label(title.clone()).aria_expanded(open)
@@ -187,14 +221,17 @@ impl Chat {
                 .when(project.is_some(), |r| r.child(small().min_w_0().child(faded(title)))))
             .on_click(cx.listener(move |chat, _, _, cx| {
                 if chat.visit == visit && chat.panel == Some(Panel::Sessions)
-                    && chat.dragging.is_none() && chat.session_search.get_mut().current(&layout) {
+                    && chat.dragging.is_none()
+                    && chat.session_search.get_mut().controls_epoch == epoch
+                    && chat.session_search.get_mut().current(&layout) {
                     chat.session_search.get_mut().more(project);
                     cx.notify();
                 }
             }))
     }
 
-    fn session_item(&self, i: usize, narrow: bool, cx: &Context<Self>) -> Stateful<Div> {
+    fn session_item(&self, i: usize, rows: &SessionRows, cx: &Context<Self>) -> Stateful<Div> {
+        let narrow = rows.narrow;
         let card = &self.sessions[i];
         let id = card.id.clone();
         let selected = self.demo || self.active.as_deref() == Some(id.as_str());
@@ -214,7 +251,7 @@ impl Chat {
                 transcript::activity_title(title.clone(), card.running),
             ))
             .when(!draft && card.pending == 0 && !narrow, |s| {
-                s.when_some(updated(card.updated_at_ms), |s, stamp| s.child(small().flex_none().text_xs().child(stamp)))
+                s.when_some(updated(card.updated_at_ms, &rows.today), |s, stamp| s.child(small().flex_none().text_xs().child(stamp)))
             })
             .when(draft, |s| {
                 if narrow || card.pending > 0 {
@@ -268,10 +305,13 @@ impl Chat {
 }
 
 // The catalog has timestamps but never includes the content of other chats.
-fn updated(ms: u64) -> Option<String> {
-    use chrono::{DateTime, Local};
+fn updated(ms: u64, today: &OnceCell<chrono::NaiveDate>) -> Option<String> {
+    use chrono::{DateTime, Datelike, Local, Timelike};
     if ms == 0 { return None; }
     let stamp = DateTime::from_timestamp_millis(i64::try_from(ms).ok()?)?.with_timezone(&Local);
-    let pattern = if stamp.date_naive() == Local::now().date_naive() { "%H:%M" } else { "%d.%m" };
-    Some(stamp.format(pattern).to_string())
+    Some(if stamp.date_naive() == *today.get_or_init(|| Local::now().date_naive()) {
+        format!("{:02}:{:02}", stamp.hour(), stamp.minute())
+    } else {
+        format!("{:02}.{:02}", stamp.day(), stamp.month())
+    })
 }

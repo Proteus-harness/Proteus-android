@@ -21,7 +21,6 @@ struct Drag {
     started_open: bool,
     width: f32,
     distance: f32,
-    painted: Option<Instant>,
     // Measure a recent flick, not the whole gesture. Reversing or waiting
     // at release must not commit a swipe in the old direction.
     recent: f32,
@@ -42,7 +41,6 @@ pub struct Drawer {
     // A contact catching GPUI momentum starts before it has an axis.
     pending: Option<bool>,
     drag: Option<Drag>,
-    release_speed: f32,
     // Release can run before an already dispatched Android Back. Keep the
     // swipe as its owner until the closed frame, even at zero distance.
     closing_swipe: bool,
@@ -86,24 +84,24 @@ impl Drawer {
 
     fn begin(&mut self, open: bool, width: f32, now: Instant) {
         self.settle = None;
-        self.release_speed = 0.;
         self.closing_swipe = false;
         self.drag = Some(Drag {
             started_open: open,
             width,
             distance: self.position * width,
-            painted: None,
             recent: 0.,
             since: now,
             last: now,
         });
     }
 
-    pub fn shift(&mut self, dx: f32, now: Instant) {
-        let Some(drag) = &mut self.drag else { return };
-        drag.distance = (drag.distance + dx).clamp(0., drag.width);
+    // Keep sampling velocity at the stops, but don't repaint a stationary rail.
+    pub fn shift(&mut self, dx: f32, now: Instant) -> bool {
+        let Some(drag) = &mut self.drag else { return false };
+        let before = drag.distance;
+        drag.distance = (before + dx).clamp(0., drag.width);
         if dx.abs() < 0.1 {
-            return;
+            return drag.distance != before;
         }
         if now.duration_since(drag.since) > Duration::from_millis(110) || dx * drag.recent < 0. {
             drag.since = drag.last;
@@ -111,6 +109,7 @@ impl Drawer {
         }
         drag.recent += dx;
         drag.last = now;
+        drag.distance != before
     }
 
     pub fn cancel(&mut self) {
@@ -134,7 +133,6 @@ impl Drawer {
         } else {
             0.
         };
-        self.release_speed = speed / drag.width;
         let fast = drag.recent.abs() >= 16. && speed.abs() >= 550.;
         let open = if fast && fraction * drag.width >= 36. {
             drag.recent > 0.
@@ -144,31 +142,39 @@ impl Drawer {
             drag.started_open
         };
         self.closing_swipe = !open;
+        // Start the clock on release, not a frame later after the panel has
+        // opened. A batched flick still departs from the last painted position.
+        self.start_settle(open, speed / drag.width, now);
         Some(open)
+    }
+
+    fn start_settle(&mut self, open: bool, speed: f32, now: Instant) {
+        let travel = destination(open) - self.position;
+        if travel == 0. {
+            self.settle = None;
+            return;
+        }
+        let duration = SLOW.mul_f32(travel.abs().sqrt()).max(FAST);
+        // Cubic Hermite: carry velocity without overshooting or starting
+        // away from the chosen endpoint. Taps and cancellations start at rest.
+        self.settle = Some(Settle {
+            open,
+            from: self.position,
+            slope: (speed * duration.as_secs_f32() / travel).clamp(0., 3.),
+            clock: Tween::start_at(duration, now),
+        });
     }
 
     pub fn frame(&mut self, open: bool, motion: bool, now: Instant) -> (f32, bool) {
         if self.pending.is_some_and(|initial| initial != open) {
             self.pending = None;
         }
-        if let Some(drag) = self.drag.as_mut() {
+        if let Some(drag) = &self.drag {
             if open == drag.started_open {
-                // GPUI can deliver several samples between paints. Follow the
-                // latest one with a short, time-based filter, never a queue of
-                // tweens. Stop asking for frames within half a logical pixel.
-                let target = drag.distance / drag.width;
-                let dt = drag
-                    .painted
-                    .replace(now)
-                    .map_or(1. / 60., |t| now.duration_since(t).as_secs_f32());
-                if motion {
-                    self.position += (target - self.position) * (1. - (-dt / 0.012).exp());
-                    if (target - self.position).abs() * drag.width > 0.5 {
-                        return (self.position, true);
-                    }
-                }
-                self.position = target;
-                return (target, false);
+                // Each paint consumes all deltas since the last one. Finger
+                // tracking needs no easing or autonomous catch-up frames.
+                self.position = drag.distance / drag.width;
+                return (self.position, false);
             }
             self.cancel();
         }
@@ -178,23 +184,11 @@ impl Drawer {
         }
         if !motion || self.position == target {
             self.position = target;
-            self.release_speed = 0.;
             self.settle = None;
             return (target, false);
         }
         if self.settle.as_ref().is_none_or(|s| s.open != open) {
-            let travel = target - self.position;
-            let duration = SLOW.mul_f32(travel.abs().sqrt()).max(FAST);
-            // Cubic Hermite: take the finger's velocity into the settle, but
-            // never overshoot or start away from the chosen endpoint. A tap
-            // or a cancelled gesture accelerates from rest.
-            let speed = std::mem::take(&mut self.release_speed);
-            self.settle = Some(Settle {
-                open,
-                from: self.position,
-                slope: (speed * duration.as_secs_f32() / travel).clamp(0., 3.),
-                clock: Tween::start_at(duration, now),
-            });
+            self.start_settle(open, 0., now);
         }
         let step = self.settle.as_ref().unwrap();
         if !step.clock.running(now) {
@@ -326,14 +320,13 @@ mod tests {
         let mut d = Drawer::default();
         d.begin(false, 320., t);
         d.shift(240., t + MS * 100);
-        let (first, running) = d.frame(false, true, t + MS * 101);
-        assert!(running && first > 0.5 && first < 0.75);
+        assert_eq!(d.frame(false, true, t + MS * 101), (0.75, false));
         assert_eq!(d.frame(false, true, t + MS * 190), (0.75, false));
         d.shift(-120., t + MS * 201);
-        let (shown, _) = d.frame(false, true, t + MS * 206);
-        assert!(shown > 0.375 && shown < 0.75);
+        assert_eq!(d.frame(false, true, t + MS * 206), (0.375, false));
         assert_eq!(d.release(t + MS * 209), Some(false));
-        assert_eq!(d.frame(false, true, t + MS * 210), (shown, true));
+        assert_eq!(d.frame(false, true, t + MS * 209), (0.375, true));
+        assert!(d.frame(false, true, t + MS * 225).0 < 0.375);
         assert_eq!(d.frame(false, true, t + MS * 399), (0., false));
         assert_eq!(d.frame(true, false, t + MS * 400), (1., false));
         d.begin(true, 320., t + MS * 410);
@@ -342,6 +335,28 @@ mod tests {
         assert_eq!(d.release(t + MS * 442), None);
         assert_eq!(d.frame(true, false, t + MS * 443), (1., false));
     }
+
+    #[test]
+    fn batched_input_tracks_the_last_sample_and_only_settling_needs_frames() {
+        let t = Instant::now();
+        let mut d = Drawer::default();
+        d.begin(false, 320., t);
+        for i in 1..=8 {
+            assert!(d.shift(20., t + MS * i));
+        }
+        assert_eq!(d.frame(false, true, t + MS * 9), (0.5, false));
+        assert!(!d.shift(0., t + MS * 10));
+        assert_eq!(d.release(t + MS * 11), Some(true));
+        let (p, running) = d.frame(true, true, t + MS * 27);
+        assert!(running && p > 0.5 && p < 1.);
+        assert_eq!(d.frame(true, true, t + SLOW), (1., false));
+        d.begin(true, 320., t + SLOW);
+        assert!(!d.shift(10., t + SLOW + MS));
+        assert!(d.shift(-320., t + SLOW + MS * 2));
+        assert!(!d.shift(-10., t + SLOW + MS * 3));
+        assert_eq!(d.frame(true, true, t + SLOW + MS * 4), (0., false));
+    }
+
     #[test]
     fn back_cancels_the_drag_before_release_and_leaves_the_starting_panel_intact() {
         let t = Instant::now();

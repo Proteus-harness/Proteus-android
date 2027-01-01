@@ -148,8 +148,9 @@ impl Chat {
                             chat.glide = None;
                             chat.pan.take();
                         }
-                        chat.rail.shift(delta.x.into(), now);
-                        if event.touch_phase == TouchPhase::Ended {
+                        let moved = chat.rail.shift(delta.x.into(), now);
+                        let ended = event.touch_phase == TouchPhase::Ended;
+                        if ended {
                             consumed.set(true);
                             if let Some(target) = chat.rail.release(now)
                                 && target != open
@@ -161,7 +162,10 @@ impl Chat {
                                 }
                             }
                         }
-                        cx.notify();
+                        // Ownership changes need a frame even at a clamped endpoint.
+                        if !dragging || moved || ended {
+                            cx.notify();
+                        }
                         true
                     });
                     if handled {
@@ -316,18 +320,17 @@ impl Chat {
             .when(live, |d| {
                 d.children(self.problem(cx)).children(self.receipt(cx))
             })
-            .child(self.sessions(cx).flex_1())
+            .child(self.sessions(body_width, cx).flex_1())
             .when(room >= px(145.) && !self.show_search, |d| {
                 d.child(self.rail_footer(body_width, cx))
             })
             .when_some(pc_menu, |d, frame| {
-                let dy = (pad + px(42.)).min((room - px(66.)).max(px(0.)));
                 d.child(self.pc_options(
                     frame,
-                    safe.top + dy,
+                    safe.top,
                     safe.left + px(8.),
                     (body_width - px(16.)).max(px(0.)),
-                    (room - dy).max(px(0.)),
+                    room.max(px(0.)),
                     w,
                     cx,
                 ))

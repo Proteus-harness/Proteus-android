@@ -959,6 +959,11 @@ impl Chat {
                 });
                 match result {
                     Ok(Reply::Chats { chats, folders, summaries }) => {
+                        // A second open during this read is satisfied by the same
+                        // current-host reply. Never consume a different catalog.
+                        if chat.queued_catalog == Some(CatalogRefresh::Sessions) {
+                            chat.queued_catalog = None;
+                        }
                         chat.replace_session_catalog(chats, folders, summaries);
                     }
                     Ok(Reply::Folders(page)) => {
