@@ -14,6 +14,7 @@ OUTPUT = ROOT / "branding"
 LOCK = OUTPUT / "desktop.json"
 SOURCES = ("assets/icon.png", "src/ui/theme/palettes/phone.json",
            "vendor/gpui-fast-wgpu/src/fast/colr_v1.rs",
+           "vendor/gpui-fast/src/window/text_edge_fade.rs",
            "src/turn_caption.rs", "crates/remote/src/wire.rs",
            "src/transcript/tool_members.rs",
            "vendor/gpui-component/src/theme/contrast.rs")

@@ -6,6 +6,8 @@ mod colr_v1;
 #[cfg(any(test, target_os = "android"))]
 mod animation;
 #[cfg(any(test, target_os = "android"))]
+mod attachment_tray;
+#[cfg(any(test, target_os = "android"))]
 #[path = "../../branding/context_map.rs"]
 mod context_map;
 #[cfg(any(test, target_os = "android"))]

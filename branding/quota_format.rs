@@ -69,9 +69,16 @@ fn countdown(seconds: f64) -> String {
         return "сброс менее чем через минуту".into();
     }
     let minutes = (seconds / 60.).ceil() as u64;
-    match (minutes / 60, minutes % 60) {
-        (0, minutes) => format!("сброс через {minutes} мин"),
-        (hours, 0) => format!("сброс через {hours} ч"),
-        (hours, minutes) => format!("сброс через {hours} ч {minutes} мин"),
+    let mut label = String::from("сброс через");
+    for (n, unit) in [
+        (minutes / 1440, "дн."),
+        (minutes / 60 % 24, "ч"),
+        (minutes % 60, "мин"),
+    ] {
+        if n > 0 {
+            use std::fmt::Write;
+            let _ = write!(label, " {n} {unit}");
+        }
     }
+    label
 }

@@ -404,6 +404,9 @@ mod tests {
             quota::line(&q.buckets[0].windows[0], q.observed_at).1,
             "5 ч · осталось 42% · сброс через 1 ч"
         );
+        let mut weekly = q.buckets[0].windows[1].clone();
+        weekly.resets_at = Some(q.observed_at + 5 * 86400 + 4 * 3600 + 600);
+        assert!(quota::line(&weekly, q.observed_at).1.ends_with("сброс через 5 дн. 4 ч 10 мин"));
         let mut info = q.buckets[0].clone();
         info.informational = true;
         info.limit_reached = Some(true);

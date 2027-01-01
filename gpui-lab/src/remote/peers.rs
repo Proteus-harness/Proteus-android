@@ -26,6 +26,61 @@ impl Hosts {
         )
     }
 }
+
+// Only peers present at launch get the recent-chat fallback. A newly paired
+// PC stays on the picker, even if the first connection has to be retried.
+#[derive(Default)]
+pub struct LastChats(std::collections::HashMap<EndpointId, String>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartChat<'a> {
+    Picker,
+    Recent,
+    Id(&'a str),
+}
+
+impl LastChats {
+    pub fn load(hosts: Hosts, read: impl Fn(&str) -> String) -> Self {
+        Self(hosts.ids.into_iter().flatten().map(|peer| {
+            (peer, read(&peer.to_string()))
+        }).collect())
+    }
+
+    pub fn start<'a>(&'a self, hosts: Hosts, current: Option<&'a str>) -> StartChat<'a> {
+        if let Some(id) = current {
+            return StartChat::Id(id);
+        }
+        match hosts.active().and_then(|peer| self.0.get(&peer)) {
+            None => StartChat::Picker,
+            Some(id) if id.is_empty() => StartChat::Recent,
+            Some(id) if valid_chat_uuid(id) => StartChat::Id(id),
+            Some(_) => StartChat::Picker,
+        }
+    }
+
+    pub fn watched(&mut self, hosts: Hosts, id: &str, write: impl FnOnce(&str, &str)) {
+        let Some(peer) = hosts.active() else { return };
+        if valid_chat_uuid(id) && !self.0.get(&peer).is_some_and(|old| old == id) {
+            write(&peer.to_string(), id);
+            self.0.insert(peer, id.to_owned());
+        }
+    }
+
+    pub fn forget(&mut self, hosts: Hosts, write: impl FnOnce(&str, &str)) {
+        if let Some(peer) = hosts.active() {
+            self.0.remove(&peer);
+            write(&peer.to_string(), "");
+        } else {
+            self.0.clear();
+            write("", "");
+        }
+    }
+}
+
+fn valid_chat_uuid(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil())
+}
+
 #[derive(Default)]
 pub struct Store {
     slots: [Option<Identity>; SLOTS],
@@ -142,6 +197,49 @@ mod tests {
         .unwrap()
         .identity
     }
+    #[test]
+    fn last_chat_reloads_by_pc_and_forgetting_one_does_not_affect_the_other() {
+        let mut prefs = std::collections::HashMap::<String, String>::new();
+        let mut store = Store::default();
+        store.add(id(1)).unwrap();
+        let a = store.hosts().active().unwrap();
+        let first = uuid::Uuid::from_u128(1).to_string();
+        let second = uuid::Uuid::from_u128(2).to_string();
+        let mut chats = LastChats::default();
+        assert_eq!(chats.start(store.hosts(), None), StartChat::Picker);
+        chats.watched(store.hosts(), "not a UUID", |_, _| panic!());
+        chats.watched(store.hosts(), &first, |key, value| {
+            prefs.insert(key.to_owned(), value.to_owned());
+        });
+        chats.watched(store.hosts(), &first, |_, _| panic!("duplicate write"));
+        store.add(id(2)).unwrap();
+        let b = store.hosts().active().unwrap();
+        assert_eq!(chats.start(store.hosts(), None), StartChat::Picker);
+        chats.watched(store.hosts(), &second, |key, value| {
+            prefs.insert(key.to_owned(), value.to_owned());
+        });
+        assert_eq!(prefs.len(), 2);
+        let mut store = Store::decode(&store.encode()).unwrap();
+        let mut chats = LastChats::load(store.hosts(), |key| prefs[key].clone());
+        assert_eq!(chats.start(store.hosts(), None), StartChat::Id(&second));
+        assert_eq!(chats.start(store.hosts(), Some(&first)), StartChat::Id(&first));
+        store.select(a).unwrap();
+        assert_eq!(chats.start(store.hosts(), None), StartChat::Id(&first));
+        let old = store.hosts();
+        store.remove(a).unwrap();
+        chats.forget(old, |key, value| {
+            assert!(value.is_empty());
+            assert_eq!(prefs.remove(key), Some(first));
+        });
+        assert_eq!(prefs[&b.to_string()], second);
+        store.add(id(3)).unwrap();
+        assert_eq!(chats.start(store.hosts(), None), StartChat::Picker);
+        let chats = LastChats::load(store.hosts(), |key| prefs.get(key).cloned().unwrap_or_default());
+        assert_eq!(chats.start(store.hosts(), None), StartChat::Recent);
+        store.select(b).unwrap();
+        assert_eq!(chats.start(store.hosts(), None), StartChat::Id(&second));
+    }
+
     #[test]
     fn old_pair_is_preserved_across_add_and_relaunch_and_individual_forget() {
         let first = id(1);

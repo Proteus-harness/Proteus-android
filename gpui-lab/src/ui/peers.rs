@@ -3,13 +3,14 @@
 use super::*;
 use crate::remote::{
     Ticket,
-    peers::{EndpointId, Hosts},
+    peers::{EndpointId, Hosts, LastChats},
 };
 use std::collections::{HashSet, VecDeque};
 
 #[derive(Default)]
 pub(super) struct Peers {
     pub hosts: Hosts,
+    pub last_chats: LastChats,
     // At most one other host. No message history or credentials here.
     parked: Option<(EndpointId, Parked)>,
     pub writing: bool,

@@ -41,8 +41,7 @@ impl Render for TitleView {
 fn sweep(text: &SharedString, w: &Window, cx: &mut App) -> AnyElement {
     let phase = motion::phase(w, cx);
     let runs = caption_runs(text, &w.text_style(), rgb(theme().dim).into(), rgb(theme().ink).into(), phase);
-    let child = div().min_w_0().max_w_full().truncate()
-        .child(StyledText::new(text.clone()).with_runs(runs));
+    let child = div().min_w_0().max_w_full().child(faded(text.clone()).with_runs(runs));
     if phase.is_some() {
         motion::Ticking { child, second: None }.into_any_element()
     } else {
@@ -70,7 +69,7 @@ impl Activity {
 
 impl Render for Activity {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        surfaces::feedback::activity().flex_initial().max_w_full().truncate()
+        surfaces::feedback::activity().flex_initial().min_w_0().max_w_full()
             .text_size(px(14.)).line_height(px(20.))
             .child(sweep(&self.text, w, cx))
     }

@@ -85,7 +85,7 @@ impl Chat {
                     .flex_1()
                     .min_w_0()
                     .px(rems(metrics::OPTION_PAD_X / 16.))
-                    .rounded(px(self.radii().menu_hover()))
+                    .rounded(self.control_radius())
                     .group_active("settings-option", |d| d.bg(rgb(theme().menu_hover)))
                     .child(content),
             )

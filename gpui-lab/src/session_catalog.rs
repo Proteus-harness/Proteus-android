@@ -41,6 +41,21 @@ pub(crate) struct SessionEntry<T> {
     pub pending: usize,
 }
 
+// Resolve addresses against the authenticated catalog, never by title or
+// position. A deleted target must not silently open another conversation.
+pub(crate) fn start_chat<T: AsRef<str>>(
+    cards: &[SessionEntry<T>], target: crate::remote::peers::StartChat<'_>,
+) -> Option<String> {
+    use crate::remote::peers::StartChat;
+    let card = match target {
+        StartChat::Picker => None,
+        StartChat::Id(id) => cards.iter().find(|card| card.id.as_ref() == id),
+        StartChat::Recent => cards.iter().filter(|card| !card.archived)
+            .min_by_key(|card| std::cmp::Reverse(card.updated_at_ms)),
+    }?;
+    Some(card.id.as_ref().to_owned())
+}
+
 impl<T: AsRef<str>> crate::catalog::SessionRow for SessionEntry<T> {
     fn project(&self) -> Uuid {
         self.project
@@ -669,6 +684,23 @@ mod drawer_tests {
             archived: false, running: false, updated_at_ms: 0,
             pending: 0,
         }
+    }
+
+    #[test]
+    fn startup_uses_exact_catalog_membership_or_latest_live_chat_only_without_history() {
+        use crate::remote::peers::StartChat::*;
+        let mut cards = [entry(1, 1, "Same"), entry(2, 2, "Same"), entry(3, 3, "Same")];
+        cards[0].updated_at_ms = 1;
+        cards[1].updated_at_ms = 8;
+        cards[2].updated_at_ms = 9;
+        cards[2].archived = true;
+        assert_eq!(start_chat(&cards, Picker), None);
+        assert_eq!(start_chat(&cards, Id("deleted")), None);
+        assert_eq!(start_chat(&cards, Id("opaque-1")), Some(cards[0].id.clone()));
+        assert_eq!(start_chat(&cards, Id("opaque-3")), Some(cards[2].id.clone()));
+        assert_eq!(start_chat(&cards, Recent), Some(cards[1].id.clone()));
+        assert_eq!(start_chat(&cards[2..], Recent), None);
+        assert_eq!(start_chat(&cards[..0], Recent), None);
     }
 
     #[test]

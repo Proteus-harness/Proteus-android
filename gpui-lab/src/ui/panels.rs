@@ -504,9 +504,9 @@ impl Chat {
                     && self.folders.as_ref().is_none_or(|p| p.current.is_none());
                 (if projects { "Проекты" } else { "Новый чат" }, self.folders(cx))
             }
-            Panel::Attach => ("Добавить", col().gap(px(metrics::COMPACT_ROW_GAP))
+            Panel::Attach => (if self.demo { "Пример · без отправки" } else { "Добавить" }, col().gap(px(metrics::COMPACT_ROW_GAP))
                 .when_some(self.thread.tail.run_id.clone().filter(|_| self.can_send()), |d, run| {
-                    d.child(self.line("queue-input", "В очередь")
+                    d.child(self.line("queue-input", "В очередь").min_h(px(44.))
                         .child(icon("arrow-up", 17., theme().ink)).child("В очередь")
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             if chat.visit == visit && chat.panel == Some(Panel::Attach)
@@ -517,18 +517,18 @@ impl Chat {
                             }
                         })))
                 })
-                .child(self.line("images", "Прикрепить изображения для модели")
+                .child(self.line("images", "Прикрепить изображения для модели").min_h(px(44.))
                     .child(icon("plus", 17., theme().ink)).child("Изображения для модели")
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.visit == visit { chat.pick(crate::platform::PICK_IMAGES, w, cx); }
                     })))
-                .child(self.line("file", "Загрузить файл в проект")
+                .child(self.line("file", "Загрузить файл в проект").min_h(px(44.))
                     .child(icon("file", 17., theme().ink)).child("Файл в проект на ПК")
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.visit == visit { chat.pick(crate::platform::PICK_FILE, w, cx); }
                     })))
                 .child(small().px_2().child("До 4 вложений, суммарно до 5 МиБ"))
-                .child(self.line("paste", "Вставить")
+                .child(self.line("paste", "Вставить").min_h(px(44.))
                     .child(icon("clipboard-paste", 17., theme().ink)).child("Вставить из буфера")
                     .on_click(cx.listener(move |chat, _, w, cx| chat.paste_from_clipboard(visit, w, cx))))),
             Panel::Pair => ("Подключить второй ПК", col().gap_2()
@@ -569,13 +569,19 @@ impl Chat {
             .when(self.panel == Some(panel), |d| d.children(self.problem(cx)).children(self.receipt(cx)))
             .child(body.flex_none());
         let safe = safe_area(window);
-        let inset = px(gpui_mobile::keyboard_height() / window.scale_factor()).max(safe.bottom);
-        let (inset, sheet_height) = fit_sheet(window.viewport_size().height, safe.top, inset);
+        let tray = panel == Panel::Attach;
+        let (inset, sheet_height) = if tray {
+            (safe.bottom, (self.input_inset - safe.bottom).max(px(0.)))
+        } else {
+            let ime = px(gpui_mobile::keyboard_height() / window.scale_factor());
+            fit_sheet(window.viewport_size().height, safe.top, ime.max(safe.bottom))
+        };
         let sheet = col()
             .w_full()
             .min_h_0()
             .max_w(px(530.))
             .max_h(sheet_height)
+            .when(tray, |d| d.h(sheet_height))
             .overflow_hidden()
             .pb_2()
             .gap(gap)
@@ -601,6 +607,14 @@ impl Chat {
                     ),
             )
             .child(content.px_2());
+        if tray {
+            // The composer remains a live sibling above this surface. The
+            // keyboard covers the tray during its own native hide animation.
+            return row().absolute().bottom(inset).left(safe.left).right(safe.right)
+                .h(sheet_height).overflow_hidden().justify_center()
+                .child(motion::surface(sheet, frame, 0., cx))
+                .into_any_element();
+        }
         div()
             .absolute()
             .inset_0()
