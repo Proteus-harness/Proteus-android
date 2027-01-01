@@ -260,6 +260,32 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
         hardwareKey(event.getKeyCode(), event.getAction(), event.getMetaState());
         return true;
     }
+    private SurfaceView drawerView;
+    private boolean drawerEnabled;
+    public void drawerEdge(boolean enabled) {
+        runOnUiThread(() -> {
+            drawerEnabled = enabled;
+            updateDrawerEdge();
+        });
+    }
+    // On gesture-nav phones keep system Back everywhere except a short
+    // left-hand handle on the chat. Android limits exclusions to 200dp.
+    @SuppressWarnings("deprecation") // API 29 also exposes getSystemGestureInsets.
+    private void updateDrawerEdge() {
+        if (drawerView == null || Build.VERSION.SDK_INT < 29) return;
+        float density = getResources().getDisplayMetrics().density;
+        int center = drawerView.getHeight() / 2;
+        int half = Math.min(center, Math.round(98 * density));
+        // Back sensitivity varies with the phone's settings. A fixed 24dp
+        // strip leaves a band where the same swipe unexpectedly exits chat.
+        WindowInsets insets = drawerView.getRootWindowInsets();
+        int edge = insets == null ? 0 : insets.getSystemGestureInsets().left;
+        int width = Math.max(Math.round(40 * density), edge);
+        drawerView.setSystemGestureExclusionRects(drawerEnabled && half > 0
+            ? java.util.Collections.singletonList(new Rect(0, center - half,
+                    width, center + half))
+            : java.util.Collections.emptyList());
+    }
     private static boolean forwardTouch(View view, MotionEvent event) {
         int action = event.getActionMasked();
         int first = event.getActionIndex();
@@ -343,6 +369,8 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
         SurfaceView content = new SurfaceView(this);
         content.getHolder().addCallback(this);
         content.setOnTouchListener(LabActivity::forwardTouch);
+        drawerView = content;
+        content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateDrawerEdge());
         setContentView(content);
         View decor = getWindow().getDecorView();
         if (Build.VERSION.SDK_INT >= 30) {

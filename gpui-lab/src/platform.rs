@@ -272,6 +272,12 @@ impl Platform {
             Ok(env.call_method(activity, jni_str!("darkMode"), jni_sig!("()Z"), &[])?.z()?)
         }).unwrap_or(true)
     }
+    pub fn drawer_edge(&self, enabled: bool) {
+        let _ = self.access(|env, activity| {
+            env.call_method(activity, jni_str!("drawerEdge"), jni_sig!("(Z)V"), &[JValue::Bool(enabled)])?;
+            Ok(())
+        });
+    }
     pub fn bar_icons(&self, light_background: bool) {
         let _ = self.access(|env, activity| {
             env.call_method(activity, jni_str!("barIcons"), jni_sig!("(Z)V"),

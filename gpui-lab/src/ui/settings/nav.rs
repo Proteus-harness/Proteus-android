@@ -132,6 +132,8 @@ impl PickerNav {
 pub(crate) struct Navigation<S> {
     pub(crate) page: Page,
     pub(crate) index: S,
+    // Per opening, independent of the owning page (including provider edits).
+    pub(crate) menu: S,
     pub(crate) picker: PickerNav,
     pub(crate) from_widget: bool,
     tabs: [S; Tab::ALL.len()],
@@ -281,6 +283,7 @@ mod tests {
             assert_eq!(nav.scroll().get(), 0);
             nav.scroll().set(80);
             nav.page = Page::Widget(widget, Some(0));
+            nav.menu.set(2);
             assert_eq!(nav.scroll().get(), 80);
             assert!(nav.select(nav.page.parent().unwrap(), true));
             assert_eq!(nav.page, Page::Tab(Tab::Widgets));
@@ -302,6 +305,7 @@ mod tests {
         assert_eq!(nav.scroll().get(), 1);
         nav.open(false, true);
         assert_eq!(nav.page, Page::default());
+        assert_eq!(nav.menu.get(), 0);
         for &tab in Tab::available(true) {
             nav.select(Page::Tab(tab), true);
             assert_eq!(nav.scroll().get(), 0);

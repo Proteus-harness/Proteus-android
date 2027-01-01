@@ -104,6 +104,10 @@ pub struct Chat {
     session_groups: OnceCell<Vec<crate::catalog::SessionGroup>>,
     session_search: std::cell::RefCell<crate::session_catalog::SessionDrawer>,
     session_collapsed: std::collections::HashSet<uuid::Uuid>,
+    rail: crate::drawer::Drawer,
+    rail_edge: Option<(u64, bool)>,
+    horizontal_pan: Rc<Cell<bool>>,
+    rail_momentum: Rc<Cell<bool>>,
     session_viewport: UniformListScrollHandle,
     sessions_scroll: ScrollHandle,
     model_viewport: std::cell::RefCell<widgets::ModelViewport>,
@@ -239,6 +243,10 @@ impl Chat {
             session_groups: OnceCell::new(),
             session_search: Default::default(),
             session_collapsed: Default::default(),
+            rail: Default::default(),
+            rail_edge: None,
+            horizontal_pan: Default::default(),
+            rail_momentum: Default::default(),
             session_viewport,
             sessions_scroll,
             model_viewport: Default::default(),
@@ -334,7 +342,7 @@ impl Chat {
             let active = w.is_window_active();
             if active && chat.look.system_theme { chat.set_palette(chat.os.dark_mode(), cx); }
             // List/header titles tick even when the selected chat is idle.
-            if !active { motion::pause(cx); } else { cx.notify(); }
+            if !active { chat.rail.cancel(); motion::pause(cx); } else { cx.notify(); }
             if let Some(activity) = &chat.thinking {
                 activity.update(cx, |activity, cx| activity.window_activation_changed(active, cx));
             }
@@ -472,56 +480,11 @@ impl Chat {
     }
 
     fn show_sessions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_browse() { return; }
         self.open(Panel::Sessions, w, cx);
+        if self.demo { return; }
         self.queued_catalog = Some(CatalogRefresh::Sessions);
         self.apply_catalog_refresh(w, cx, true);
-    }
-
-    fn catalog_header(&self, panel: Panel, title: &'static str, w: &Window, cx: &Context<Self>) -> Div {
-        if panel == Panel::ModelList {
-            return self.model_search_field(title, w, cx);
-        }
-        let visit = self.visit;
-        let sessions = panel == Panel::Sessions;
-        let header = row().flex_1().min_w_0();
-        if self.show_search && self.panel == Some(panel) {
-            return header.child(div().flex_1().min_w_0().rounded(self.control_radius())
-                .bg(rgb(theme().input)).child(self.field(w, cx)));
-        }
-        header
-            .child(div().flex_1().min_w_0().truncate()
-                .when(sessions, |d| d.text_sm().font_weight(FontWeight::SEMIBOLD))
-                .child(title))
-            .when(sessions, |d| d.child(
-                self.icon_target("new-session", "Новый чат", "plus", theme().ink)
-                    .on_click(cx.listener(|chat, _, w, cx| {
-                        if chat.panel == Some(Panel::Sessions) && !chat.show_search {
-                            chat.new_panel(w, cx);
-                        }
-                    })),
-            ))
-            .child(self.icon_target("filter", "Поиск по сессиям", "search", theme().quiet)
-                .on_click(cx.listener(move |chat, _, w, cx| {
-                    if chat.visit == visit && chat.panel == Some(panel) && !chat.show_search
-                    {
-                        // Search takes over the IME, not the draft's marked range.
-                        chat.input_mut().marked = None;
-                        chat.show_search = true;
-                        chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
-                        if sessions {
-                            chat.sessions_scroll.set_offset(Point::default());
-                        }
-                        if chat.focus.is_focused(w) {
-                            w.notify_text_input_changed(&chat.focus);
-                            if gpui_mobile::keyboard_height() == 0. {
-                                gpui_mobile::show_keyboard();
-                            }
-                        } else {
-                            chat.focus.focus(w, cx);
-                        }
-                        cx.notify();
-                    }
-                })))
     }
 
     fn header_bar(&self) -> Div {
@@ -577,16 +540,12 @@ impl Chat {
         };
         let top = self.header_icon(
             "sessions",
-            if self.demo { "Закрыть пример" } else { "Сессии" },
-            if self.demo { "chevron-left" } else { "messages-square" },
+            "Список чатов",
+            "messages-square",
             theme().ink,
         )
-        .when(self.demo, |d| {
-            d.on_click(cx.listener(|chat, _, w, cx| chat.back(w, cx)))
-        })
-        .when(connected, |d| {
-            d.on_click(cx.listener(|chat, _, w, cx| chat.show_sessions(w, cx)))
-        });
+        .aria_expanded(self.panel == Some(Panel::Sessions))
+        .on_click(cx.listener(|chat, _, w, cx| chat.show_sessions(w, cx)));
         let visit = self.visit;
         let heading = row()
             .id("tail")
@@ -614,7 +573,7 @@ impl Chat {
             .children(self.badge_strip(Lane::Header, false, turn, cx))
             .child(heading)
             .children(self.badge_strip(Lane::Header, true, turn, cx))
-            .when(connected && self.panel != Some(Panel::Sessions), |r| {
+            .when(connected, |r| {
                 r.child(
                     self.header_icon("new", "Новый чат", "plus", theme().ink)
                         .on_click(cx.listener(|chat, _, w, cx| chat.new_panel(w, cx))),
@@ -680,10 +639,22 @@ impl Chat {
         self.picker_supported = true;
         self.providers = Some(crate::demo_picker::catalog());
         self.refresh_demo_picker();
+        // Use the very same list, search and selection in the offline example.
+        self.replace_session_catalog(vec![wire::Chat {
+            id: self.thread.tail.chat.clone(), title: self.thread.tail.title.clone(),
+            workspace: "Пример чата".into(), project: uuid::Uuid::nil(),
+            running: false, archived: false, pending: 0, updated_at_ms: 0,
+        }], false, false);
     }
 }
 impl Render for Chat {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let edge = self.can_browse() && self.panel.is_none() && self.selected.is_none();
+        let edge_key = (crate::host::activity_id(), edge);
+        if self.document.is_none() && self.rail_edge != Some(edge_key) {
+            self.rail_edge = Some(edge_key);
+            self.os.drawer_edge(edge);
+        }
         if self.child.is_some() || self.panel.is_some() {
             self.pan.take();
         }
@@ -718,7 +689,9 @@ impl Render for Chat {
         let bottom = ime.max(safe.bottom);
         self.advance_glide(w, cx);
         self.receipts.sample(w, cx);
-        let panel = motion::frame(&mut self.panel_layer, self.panel, w, cx);
+        let drawer = self.rail_frame(w, cx);
+        let target = self.panel.filter(|p| *p != Panel::Sessions);
+        let panel = motion::frame(&mut self.panel_layer, target, w, cx);
         if panel.is_none_or(|frame| frame.value != Panel::ModelList) {
             *self.model_viewport.get_mut() = Default::default();
         }
@@ -841,6 +814,10 @@ impl Render for Chat {
                     root.child(self.options(w, frame, turn, cx))
                 }
             })
+            .when_some(drawer, |root, progress| root.child(self.session_rail(progress, w, cx)))
+            .when(self.can_browse() && (edge || self.panel == Some(Panel::Sessions)), |root| {
+                root.child(self.rail_gestures(cx))
+            })
     }
 }
 impl Chat {
@@ -903,6 +880,8 @@ impl Chat {
         }
         if self.panel.is_none() && self.selected.is_none() && self.demo {
             self.demo = false;
+            self.replace_session_catalog(Vec::new(), false, false);
+            self.session_collapsed.clear();
             self.reset_transcript();
         }
         self.dismiss(w, cx);

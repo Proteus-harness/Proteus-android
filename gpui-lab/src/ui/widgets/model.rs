@@ -393,7 +393,7 @@ impl Chat {
                         }
                     })),
             ))
-            .child(self.catalog_header(Panel::ModelList, "Model", w, cx));
+            .child(self.model_search_field("Model", w, cx));
         let surface = picker::body().min_h_0().child(header);
         if refreshing { return surface.child(loading()); }
         let Some(field) = menu.model else { return surface };

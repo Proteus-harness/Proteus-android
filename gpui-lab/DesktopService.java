@@ -25,6 +25,8 @@ import android.os.SystemClock;
  * off the main looper. SystemUI ticks the chronometer, not this process. */
 public final class DesktopService extends Service {
     private static final String CHANNEL = "desktop_link";
+    // Notification.EXTRA_REQUEST_PROMOTED_ONGOING (36.1). We compile against 36.0.
+    private static final String EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing";
     private static final String STOP = "dev.proteus.gpuilab.STOP_BACKGROUND";
     private static final String CANCEL = "dev.proteus.gpuilab.CANCEL_RUN.";
     private static final int ID = 2;
@@ -189,7 +191,18 @@ public final class DesktopService extends Service {
         return START_NOT_STICKY;
     }
 
+    private boolean canPromote() {
+        if (Build.VERSION.SDK_INT < 36) return false;
+        try {
+            return getSystemService(NotificationManager.class).canPostPromotedNotifications();
+        } catch (SecurityException | IllegalStateException ignored) {
+            // A failed promotion check must not disable the ordinary foreground service.
+            return false;
+        }
+    }
+
     private Notification notification() {
+        PendingIntent open = LabActivity.openChat(this);
         PendingIntent stop = PendingIntent.getService(this, ID,
                 new Intent(this, DesktopService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
         long ticket = session.ticket();
@@ -199,13 +212,19 @@ public final class DesktopService extends Service {
                 .setContentTitle(session.title())
                 .setContentText(detail)
                 .setStyle(new Notification.BigTextStyle().bigText(detail))
-                .setContentIntent(LabActivity.openChat(this))
+                .setContentIntent(open)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
-                .setCategory(Notification.CATEGORY_SERVICE)
+                .setCategory(ticket != 0 ? Notification.CATEGORY_PROGRESS : Notification.CATEGORY_SERVICE)
                 .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(ticket != 0);
         if (ticket != 0) {
+            // SystemUI ticks the shade and status chip. Leave short text unset so it
+            // doesn't replace the timer. Never promote an idle link or standalone prompt.
             builder.setWhen(System.currentTimeMillis() - session.age(SystemClock.elapsedRealtime()))
-                    .setUsesChronometer(true);
+                    .setUsesChronometer(true).setChronometerCountDown(false);
+            if (canPromote()) {
+                builder.getExtras().putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true);
+            }
+            builder.addAction(new Notification.Action.Builder(null, "Открыть", open).build());
         }
         if (session.canCancel()) {
             // The Intent action participates in PendingIntent identity; extras do not.

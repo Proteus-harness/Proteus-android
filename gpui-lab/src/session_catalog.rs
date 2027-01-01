@@ -15,6 +15,7 @@ pub(crate) struct SessionEntry<T> {
     pub title: T,
     pub workspace: T,
     pub project: Uuid,
+    pub updated_at_ms: u64,
     pub archived: bool,
     pub running: bool,
     pub pending: usize,
@@ -43,6 +44,7 @@ impl<T: From<String>> SessionEntry<T> {
             title: chat.title.into(),
             workspace: workspace(chat.workspace),
             project: chat.project,
+            updated_at_ms: chat.updated_at_ms,
             archived: chat.archived,
             running: chat.running,
             pending: chat.pending,
@@ -134,6 +136,15 @@ pub(crate) enum SessionLine {
 }
 
 impl SessionLayout {
+    // Place Archive above the projects without moving the cached project
+    // ranges. In search, rank live hits first (including the Enter key).
+    pub fn drawer_row(&self, row: usize, searching: bool) -> usize {
+        let archive_lines = self.len - self.archive_start;
+        if searching || row >= self.len { row }
+        else if row < archive_lines { self.archive_start + row }
+        else { row - archive_lines }
+    }
+
     // Inspect the visible folder only; activity changes do not rebuild the
     // layout. A search must not reveal a run outside its matching rows.
     pub(crate) fn folder_busy<T>(
@@ -446,6 +457,7 @@ where
         card.project = chat.project;
         labels_changed |= card.archived != chat.archived;
         card.archived = chat.archived;
+        card.updated_at_ms = chat.updated_at_ms;
 
         let old_workspace = card.workspace.as_ref();
         let previous_label = workspace.as_ref();
@@ -568,7 +580,7 @@ mod drawer_tests {
             title: title.into(),
             workspace: "same".into(),
             project: Uuid::from_u128(project),
-            archived: false, running: false,
+            archived: false, running: false, updated_at_ms: 0,
             pending: 0,
         }
     }
@@ -683,6 +695,10 @@ mod drawer_tests {
         drawer.more(None);
         let rows = drawer.rows(&cards, &groups, "", &folds);
         assert_eq!(rows.line(9, &groups), Some(Item(2)));
+        assert_eq!(rows.drawer_row(0, false), 8);
+        assert_eq!(rows.drawer_row(1, false), 9);
+        assert_eq!(rows.drawer_row(2, false), 0);
+        assert_eq!(rows.drawer_row(0, true), 0);
         let rows = drawer.rows(&cards, &groups, "chat", &folds);
         assert_eq!(rows.line(10, &groups), Some(Item(2)));
     }
