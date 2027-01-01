@@ -177,15 +177,16 @@ impl Chat {
         let mut body = col().w_full().min_w_0().gap_1p5();
         if let Some(field) = menu.model {
             let name = self.thread.model_menu_label(field).filter(|s| !s.trim().is_empty()).unwrap_or("Model");
-            let (entry, title) = self.labeled_line("choose-model", name);
+            let title = SharedString::from(name);
             // Content-sized ghost button, not the outlined Settings selector.
             // Only the invisible hit slot grows with Large rows.
             body = body.child(row().min_w_0().flex_none().gap_1().child(
-                entry.px_0().max_w_full().flex_shrink(1.)
-                    .child(row().min_w_0().h(px(metrics::FACE_HEIGHT))
+                self.line("choose-model", title.clone(),
+                    row().min_w_0().h(px(metrics::FACE_HEIGHT))
                         .px(px(metrics::FACE_PAD_X)).gap(px(metrics::CARET_GAP))
                         .child(faded(title))
-                        .child(icon("chevron-right", 14., theme().quiet)))
+                        .child(icon("chevron-right", metrics::ACTION_ICON, theme().quiet)))
+                    .max_w_full().flex_shrink(1.)
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.owns_widget(event, Panel::Models) && chat.model_menu().model.is_some() {
                             chat.open_model_page(Panel::ModelList, w, cx);
@@ -214,8 +215,9 @@ impl Chat {
             }
             if let [only] = field.options.as_slice() {
                 let name = format!("Effort · {}", only.name);
-                let (button, label) = self.labeled_line("only-effort", &name);
-                return body.child(button.text_sm().child(div().min_w_0().child(faded(label)))
+                let label = SharedString::from(name);
+                let face = self.line_face().text_sm().child(div().min_w_0().child(faded(label.clone())));
+                return body.child(self.line("only-effort", label, face)
                     .when(selected.is_some(), |d| d.opacity(0.5))
                     .when(selected.is_none(), |d| d.on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.owns_widget(event, Panel::Models) {
@@ -336,8 +338,7 @@ impl Chat {
         }
         let header = picker::header().flex_none()
             .when(viewport.child, |d| d.child(
-                button("picker-back", picker::BACK).size(px(metrics::FACE_HEIGHT)).rounded(self.control_radius())
-                    .child(icon("chevron-left", 14., theme().ink))
+                self.picker_icon("picker-back", picker::BACK, "chevron-left", theme().ink)
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.owns_widget(event, Panel::ModelList) && chat.model_menu().summary() {
                             chat.open_model_page(Panel::Models, w, cx);

@@ -242,13 +242,10 @@ impl Chat {
         } else {
             ("Новый чат", "plus")
         };
-        let create = self
-            .line("new-session", label)
-            .h(px(40.))
-            .text_sm()
-            .text_color(rgb(theme().quiet))
-            .child(icon(glyph, 16., theme().quiet))
-            .when(room >= px(202.), |r| r.child(faded(label)))
+        let face = self.line_face().text_sm().text_color(rgb(theme().quiet))
+            .child(icon(glyph, crate::control_metrics::ACTION_ICON, theme().quiet))
+            .when(room >= px(202.), |r| r.child(faded(label)));
+        let create = self.line("new-session", label, face).h(px(40.))
             .on_click(cx.listener(move |chat, _, w, cx| {
                 if chat.panel != Some(Panel::Sessions) || chat.visit != visit {
                     return;

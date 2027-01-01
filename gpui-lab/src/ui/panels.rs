@@ -130,9 +130,9 @@ impl Chat {
             let id = here.id;
             content = content
                 .child(
-                    self.line("root", "Проекты")
-                        .child(icon("chevron-left", 16., theme().ink))
-                        .child("Проекты")
+                    self.line("root", "Проекты", self.line_face().w_full()
+                        .child(icon("chevron-left", metrics::ACTION_ICON, theme().ink))
+                        .child("Проекты"))
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             chat.browse_rendered_folder(revision, None, w, cx)
                         })),
@@ -144,9 +144,10 @@ impl Chat {
         }
         for (i, f) in page.folders.iter().enumerate() {
             let id = f.id;
-            let (entry, name) = self.labeled_line(("folder", i), &f.name);
+            let name = SharedString::from(f.name.as_str());
             content = content.child(
-                entry.child(icon("folder", 16., theme().quiet))
+                self.line(("folder", i), name.clone(), self.line_face().w_full()
+                    .child(icon("folder", metrics::ACTION_ICON, theme().quiet))
                     .child(
                         col()
                             .min_w_0()
@@ -156,7 +157,7 @@ impl Chat {
                                 d.child(small().min_w_0().child(faded(SharedString::from(s))))
                             }),
                     )
-                    .child(icon("chevron-right", 15., theme().dim))
+                    .child(icon("chevron-right", metrics::CARET, theme().dim)))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         chat.browse_rendered_folder(revision, Some(id), w, cx)
                     })),
@@ -306,25 +307,25 @@ impl Chat {
                         || selected.iter().any(|answer| answer == &option.label),
                         |index| index.contains(option.label.as_str()),
                     );
-                    let (entry, title) = self.labeled_line(("answer", i), &option.label);
-                    let label = title.clone();
+                    let label = SharedString::from(option.label.as_str());
                     let view = view.clone();
-                    choices = choices.child(
-                        entry.aria_selected(picked)
+                    let face = self.line_face().w_full().py_1()
                             .child(small().text_color(rgb(theme().quiet)).child(format!("{}.", i + 1)))
-                            .px_2()
-                            .py_1p5()
                             .child(
                                 col()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(title)
+                                    .child(label.clone())
                                     .when(!option.description.trim().is_empty(), |d| {
                                         d.child(small().text_xs().text_color(rgb(theme().quiet))
                                             .child(SharedString::from(&option.description)))
                                     }),
                             )
-                            .when(picked, |d| d.bg(choice_fill()).child(icon("check", metrics::CHECK, theme().link)))
+                            .child(div().flex_none().w(px(metrics::CHECK))
+                                .when(picked, |d| d.child(icon("check", metrics::CHECK, theme().ink))));
+                    choices = choices.child(
+                        self.row_target(("answer", i), label.clone()).aria_selected(picked)
+                            .child(self.row_face(face, picked.then(choice_fill)))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 let Some(q) = chat.current_question(&view) else {
                                     return;
@@ -506,8 +507,9 @@ impl Chat {
             }
             Panel::Attach => (if self.demo { "Пример · без отправки" } else { "Добавить" }, col().gap(px(metrics::COMPACT_ROW_GAP))
                 .when_some(self.thread.tail.run_id.clone().filter(|_| self.can_send()), |d, run| {
-                    d.child(self.line("queue-input", "В очередь").min_h(px(44.))
-                        .child(icon("arrow-up", 17., theme().ink)).child("В очередь")
+                    d.child(self.line("queue-input", "В очередь", self.line_face().w_full()
+                        .child(icon("arrow-up", metrics::ACTION_ICON, theme().ink)).child("В очередь"))
+                        .min_h(px(44.))
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             if chat.visit == visit && chat.panel == Some(Panel::Attach)
                                 && chat.thread.tail.run_id.as_ref() == Some(&run) && chat.can_send()
@@ -517,19 +519,22 @@ impl Chat {
                             }
                         })))
                 })
-                .child(self.line("images", "Прикрепить изображения для модели").min_h(px(44.))
-                    .child(icon("plus", 17., theme().ink)).child("Изображения для модели")
+                .child(self.line("images", "Прикрепить изображения для модели", self.line_face().w_full()
+                    .child(icon("plus", metrics::ACTION_ICON, theme().ink)).child("Изображения для модели"))
+                    .min_h(px(44.))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.visit == visit { chat.pick(crate::platform::PICK_IMAGES, w, cx); }
                     })))
-                .child(self.line("file", "Загрузить файл в проект").min_h(px(44.))
-                    .child(icon("file", 17., theme().ink)).child("Файл в проект на ПК")
+                .child(self.line("file", "Загрузить файл в проект", self.line_face().w_full()
+                    .child(icon("file", metrics::ACTION_ICON, theme().ink)).child("Файл в проект на ПК"))
+                    .min_h(px(44.))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.visit == visit { chat.pick(crate::platform::PICK_FILE, w, cx); }
                     })))
                 .child(small().px_2().child("До 4 вложений, суммарно до 5 МиБ"))
-                .child(self.line("paste", "Вставить").min_h(px(44.))
-                    .child(icon("clipboard-paste", 17., theme().ink)).child("Вставить из буфера")
+                .child(self.line("paste", "Вставить", self.line_face().w_full()
+                    .child(icon("clipboard-paste", metrics::ACTION_ICON, theme().ink)).child("Вставить из буфера"))
+                    .min_h(px(44.))
                     .on_click(cx.listener(move |chat, _, w, cx| chat.paste_from_clipboard(visit, w, cx))))),
             Panel::Pair => ("Подключить второй ПК", col().gap_2()
                 .child(small().child("На другом ПК откройте «Настройки → Телефон и ПК» и создайте приглашение. Первая привязка сохранится."))

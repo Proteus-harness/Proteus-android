@@ -521,9 +521,8 @@ impl Chat {
                         })),
                 )
                 .child(
-                    self.sheet_control(button("select-all", "Выделить всё")).h_full()
-                        .child("Выделить всё")
-                        .px(px(8.))
+                    self.line("select-all", "Выделить всё", self.line_face().child("Выделить всё"))
+                        .h_full()
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(s) = &mut this.selected {
                                 s.range = 0..s.text.len();

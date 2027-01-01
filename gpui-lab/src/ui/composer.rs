@@ -669,17 +669,15 @@ impl Chat {
         let anchor = Rc::new(Cell::new(Bounds::default()));
         let measured = anchor.clone();
         let popup = self.popup_anchor.clone();
-        row().relative().id("blocked-model").role(Role::Button).aria_label(label)
-            .min_w_0().max_w_full().min_h(px(self.look.rows().picker))
-            .px_1().gap_1().rounded(self.control_radius())
-            .active(|d| d.bg(rgb(theme().hover)))
+        let face = self.line_face().relative().px_1().gap_1()
             .child(canvas(move |b, w, _| {
                 measured.set(b);
                 popup.measure(None, b, w);
             }, |_, _, _, _| {}).absolute().inset_0())
             .child(icon("circle-alert", 14., theme().warning))
             .child(small().min_w_0().text_color(rgb(theme().ink)).child(label))
-            .child(icon("chevron-right", 14., theme().quiet))
+            .child(icon("chevron-right", metrics::CARET, theme().quiet));
+        self.line("blocked-model", label, face).max_w_full()
             .on_mouse_down(MouseButton::Left, widgets::preserve_editor)
             .on_click(cx.listener(move |chat, _, w, cx| {
                 if chat.visit != visit || !chat.model_blocked() || chat.panel.is_some()
@@ -731,8 +729,9 @@ impl Chat {
                 wire::Prompt::Desktop { .. } => "Продолжите на ПК",
             };
             Some(
-                action("request", caption)
-                    .text_color(rgb(theme().link))
+                self.line("request", caption, self.line_face().px_3()
+                    .text_color(rgb(theme().link)).child(caption))
+                    .min_h(px(42.)).max_w_full()
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Request, w, cx)))
                     .into_any_element(),
             )

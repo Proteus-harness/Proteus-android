@@ -37,11 +37,11 @@ pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -
         .justify_center()
         .min_h(px(42.))
         .min_w(px(42.))
-        .active(|d| d.bg(rgb(theme().ink).opacity(0.09)))
 }
 pub(super) fn action(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
     let label = SharedString::from(label);
     button(id, &label)
+        .active(|d| d.bg(rgb(theme().hover)))
         .max_w_full()
         .px_3()
         .py_1()
@@ -75,10 +75,6 @@ impl Chat {
         )
     }
 
-    pub(super) fn button(&self, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-        button(id, label).rounded(self.control_radius()).min_h(px(44.)).min_w(px(44.))
-    }
-
     /// Feedback belongs to the same Small face as on Desktop, not to the
     /// larger, transparent touch target around it.
     pub(super) fn icon_target(
@@ -95,6 +91,16 @@ impl Chat {
                 .rounded(self.control_radius())
                 .group_active("icon-action", |d| d.bg(rgb(theme().hover)))
                 .child(icon(glyph, metrics::ACTION_ICON, ink)))
+    }
+
+    /// Grow into the empty header gap, never into the search text, list or
+    /// popup edge. Negative margins keep the same visual pitch as Desktop.
+    pub(super) fn picker_icon(
+        &self, id: &'static str, label: &'static str, glyph: &'static str, ink: u32,
+    ) -> Stateful<Div> {
+        let extra = self.look.rows().picker_slop();
+        self.icon_target(id, label, glyph, ink)
+            .size(px(metrics::FACE_HEIGHT + 2. * extra)).m(px(-extra))
     }
 
     pub(super) fn header_icon(
@@ -122,28 +128,35 @@ impl Chat {
         self.sheet_control(primary(id, label))
     }
 
-    pub(super) fn line(&self, id: impl Into<ElementId>, name: impl Into<SharedString>) -> Stateful<Div> {
-        row()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(name)
-            .gap_2()
-            .flex_none()
-            .min_w_0()
+    /// The hit area owns gestures and accessibility. It never receives a
+    /// background: the child paints the Desktop-sized row, even in Large rows.
+    pub(super) fn row_target(
+        &self, id: impl Into<ElementId>, name: impl Into<SharedString>,
+    ) -> Stateful<Div> {
+        row().id(id).role(Role::Button).aria_label(name)
+            .group("row-target").flex_none().min_w_0()
             .min_h(px(self.look.rows().picker))
-            .rounded(self.control_radius())
-            .px_2()
-            .active(|el| el.bg(rgb(theme().ink).opacity(0.08)))
     }
 
-    /// Keep the accessible name and the displayed text on the same allocation.
-    pub(super) fn labeled_line(
-        &self,
-        id: impl Into<ElementId>,
-        name: &str,
-    ) -> (Stateful<Div>, SharedString) {
-        let label = SharedString::from(name);
-        (self.line(id, &label), label)
+    pub(super) fn row_face(&self, face: Div, selected: Option<Hsla>) -> Stateful<Div> {
+        face.id("row-face").rounded(self.control_radius())
+            .when_some(selected, |d, fill| d.bg(fill))
+            .when(selected.is_none(), |d| {
+                d.group_active("row-target", |s| s.bg(rgb(theme().hover)))
+                    .group_hover("row-target", |s| s.bg(rgb(theme().hover)))
+            })
+    }
+
+    /// Allow intrinsic height for folder subtitles and multiline labels.
+    /// The extra vertical room for fingers belongs exclusively to row_target.
+    pub(super) fn line_face(&self) -> Div {
+        row().min_w_0().min_h(px(metrics::COMPACT_ROW_HEIGHT)).gap_2().px_2()
+    }
+
+    pub(super) fn line(
+        &self, id: impl Into<ElementId>, name: impl Into<SharedString>, face: Div,
+    ) -> Stateful<Div> {
+        self.row_target(id, name).child(self.row_face(face, None))
     }
 }
 

@@ -1193,12 +1193,14 @@ impl Chat {
                 }
             })
             .when_some(jump_frame, |body, frame| {
-                let jump = button("jump-latest", "К последним сообщениям")
+                let jump = button("jump-latest", "К последним сообщениям").group("jump-action")
                     .child(
                         row()
                             .size(px(32.))
                             .rounded_full()
                             .bg(rgb(theme().field))
+                            .id("jump-face")
+                            .group_active("jump-action", |d| d.bg(rgb(theme().hover)))
                             .justify_center()
                             .child(motion::jump_icon(self, frame)),
                     )
@@ -1393,7 +1395,7 @@ impl Chat {
                 .w(hit.max(px(42.))).h(hit)
                 .child(row().id("copy-face").size(px(COPY_CELL)).justify_center()
                     .rounded(self.control_radius())
-                    .group_active("copy-target", |s| s.bg(rgb(theme().ink).opacity(0.09)))
+                    .group_active("copy-target", |s| s.bg(rgb(theme().hover)))
                     .child(glyph))
                 .on_click(cx.listener(copy)),
         )
@@ -1406,9 +1408,8 @@ impl Chat {
         let visit = self.visit;
         let enabled = !self.pending && !self.picking && self.ready && self.link.is_some();
         let action = |key: &'static str, name: &'static str, glyph: &'static str, op: QueueOp, available: bool| {
-            button((key, k), name).rounded(self.control_radius())
-                .min_h(px(self.look.rows().picker)).min_w(px(self.look.rows().picker))
-                .child(icon(glyph, 15., theme().dim))
+            self.icon_target((key, k), name, glyph, theme().dim)
+                .size(px(self.look.rows().picker.max(42.)))
                 .when(!enabled || !available, |b| b.opacity(0.42))
                 .when(enabled && available, |b| b.on_click(cx.listener(move |chat, _, w, cx| {
                     cx.stop_propagation();
@@ -2020,8 +2021,9 @@ impl Chat {
             if expandable {
                 let id = m.id.clone();
                 let label = if !open { "Показать больше" } else if clipped { "Показана часть · Свернуть" } else { "Свернуть" };
-                body = body.child(button(("code-expand", k), label).text_color(rgb(theme().link))
-                    .child(label).on_click(cx.listener(move |chat, _, _, cx| {
+                body = body.child(self.line(("code-expand", k), label,
+                    self.line_face().text_color(rgb(theme().link)).child(label))
+                    .min_h(px(42.)).on_click(cx.listener(move |chat, _, _, cx| {
                         if chat.visit != visit || chat.panel.is_some() { return; }
                         let Some(index) = chat.thread.find_row(&chat.items, &id) else { return };
                         let expanded = &mut chat.markdown.get_mut().expanded;

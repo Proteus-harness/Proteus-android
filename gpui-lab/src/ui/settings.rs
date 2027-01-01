@@ -188,7 +188,7 @@ fn slider_row(
         )
 }
 
-fn toggle(on: bool, radii: CornersFor, cx: &App) -> Div {
+fn toggle(on: bool, radii: CornersFor, cx: &App) -> Stateful<Div> {
     // Desktop Switch: 36×20 track, 16px thumb, 2px total inset on both sides.
     let (track, thumb) = radii.switch();
     row()
@@ -200,6 +200,8 @@ fn toggle(on: bool, radii: CornersFor, cx: &App) -> Div {
         .border_color(if on { transparent_black() } else { rgb(theme().quiet).into() })
         .bg(rgb(if on { theme().primary } else { theme().track }))
         .rounded(px(track))
+        .id("switch-track")
+        .group_active("switch-target", |s| s.border_color(rgb(theme().marked)))
         .child(motion::thumb(
             div()
                 .size(px(16.))
@@ -246,6 +248,7 @@ impl Chat {
     ) -> Stateful<Div> {
         let owner = self.settings_nav.page;
         self.setting_icon(id, format!("Сбросить: {title}"), "undo-2", false, 20.)
+            .block_mouse_except_scroll()
             .on_click(cx.listener(move |chat, _, _, cx| {
                 cx.stop_propagation();
                 if chat.settings_idle(owner) {
@@ -279,8 +282,7 @@ impl Chat {
         line.role(Role::Switch)
             .aria_label(name)
             .aria_toggled(current.into())
-            .rounded(self.control_radius())
-            .active(|d| d.bg(rgb(theme().hover)))
+            .group("switch-target")
             .child(row().flex_none().min_h(self.form_height()).gap_2()
                 .children(reset).child(toggle(current, self.radii(), cx)))
             .on_click(cx.listener(move |chat, _, _, cx| apply(chat, !current, cx)))
@@ -686,21 +688,19 @@ impl Chat {
         let background = switch_line(label, false, self.form_height())
             .id("background-link").role(Role::Switch)
             .aria_label(label).aria_toggled(self.background.into())
-            .rounded(self.control_radius()).active(|d| d.bg(rgb(theme().hover)))
+            .group("switch-target")
             .child(toggle(self.background, self.radii(), cx))
             .on_click(cx.listener(|chat, _, _, _| {
                 if chat.paired && chat.settings_idle(Page::Tab(Tab::Connection)) {
                     chat.os.set_background(!chat.background);
                 }
             }));
-        let unpair = setting("Отвязать устройство", self.form_height())
-            .id("unpair")
-            .role(Role::Button)
-            .rounded(self.control_radius())
-            .aria_label("Отвязать устройство")
-            .text_color(rgb(theme().danger))
-            .active(|d| d.bg(rgb(theme().hover)))
-            .child(icon("unlink", 16., theme().danger))
+        let label = "Отвязать устройство";
+        let unpair = self.line("unpair", label,
+            setting(label, px(metrics::COMPACT_ROW_HEIGHT)).w_full()
+                .text_color(rgb(theme().danger))
+                .child(icon("unlink", metrics::ACTION_ICON, theme().danger)))
+            .min_h(self.form_height())
             .on_click(cx.listener(|chat, _, w, cx| {
                 if chat.paired && chat.settings_idle(Page::Tab(Tab::Connection)) {
                     chat.open(Panel::Forget, w, cx);
@@ -731,20 +731,19 @@ impl Chat {
             .child(shared::navigation_heading("Клиент", rgb(theme().quiet).into()).flex_none())
             .children(Tab::available(self.paired).iter().flat_map(|&tab| {
                 let selected = owner.tab() == Some(tab);
-                let item = self.line(("settings-nav", tab as usize), tab.title());
-                let target = shared::navigation_item(item, self.control_radius())
-                    .aria_selected(selected)
+                let face = shared::navigation_item(row(), self.control_radius())
                     .line_height(px(metrics::CAPTION_LINE))
                     .text_color(rgb(theme().ink))
-                    .when(selected, |d| d.bg(rgb(theme().selected)))
-                    .when(!selected, |d| d.hover(|s| s.bg(rgb(theme().hover))))
                     .child(icon(tab.icon(), 14., theme().quiet))
                     .when(narrow, |d| d.h_auto().py_1())
                     .child(div().flex_1().min_w_0().when_else(narrow,
                         |d| d.child(tab.title()), |d| d.child(faded(tab.title()))))
                     .when(!sidebar, |d| {
                         d.child(icon("chevron-right", metrics::CARET, theme().dim))
-                    })
+                    });
+                let target = self.row_target(("settings-nav", tab as usize), tab.title())
+                    .aria_selected(selected)
+                    .child(self.row_face(face, selected.then(|| rgb(theme().selected).into())))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.settings_idle(owner) {
                             chat.settings_page(Page::Tab(tab), cx);

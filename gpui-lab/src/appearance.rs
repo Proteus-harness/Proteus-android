@@ -145,6 +145,14 @@ pub(crate) struct Rows {
     pub disclosure: f32,
 }
 
+impl Rows {
+    /// Unpainted room on EACH side of Back / Clear in a picker header.
+    pub(crate) fn picker_slop(self) -> f32 {
+        use crate::control_metrics as m;
+        ((self.picker - m::FACE_HEIGHT) * 0.5).clamp(0., m::PICKER_GAP)
+    }
+}
+
 impl Appearance {
     pub(crate) fn rows(&self) -> Rows {
         use crate::control_metrics as m;
@@ -385,6 +393,17 @@ mod tests {
         assert_eq!((invalid.ui_percent, invalid.text_size), (200, 13));
         let damaged = Appearance::load(r#"{"theme":[],"ui_percent":null,"corners":4}"#);
         assert_eq!((damaged.ui_percent, damaged.corners), (100, 4.));
+    }
+
+    #[test]
+    fn picker_buttons_grow_without_moving_the_field_or_covering_the_next_row() {
+        use crate::control_metrics as m;
+        for (large_rows, expected) in [(false, 28.), (true, 32.)] {
+            let rows = Appearance { large_rows, ..Default::default() }.rows();
+            let extra = rows.picker_slop();
+            assert!(extra <= m::PICKER_GAP && extra <= m::PICKER_PAD);
+            assert_eq!(m::FACE_HEIGHT + 2. * extra, expected);
+        }
     }
 
     #[test]

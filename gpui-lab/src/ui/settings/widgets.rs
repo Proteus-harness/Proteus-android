@@ -34,18 +34,14 @@ impl Chat {
             .when(compact, |d| d.gap_2())
             .when(tight, |d| d.gap_1());
             // Wrap the controls before the icon and chevron crowd out the name.
-            let caption = shared::setting_title()
+            let face = shared::setting_title().w_full()
+                .when(tight, |d| d.gap_1())
+                .child(package)
+                .child(icon("chevron-right", metrics::CARET, theme().dim));
+            let caption = self.line(("widget-settings", widget as usize), title, face)
                 .flex_1()
                 .flex_basis(px(140.))
-                .when(tight, |d| d.gap_1().min_h(height))
-                .child(package)
-                .id(("widget-settings", widget as usize))
-                .role(Role::Button)
-                .aria_label(title)
                 .aria_description(placement.location())
-                .rounded(self.control_radius())
-                .active(|d| d.bg(rgb(theme().hover)))
-                .child(icon("chevron-right", metrics::CARET, theme().dim))
                 .on_click(cx.listener(move |chat, _, w, cx| {
                     if !chat.settings_idle(Page::Tab(Tab::Widgets)) {
                         return;
@@ -82,10 +78,11 @@ impl Chat {
                     }
                 })));
             let locked = placement.visible && placement.pinned;
-            let switch = self
-                .button(
-                    ("visible", widget as usize),
-                    &format!("{}: {title}", if locked { "Сначала открепите виджет" }
+            let switch = row().flex_none()
+                .when(!locked, |d| d.group("switch-target"))
+                .id(("visible", widget as usize))
+                .aria_label(
+                    format!("{}: {title}", if locked { "Сначала открепите виджет" }
                         else if placement.visible { "Скрыть виджет" } else { "Восстановить виджет" }),
                 )
                 .role(Role::Switch)

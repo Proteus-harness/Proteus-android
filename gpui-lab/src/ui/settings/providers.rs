@@ -340,6 +340,7 @@ impl Chat {
         let visible = model.visible;
         let toggle = row()
             .id("model-visible")
+            .group("switch-target")
             .flex_none()
             .role(Role::Switch)
             .aria_label(format!("{}: {}", paint::VISIBLE, model.id))

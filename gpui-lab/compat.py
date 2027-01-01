@@ -274,7 +274,63 @@ def text_layout_engine(text):
 ''')
 
 
+def pending_tap(text):
+    # Use GPUI's actual recognizer. A second contact, pan, claimed drag,
+    # interrupted fling or cancelled tap must not create a second press.
+    needle = '    pub(crate) fn has_momentum(&self) -> bool {'
+    return replace_once(text, needle, """    pub(crate) fn pending_tap(&self) -> bool {
+        matches!(self.state, TouchGestureState::Pending { .. })
+    }
+
+""" + needle)
+
+
+def touch_feedback(text):
+    # GPUI dispatches the mouse down/up pair together after recognizing a
+    # tap. Ask for paint on the edges only; never synthesize click, focus
+    # or IME events and never invalidate on every scroll/move sample.
+    needle = '    fn dispatch_touch_event(&mut self, event: &TouchEvent, cx: &mut App) {'
+    text = replace_once(text, needle, """    pub(crate) fn pressing_touch(&self) -> bool {
+        self.last_input_was_touch() && self.touch_gestures.pending_tap() && self.is_window_active()
+    }
+
+""" + needle + """
+        let was_pending = self.touch_gestures.pending_tap();""")
+    needle = '        // The platform\'s touch-release handler may inspect the input handler'
+    text = replace_once(text, needle, """        if was_pending != self.touch_gestures.pending_tap() {
+            self.refresh();
+        }
+""" + needle)
+    # A long press can take over from a timer with no raw move event.
+    needle = '                    self.touch_gestures.resolve_long_press(claimed);'
+    return replace_once(text, needle, needle + """
+                    if claimed { self.refresh(); }""")
+
+
+def pressed_paint(text):
+    # Reuse the existing, occlusion-aware hit test and the same styles as
+    # mouse input. This is deliberately paint-only: no clicked state to
+    # leak into a reused list slot, and no changes to layout or gestures.
+    needle = '                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);'
+    return replace_once(text, needle, """                let mut style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                if (self.active_style.is_some() || self.group_active_style.is_some())
+                    && window.pressing_touch()
+                {
+                    if let Some(group) = &self.group_active_style
+                        && GroupHitboxes::get(&group.group, cx).is_some_and(|id| id.is_hovered(window))
+                    {
+                        style.refine(&group.style);
+                    }
+                    if let Some(active) = &self.active_style
+                        && hitbox.is_some_and(|h| h.is_hovered(window))
+                    {
+                        style.refine(active);
+                    }
+                }""")
+
+
 def window_layout_engine(text):
+    text = touch_feedback(text)
     # Use the exact Desktop sprite mask. Glyphs are shaped and rasterized
     # once. Only glyphs crossing the final em need extra clipped spans.
     source = Path('../branding/text_edge_fade.rs').read_text()
@@ -499,6 +555,7 @@ def resume_window(text):
 
 patch('gpui-pre', '0.3.12', {'src/style.rs': grid_template, 'src/styled.rs': grid_defaults,
                              'src/taffy.rs': text_layout_engine, 'src/window.rs': window_layout_engine,
+                             'src/gestures.rs': pending_tap, 'src/elements/div.rs': pressed_paint,
                              'src/elements/text.rs': text_reflow, 'src/elements/list.rs': anchored_list})
 patch('gpui-pre-wgpu', '0.3.12', {'src/cosmic_text_system.rs': file_fonts})
 patch('gpui-mobile', '0.1.0', {'src/android/platform.rs': android_fonts,

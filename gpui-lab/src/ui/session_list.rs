@@ -44,7 +44,7 @@ impl SessionRows {
 impl Chat {
     // UniformList measures one slot for all projects, sessions and retired rows.
     fn session_slot(&self) -> Div {
-        row().w_full().min_w_0().h(px(self.look.rows().session))
+        row().w_full().min_w_0().h(px(self.look.rows().session)).flex_none()
     }
 
     pub(super) fn session_activity(&self) -> SessionActivity {
@@ -181,13 +181,10 @@ impl Chat {
             .child(fades::panel(self.sessions_scroll.clone(), theme().rail))
     }
 
-    fn session_face(&self) -> Div {
-        // Fill the tap slot except for the same gap between faces as Desktop.
-        // Keep one line height regardless of status or selection.
-        shared::setting_title()
-            .w_full()
-            .h(px(self.look.rows().session - crate::control_metrics::COMPACT_ROW_GAP))
-            .rounded(self.control_radius())
+    fn session_face(&self, selected: bool) -> Stateful<Div> {
+        self.row_face(shared::setting_title().w_full()
+            .h(px(crate::control_metrics::COMPACT_ROW_HEIGHT)),
+            selected.then(|| rgb(theme().selected).into()))
     }
 
     fn session_project(
@@ -218,10 +215,9 @@ impl Chat {
             .aria_expanded(open)
             .aria_label(&name)
             .aria_description(format!("Чатов: {count}"))
-            .rounded(self.control_radius())
-            .active(|s| s.bg(rgb(theme().ink).opacity(0.08)))
+            .group("row-target")
             .child(
-                self.session_face()
+                self.session_face(false)
                     .px_2()
                     .text_color(rgb(ink))
                     .child(icon(if open { "folder-open" } else { "folder" }, 14., ink))
@@ -260,8 +256,8 @@ impl Chat {
         self.session_slot()
             .id(("more-sessions", first.unwrap_or(usize::MAX)))
             .role(Role::Button).aria_label(title.clone()).aria_expanded(open)
-            .rounded(self.control_radius()).active(|d| d.bg(rgb(theme().hover)))
-            .child(self.session_face().px_2().text_color(rgb(theme().quiet))
+            .group("row-target")
+            .child(self.session_face(false).px_2().text_color(rgb(theme().quiet))
                 .when(project.is_some(), |r| r.pl_7())
                 .when(project.is_none(), |r| r.child(icon("archive", 14., theme().quiet))
                     .child(div().flex_1().child(faded("Архив")))
@@ -293,10 +289,9 @@ impl Chat {
             card.title.clone()
         };
         let face = self
-            .session_face()
+            .session_face(selected)
             .pl_7()
-            .pr_2()
-            .when(selected, |s| s.bg(rgb(theme().selected)))
+            .pr_1()
             .child(div().flex_1().min_w_0().child(
                 transcript::activity_title(title.clone(), card.running),
             ))
@@ -343,8 +338,7 @@ impl Chat {
                     s.aria_description(format!("{activity}{separator}Ответить: {}", card.pending))
                 }
             })
-            .rounded(self.control_radius())
-            .active(|s| s.bg(rgb(theme().ink).opacity(0.08)))
+            .group("row-target")
             .child(face)
             .on_click(cx.listener(move |chat, _, w, cx| {
                 if chat.can_select_session() {

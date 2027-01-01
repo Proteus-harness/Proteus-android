@@ -72,9 +72,7 @@ impl Chat {
             })
             .when(editing && !self.search.text.is_empty(), |d| {
                 d.child(
-                    button("clear-picker-search", "Очистить поиск")
-                        .size(px(metrics::FACE_HEIGHT))
-                        .child(icon("x", 14., theme().quiet))
+                    self.picker_icon("clear-picker-search", "Очистить поиск", "x", theme().quiet)
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             if clearing(chat) {
                                 chat.clear_picker_query(w, cx);
