@@ -2482,7 +2482,7 @@ mod tests {
     #[test]
     fn selected_title_never_borrows_another_watch_or_overwrites_a_live_rename() {
         let cards = [crate::session_catalog::SessionEntry {
-            id: "b".to_owned(), title: "Из каталога".to_owned(), workspace: "Проект".to_owned(),
+            id: "b".to_owned(), title: "Из каталога".to_owned(), workspace: "Проект".to_owned(), updated_at_ms: 0,
             project: Uuid::from_u128(1), archived: false, running: false, pending: 0,
         }];
         let mut thread = Thread::default();

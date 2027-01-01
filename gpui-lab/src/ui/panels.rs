@@ -1,8 +1,11 @@
-//! One native bottom sheet, one text input at a time. Never use a display
+//! One foreground panel, one text input at a time. Never use a display
 //! title as a session, folder, setting, or request key.
 use super::*;
 use crate::control_metrics as metrics;
 use std::collections::HashSet;
+
+#[path = "rail.rs"]
+mod rail;
 
 #[path = "session_list.rs"]
 mod session_list;
@@ -79,7 +82,11 @@ impl Chat {
             && (self.sessions.get(index).is_some_and(|s| s.id.as_str() == id)
                 || self.sessions.iter().any(|s| s.id.as_str() == id))
         {
-            self.select(id.to_owned(), w, cx);
+            if self.demo {
+                self.dismiss(w, cx);
+            } else {
+                self.select(id.to_owned(), w, cx);
+            }
         }
     }
 
@@ -488,10 +495,9 @@ impl Chat {
         let visit = self.visit;
         let gap = sheet_gap(&self.look);
         let (title, body) = match panel {
-            Panel::Appearance | Panel::Models | Panel::ModelList | Panel::Metrics => {
+            Panel::Sessions | Panel::Appearance | Panel::Models | Panel::ModelList | Panel::Metrics => {
                 unreachable!("separate surfaces")
             }
-            Panel::Sessions => ("Сессии", self.sessions(cx)),
             Panel::Request => ("Запрос", self.request(window, cx)),
             Panel::New => {
                 let projects = self.folders_supported
@@ -539,14 +545,11 @@ impl Chat {
         };
         let content = col()
             .id(("sheet-content", panel as usize))
-            // The sessions list owns its scroll gestures and viewport. A second
-            // scrolling ancestor would measure the whole history as visible.
-            .when(panel != Panel::Sessions, |d| d.overflow_y_scroll())
-            .when(panel == Panel::Sessions, |d| d.overflow_hidden())
+            .overflow_y_scroll()
             .min_h_0()
             .gap(gap)
             .when(self.panel == Some(panel), |d| d.children(self.problem(cx)).children(self.receipt(cx)))
-            .child(body.when(panel != Panel::Sessions, |d| d.flex_none()));
+            .child(body.flex_none());
         let safe = safe_area(window);
         let inset = px(gpui_mobile::keyboard_height() / window.scale_factor()).max(safe.bottom);
         let (inset, sheet_height) = fit_sheet(window.viewport_size().height, safe.top, inset);
@@ -555,34 +558,18 @@ impl Chat {
             .min_h_0()
             .max_w(px(530.))
             .max_h(sheet_height)
-            // A bottom-anchored sheet sized to the current list would move
-            // the tapped folder by the height of all its children on collapse.
-            // Only the virtual rows change; keep both header and search in place.
-            .when(panel == Panel::Sessions, |d| d.h(sheet_height))
             .overflow_hidden()
             .pb_2()
             .gap(gap)
             .rounded_t(self.corners())
-            .bg(rgb(if panel == Panel::Sessions {
-                theme().rail
-            } else {
-                theme().surface
-            }))
+            .bg(rgb(theme().surface))
             .text_size(px(14.))
             .line_height(px(20.))
             .occlude()
             .child(
                 shared::panel_header()
-                    .when(panel == Panel::Sessions, |d| d.gap_0())
                     .h(header_height(&self.look, sheet_height))
-                    .map(|d| {
-                        if panel == Panel::Sessions {
-                            d.child(self.catalog_header(panel, title, window, cx))
-                        } else {
-                            d.child(div().flex_1().font_weight(FontWeight::SEMIBOLD)
-                                .text_sm().child(title))
-                        }
-                    })
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_sm().child(title))
                     .when(self.loading || self.pending, |d| {
                         d.child(motion::spinner(17., theme().dim))
                     })
@@ -590,11 +577,7 @@ impl Chat {
                         self.icon_target("close", "Закрыть", "x", theme().dim)
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.panel == Some(panel) && chat.visit == visit {
-                                    if panel == Panel::Sessions && chat.show_search {
-                                        chat.back(w, cx);
-                                    } else {
-                                        chat.dismiss(w, cx);
-                                    }
+                                    chat.dismiss(w, cx);
                                 }
                             })),
                     ),

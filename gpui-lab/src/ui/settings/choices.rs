@@ -143,3 +143,19 @@ fn every_selector_round_trips_and_resets_only_its_own_field() {
     assert_eq!(look.corners, 0.);
     assert_eq!(look.indicators, original);
 }
+
+#[cfg(test)]
+#[test]
+fn scale_steps_keep_the_saved_value_distinct_from_widget_size() {
+    let mut look = Appearance::load(r#"{"ui_percent":115,"scale":1.25}"#);
+    assert_eq!(SCALE.current(&look), SCALE.len()); // No substitute check for a legacy value.
+    let steps = [75, 80, 90, 100, 110, 125, 150, 175, 200];
+    assert_eq!(SCALE.len(), steps.len());
+    for (i, percent) in steps.into_iter().enumerate() {
+        assert!(SCALE.set(&mut look, i));
+        assert_eq!(SCALE.label(i), format!("{percent}%"));
+        assert_eq!(SCALE.current(&look), i);
+        assert_eq!(look.ui_percent, percent);
+        assert_eq!(look.scale, 1.25);
+    }
+}

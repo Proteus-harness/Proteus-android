@@ -2041,7 +2041,8 @@ impl Chat {
             }
             body = body.child(row().items_start().min_w_0()
                 .child(div().flex_none().text_right().text_color(rgb(theme().dim)).pr_2().child(numbers))
-                .child(row().id(("code-lines", k)).flex_1().min_w_0().overflow_x_scroll()
+                .child(row().id(("code-lines", k)).flex_1().min_w_0().relative().overflow_x_scroll()
+                    .child(self.horizontal_owner())
                     .child(self.selectable(k, rendered, styles, cx).flex_none().whitespace_nowrap())));
         }
         card.child(body)

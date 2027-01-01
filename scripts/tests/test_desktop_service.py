@@ -20,7 +20,7 @@ class DesktopServiceTests(unittest.TestCase):
         self.assertEqual(service.get(ANDROID + "stopWithTask"), "true")
         permissions = {node.get(ANDROID + 'name') for node in manifest.findall('uses-permission')}
         for name in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_CONNECTED_DEVICE",
-                     "CHANGE_NETWORK_STATE", "POST_NOTIFICATIONS"):
+                     "CHANGE_NETWORK_STATE", "POST_NOTIFICATIONS", "POST_PROMOTED_NOTIFICATIONS"):
             self.assertIn("android.permission." + name, permissions)
         self.assertNotIn("android.permission.WAKE_LOCK", permissions)
 

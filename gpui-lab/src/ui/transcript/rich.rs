@@ -325,7 +325,8 @@ impl Chat {
             .child(
                 row()
                     .id(("markdown-table", k))
-                    .overflow_x_scroll()
+                    .relative().overflow_x_scroll()
+                    .child(self.horizontal_owner())
                     .min_w_0()
                     .child(body),
             )

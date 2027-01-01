@@ -295,6 +295,7 @@ impl Chat {
             );
             ticket.button(trigger, cx, move |_, chat, _, cx| {
                 chat.settings_nav.picker = nav.clone();
+                chat.settings_nav.menu = ScrollHandle::new();
                 chat.motion_anchor = anchor.clone();
                 chat.motion_menu = Some(anchor.get());
                 cx.notify();
@@ -303,6 +304,7 @@ impl Chat {
         let visible = model.visible;
         let toggle = row()
             .id("model-visible")
+            .flex_none()
             .role(Role::Switch)
             .aria_label(format!("{}: {}", paint::VISIBLE, model.id))
             .aria_toggled(visible.into())
@@ -311,7 +313,9 @@ impl Chat {
         let toggle = ticket.button(toggle, cx, move |t, chat, w, cx| {
             t.edit(chat, m, PickerChange::Visible { visible: !visible }, w, cx);
         });
-        let controls = paint::model_controls(copy, effort, toggle);
+        // The ID yields first. At high UI scales also let the effort label
+        // shrink rather than pushing the switch past the card's right inset.
+        let controls = paint::model_controls(copy, effort, toggle).flex_initial().min_w_0();
         let label = self.drag_label(ticket, m, self.model_label(&model.id), cx);
         paint::model_row(label, controls, visible, rgb(theme().quiet).into())
             .id(("provider-model", key))
@@ -337,7 +341,8 @@ impl Chat {
             w,
             cx,
             (m, "Effort", model.efforts.len(), natural),
-            |index, option, inset, hover| {
+            None,
+            |index, _| {
                 let level = &model.efforts[index];
                 let visible = level.visible;
                 let ticket = ticket.clone();
@@ -345,19 +350,11 @@ impl Chat {
                     self.model_label(&level.name),
                     toggle(visible, self.radii(), cx),
                 );
-                row()
-                    .id(("effort-visible", index))
+                self.settings_option(("effort-visible", index), slot)
                     .role(Role::MenuItemCheckBox)
                     .aria_label(level.name.clone())
                     .aria_toggled(visible.into())
                     .aria_selected(visible)
-                    .min_h(option)
-                    .min_w_0()
-                    .flex_none()
-                    .px(inset)
-                    .rounded(hover)
-                    .active(|d| d.bg(rgb(theme().ink).opacity(0.08)))
-                    .child(slot)
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         cx.stop_propagation();
                         if chat.motion_menu == Some(frame.value)

@@ -40,7 +40,7 @@ impl Chat {
         self.thread.selected_title(self.active.as_deref(), self.ready, &self.sessions)
     }
 
-    fn replace_session_catalog(&mut self, chats: Vec<crate::wire::Chat>, folders: bool, summaries: bool) {
+    pub(super) fn replace_session_catalog(&mut self, chats: Vec<crate::wire::Chat>, folders: bool, summaries: bool) {
         self.watch_summaries = summaries;
         self.session_summary_hint.clear();
         // The catalog owns membership and placement. For the selected, ready

@@ -1,4 +1,4 @@
-//! The bottom sheet owns the header and IME. Only the rows scroll.
+//! The side rail owns the header, footer and IME. Only the rows scroll.
 use super::*;
 use crate::session_catalog::{SessionLayout, SessionLine, project_caption};
 
@@ -53,18 +53,20 @@ impl Chat {
             return content.child(small().p_2().child("Чаты не найдены"));
         }
         let visit = self.visit;
+        let searching = !query.trim().is_empty();
         let list = uniform_list(
             "sessions-list",
             layout.len,
             cx.processor(move |chat, range: Range<usize>, window, cx| {
                 let safe = safe_area(window);
-                let narrow =
-                    window.viewport_size().width - safe.left.max(safe.right) * 2. < px(360.);
+                let room = window.viewport_size().width - safe.left - safe.right;
+                let narrow = crate::drawer::width(room.into()) < 238.;
                 let groups = chat.session_groups.get().filter(|_| {
                     chat.visit == visit && chat.session_search.borrow().current(&layout)
                 });
                 range
                     .map(|row| {
+                        let row = layout.drawer_row(row, searching);
                         let line = groups.and_then(|g| layout.line(row, g));
                         match line {
                             Some(SessionLine::Project { first, count, open }) => chat
@@ -172,8 +174,11 @@ impl Chat {
             .rounded(self.control_radius()).active(|d| d.bg(rgb(theme().hover)))
             .child(self.session_face().px_2().text_color(rgb(theme().quiet))
                 .when(project.is_some(), |r| r.pl_7())
-                .when(project.is_none(), |r| r.child(motion::chevron("archive-arrow", open, 13., cx)))
-                .child(small().child(title)))
+                .when(project.is_none(), |r| r.child(icon("archive", 14., theme().quiet))
+                    .child(div().flex_1().truncate().child("Архив"))
+                    .child(small().flex_none().child(count.to_string()))
+                    .child(motion::chevron("archive-arrow", open, 13., cx)))
+                .when(project.is_some(), |r| r.child(small().truncate().child(title))))
             .on_click(cx.listener(move |chat, _, _, cx| {
                 if chat.visit == visit && chat.panel == Some(Panel::Sessions)
                     && chat.dragging.is_none() && chat.session_search.get_mut().current(&layout) {
@@ -186,7 +191,7 @@ impl Chat {
     fn session_item(&self, i: usize, narrow: bool, cx: &Context<Self>) -> Stateful<Div> {
         let card = &self.sessions[i];
         let id = card.id.clone();
-        let selected = self.active.as_deref() == Some(id.as_str());
+        let selected = self.demo || self.active.as_deref() == Some(id.as_str());
         let draft = self.saved.contains_key(id.as_str());
         let visit = self.visit;
         let title = if card.title.trim().is_empty() {
@@ -202,6 +207,9 @@ impl Chat {
             .child(div().flex_1().min_w_0().truncate().child(
                 transcript::activity_title(title.clone(), card.running),
             ))
+            .when(!draft && card.pending == 0 && !narrow, |s| {
+                s.when_some(updated(card.updated_at_ms), |s, stamp| s.child(small().flex_none().text_xs().child(stamp)))
+            })
             .when(draft, |s| {
                 if narrow || card.pending > 0 {
                     s.child(icon("file", 14., theme().quiet))
@@ -249,4 +257,13 @@ impl Chat {
                 chat.select_from_sessions(id.as_str(), i, visit, w, cx)
             }))
     }
+}
+
+// The catalog has timestamps but never includes the content of other chats.
+fn updated(ms: u64) -> Option<String> {
+    use chrono::{DateTime, Local};
+    if ms == 0 { return None; }
+    let stamp = DateTime::from_timestamp_millis(i64::try_from(ms).ok()?)?.with_timezone(&Local);
+    let pattern = if stamp.date_naive() == Local::now().date_naive() { "%H:%M" } else { "%d.%m" };
+    Some(stamp.format(pattern).to_string())
 }
