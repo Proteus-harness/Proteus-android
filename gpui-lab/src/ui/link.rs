@@ -65,6 +65,11 @@ impl Chat {
         // the current labels at those positions, not IDs or activity flags.
         if projects_changed {
             self.session_groups.take();
+            if !self.sessions.is_empty() && let Some(key) = self.peers.hosts.drawer_key(self.demo) {
+                self.session_search.get_mut().restore_folds(
+                    &self.os.sidebar_state(&key), &self.sessions, &mut self.session_collapsed,
+                );
+            }
         }
         if projects_changed || labels_changed {
             self.session_search.get_mut().invalidate();
@@ -207,7 +212,7 @@ impl Chat {
                 }
                 let roster = store.hosts();
                 let last_chats = (restore && hosts.active().is_none())
-                    .then(|| LastChats::load(roster, |peer| os.last_chat(peer)));
+                    .then(|| LastChats::load(roster, |peer| os.sidebar_state(peer)));
                 Ok((roster, store.take(), connected, last_chats))
             }).await;
             let _ = this.update_in(cx, |chat, w, cx| {
@@ -219,7 +224,10 @@ impl Chat {
                             chat.peers.last_chats = last_chats;
                         }
                         if forget {
-                            chat.peers.last_chats.forget(hosts, |peer, id| chat.os.set_last_chat(peer, id));
+                            if let Some(key) = hosts.drawer_key(false) {
+                                chat.os.set_sidebar_state(&key, "");
+                            }
+                            chat.peers.last_chats.forget(hosts, |peer, id| chat.os.set_sidebar_state(peer, id));
                         }
                         chat.adopt_hosts(roster,w,cx);
                         if let Some(identity) = identity {
@@ -592,7 +600,7 @@ impl Chat {
                             // the selection. A tap or a refused watch is not a visit.
                             if !chat.ready && chat.active.as_deref() == Some(state.chat.as_str()) {
                                 chat.peers.last_chats.watched(chat.peers.hosts, &state.chat,
-                                    |peer, id| chat.os.set_last_chat(peer, id));
+                                    |peer, id| chat.os.set_sidebar_state(peer, id));
                             }
                             let first = !chat.ready && !resume;
                             chat.replace(state, first, w, cx);

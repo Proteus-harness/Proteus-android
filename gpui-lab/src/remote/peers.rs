@@ -16,6 +16,11 @@ impl Hosts {
     pub fn active(self) -> Option<EndpointId> {
         self.ids[self.current]
     }
+    // A vacant slot may be reused by a different machine. Never key by slot.
+    pub fn drawer_key(self, demo: bool) -> Option<String> {
+        if demo { return Some("drawer:preview".into()); }
+        self.active().map(|peer| format!("drawer:{peer}"))
+    }
     pub fn can_add(self) -> bool {
         self.ids.contains(&None)
     }
@@ -197,6 +202,28 @@ mod tests {
         .unwrap()
         .identity
     }
+    #[test]
+    fn drawer_state_is_scoped_to_identity_not_slot_or_preview() {
+        let mut store = Store::default();
+        assert_eq!(store.hosts().drawer_key(false), None);
+        let demo = store.hosts().drawer_key(true).unwrap();
+        store.add(id(1)).unwrap();
+        let peer = store.hosts().active().unwrap();
+        let a = store.hosts().drawer_key(false).unwrap();
+        assert_ne!(a, peer.to_string());
+        assert_ne!(a, demo);
+        store.add(id(2)).unwrap();
+        let b = store.hosts().drawer_key(false).unwrap();
+        assert_ne!(a, b);
+        let mut fresh = Store::decode(&store.encode()).unwrap();
+        assert_eq!(fresh.hosts().drawer_key(false).as_ref(), Some(&b));
+        fresh.select(peer).unwrap();
+        assert_eq!(fresh.hosts().drawer_key(false).as_ref(), Some(&a));
+        fresh.remove(peer).unwrap();
+        fresh.add(id(3)).unwrap();
+        assert_ne!(fresh.hosts().drawer_key(false).unwrap(), a);
+    }
+
     #[test]
     fn last_chat_reloads_by_pc_and_forgetting_one_does_not_affect_the_other() {
         let mut prefs = std::collections::HashMap::<String, String>::new();

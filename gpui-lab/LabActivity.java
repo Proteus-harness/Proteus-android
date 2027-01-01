@@ -200,14 +200,15 @@ public final class LabActivity extends GpuiInputActivity implements SurfaceHolde
     }
     public void preferences(String value) {getSharedPreferences("ui",MODE_PRIVATE).edit().putString("appearance",value).apply();}
     public String preferences() {return getSharedPreferences("ui",MODE_PRIVATE).getString("appearance","");}
-    public String lastChat(String peer) {
-        return getSharedPreferences("last_chats", MODE_PRIVATE).getString(peer, "");
+    // Keep the original file and bare peer keys for upgrades from 0.2.32+.
+    public String sidebarState(String key) {
+        return getSharedPreferences("last_chats", MODE_PRIVATE).getString(key, "");
     }
-    public void lastChat(String peer, String chat) {
+    public void sidebarState(String key, String value) {
         SharedPreferences.Editor editor = getSharedPreferences("last_chats", MODE_PRIVATE).edit();
-        if (peer.isEmpty()) editor.clear(); // Explicit reset of an unreadable pairing file.
-        else if (chat.isEmpty()) editor.remove(peer);
-        else editor.putString(peer, chat);
+        if (key.isEmpty()) editor.clear(); // Explicit reset of an unreadable pairing file.
+        else if (value.isEmpty()) editor.remove(key);
+        else editor.putString(key, value);
         editor.apply();
     }
     @Override protected void onActivityResult(int code,int result,Intent data) {

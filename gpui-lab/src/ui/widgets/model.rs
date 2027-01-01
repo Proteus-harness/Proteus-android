@@ -179,7 +179,6 @@ impl Chat {
             let name = self.thread.model_menu_label(field).filter(|s| !s.trim().is_empty()).unwrap_or("Model");
             let title = SharedString::from(name);
             // Content-sized ghost button, not the outlined Settings selector.
-            // Only the invisible hit slot grows with Large rows.
             body = body.child(row().min_w_0().flex_none().gap_1().child(
                 self.line("choose-model", title.clone(),
                     row().min_w_0().h(px(metrics::FACE_HEIGHT))

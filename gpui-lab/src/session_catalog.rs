@@ -10,6 +10,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod folds;
 mod reveal;
 pub(crate) use reveal::DrawerFrame;
 

@@ -1377,13 +1377,13 @@ impl Chat {
         body.into_any_element()
     }
     // The touch target extends beyond the XSmall face; it must not push the
-    // caption, baseline or code header away when Large rows is enabled.
+    // caption, baseline or code header away.
     fn clipboard_cell(&self, id: impl Into<ElementId>, label: &'static str, key: usize,
         copy: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
     ) -> Div {
         use crate::control_metrics::{COPY_CELL, COPY_ICON};
-        let hit = px(self.look.rows().picker);
+        let hit = px(crate::control_metrics::COMPACT_ROW_HEIGHT);
         let glyph = if self.copied.is_some_and(|(id, _)| id == key) {
             icon("check", COPY_ICON, theme().success)
         } else {
@@ -1392,7 +1392,7 @@ impl Chat {
         shared::copy_cell(
             row().id(id).role(gpui::Role::Button).aria_label(label)
                 .group("copy-target").flex_none().justify_center()
-                .w(hit.max(px(42.))).h(hit)
+                .w(px(42.)).h(hit)
                 .child(row().id("copy-face").size(px(COPY_CELL)).justify_center()
                     .rounded(self.control_radius())
                     .group_active("copy-target", |s| s.bg(rgb(theme().hover)))
@@ -1409,7 +1409,7 @@ impl Chat {
         let enabled = !self.pending && !self.picking && self.ready && self.link.is_some();
         let action = |key: &'static str, name: &'static str, glyph: &'static str, op: QueueOp, available: bool| {
             self.icon_target((key, k), name, glyph, theme().dim)
-                .size(px(self.look.rows().picker.max(42.)))
+                .size(px(42.))
                 .when(!enabled || !available, |b| b.opacity(0.42))
                 .when(enabled && available, |b| b.on_click(cx.listener(move |chat, _, w, cx| {
                     cx.stop_propagation();
@@ -1505,7 +1505,7 @@ impl Chat {
     // render_row owns the outside edges; only expanded siblings need a gap.
     fn tool_line(&self, id: impl Into<ElementId>, title: SharedString) -> Stateful<Div> {
         row().id(id).aria_label(title).w_full().min_w_0().flex_none()
-            .min_h(px(self.look.rows().disclosure))
+            .min_h(px(crate::control_metrics::CAPTION_LINE))
             .gap_2().text_sm().line_height(px(crate::control_metrics::CAPTION_LINE))
             .text_color(rgb(theme().dim)).active(|d| d.text_color(rgb(theme().ink)))
     }
@@ -1784,7 +1784,7 @@ impl Chat {
             let jump = |title: &'static str, next: usize| {
                 let id = id.clone();
                 let member = member.clone();
-                row().id((title, if footer { k.wrapping_add(1) } else { k })).px_2().min_h(px(self.look.rows().picker))
+                row().id((title, if footer { k.wrapping_add(1) } else { k })).px_2().min_h(px(crate::control_metrics::COMPACT_ROW_HEIGHT))
                     .role(gpui::Role::Button).aria_label(title).text_sm().child(title)
                     .on_click(cx.listener(move |chat, _, _, cx| {
                         let target = ToolDisclosure::Block { key: &id, member: &member };
@@ -1815,7 +1815,7 @@ impl Chat {
                         row()
                             .id(("more", k))
                             .aria_label(label.clone())
-                            .min_h(px(self.look.rows().picker))
+                            .min_h(px(crate::control_metrics::COMPACT_ROW_HEIGHT))
                             .flex_1()
                             .min_w_0()
                             .gap_1()

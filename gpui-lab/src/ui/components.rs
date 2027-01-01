@@ -86,7 +86,7 @@ impl Chat {
     ) -> Stateful<Div> {
         row().id(id).role(Role::Button).aria_label(label)
             .flex_none().justify_center().group("icon-action")
-            .size(px(self.look.rows().picker))
+            .size(px(metrics::COMPACT_ROW_HEIGHT))
             .child(shared::square_action(row()).id("face").justify_center()
                 .rounded(self.control_radius())
                 .group_active("icon-action", |d| d.bg(rgb(theme().hover)))
@@ -98,7 +98,7 @@ impl Chat {
     pub(super) fn picker_icon(
         &self, id: &'static str, label: &'static str, glyph: &'static str, ink: u32,
     ) -> Stateful<Div> {
-        let extra = self.look.rows().picker_slop();
+        let extra = crate::appearance::picker_slop();
         self.icon_target(id, label, glyph, ink)
             .size(px(metrics::FACE_HEIGHT + 2. * extra)).m(px(-extra))
     }
@@ -111,12 +111,12 @@ impl Chat {
         ink: u32,
     ) -> Stateful<Div> {
         self.icon_target(id, label, glyph, ink)
-            .size(px(shared::BAR_HEIGHT.max(self.look.rows().picker)))
+            .size(px(shared::BAR_HEIGHT))
     }
 
     // Override both minima on the bare target, not the toolbar's button policy.
     pub(super) fn sheet_control(&self, target: Stateful<Div>) -> Stateful<Div> {
-        let slot = px(self.look.rows().picker);
+        let slot = px(metrics::COMPACT_ROW_HEIGHT);
         target.rounded(self.control_radius()).min_h(slot).min_w(slot)
     }
 
@@ -129,13 +129,13 @@ impl Chat {
     }
 
     /// The hit area owns gestures and accessibility. It never receives a
-    /// background: the child paints the Desktop-sized row, even in Large rows.
+    /// background: the child paints the Desktop-sized row.
     pub(super) fn row_target(
         &self, id: impl Into<ElementId>, name: impl Into<SharedString>,
     ) -> Stateful<Div> {
         row().id(id).role(Role::Button).aria_label(name)
             .group("row-target").flex_none().min_w_0()
-            .min_h(px(self.look.rows().picker))
+            .min_h(px(metrics::COMPACT_ROW_HEIGHT))
     }
 
     pub(super) fn row_face(&self, face: Div, selected: Option<Hsla>) -> Stateful<Div> {

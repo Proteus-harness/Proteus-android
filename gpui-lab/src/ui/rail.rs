@@ -118,7 +118,7 @@ impl Chat {
                                 y >= list.top() && y < list.bottom()
                             } else {
                                 // Welcome has no list, but still has a widget header.
-                                y >= safe.top + px(chat.look.rows().picker.max(44.))
+                                y >= safe.top + px(44.)
                             };
                             let x = event.position.x - safe.left;
                             let eligible = drawer::eligible(open, x.into(), in_chat, horizontal);

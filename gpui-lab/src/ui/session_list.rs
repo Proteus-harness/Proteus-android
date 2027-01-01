@@ -2,6 +2,9 @@
 use super::*;
 use crate::session_catalog::{DrawerFrame, SessionActivity, SessionLayout, SessionLine, project_caption};
 
+// Include the same separator as the vertical stacks in Settings and sheets.
+const PITCH: f32 = metrics::COMPACT_ROW_HEIGHT + metrics::COMPACT_ROW_GAP;
+
 // A single frame's list. Only positions are shared across frames; read
 // drafts, activity and pending counts at the time a row is built.
 struct SessionRows {
@@ -44,7 +47,7 @@ impl SessionRows {
 impl Chat {
     // UniformList measures one slot for all projects, sessions and retired rows.
     fn session_slot(&self) -> Div {
-        row().w_full().min_w_0().h(px(self.look.rows().session)).flex_none()
+        row().w_full().min_w_0().h(px(PITCH)).flex_none()
     }
 
     pub(super) fn session_activity(&self) -> SessionActivity {
@@ -68,6 +71,17 @@ impl Chat {
         if let Some(i) = layout.first_visible_hit() {
             let id = self.sessions[i].id.clone();
             self.select_from_sessions(id.as_str(), i, self.visit, w, cx);
+        }
+    }
+
+    fn persist_folds(&self) {
+        if let Some(groups) = self.session_groups.get()
+            && let Some(value) = self.session_search.borrow().save_folds(
+                &self.sessions, groups, &self.session_collapsed,
+            )
+            && let Some(key) = self.peers.hosts.drawer_key(self.demo)
+        {
+            self.os.set_sidebar_state(&key, &value);
         }
     }
 
@@ -138,7 +152,7 @@ impl Chat {
             narrow: width < px(238.),
             today: OnceCell::new(),
         });
-        let pitch = self.look.rows().session;
+        let pitch = PITCH;
         let height = (f32::from(self.sessions_scroll.bounds().size.height) / pitch).max(1.);
         let moving = self.panel == Some(Panel::Sessions) && motion::moves(cx);
         if let Some(frame) = self.session_search.get_mut().frame(
@@ -166,7 +180,7 @@ impl Chat {
                             item
                         },
                         |_, mut item, w, cx| item.paint(w, cx),
-                    ).w_full().h(px(chat.look.rows().session));
+                    ).w_full().h(px(PITCH));
                     return vec![slot.into_any_element()];
                 }
                 range.map(|i| rows.row(chat, i, cx)).collect::<Vec<_>>()
@@ -234,6 +248,7 @@ impl Chat {
                     chat.session_search
                         .get_mut()
                         .toggle(project, &mut chat.session_collapsed);
+                    chat.persist_folds();
                     chat.animate_sessions(&layout, index, false, cx);
                     cx.notify();
                 }
@@ -270,6 +285,7 @@ impl Chat {
                     && chat.session_search.get_mut().controls_epoch == epoch
                     && chat.session_search.get_mut().current(&layout) {
                     chat.session_search.get_mut().more(project);
+                    chat.persist_folds();
                     chat.animate_sessions(&layout, index, project.is_some(), cx);
                     cx.notify();
                 }

@@ -328,19 +328,19 @@ impl Platform {
             Ok(())
         })
     }
-    pub fn last_chat(&self, peer: &str) -> String {
+    pub fn sidebar_state(&self, key: &str) -> String {
         self.access(|env, activity| {
-            let key = env.new_string(peer)?;
-            let value = env.call_method(activity, jni_str!("lastChat"),
+            let key = env.new_string(key)?;
+            let value = env.call_method(activity, jni_str!("sidebarState"),
                 jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"), &[JValue::Object(&key)])?.l()?;
             env.cast_local::<JString>(value)?.try_to_string(env)
         }).unwrap_or_default()
     }
-    pub fn set_last_chat(&self, peer: &str, chat: &str) {
+    pub fn set_sidebar_state(&self, key: &str, value: &str) {
         let _ = self.access(|env, activity| {
-            let key = env.new_string(peer)?;
-            let value = env.new_string(chat)?;
-            env.call_method(activity, jni_str!("lastChat"),
+            let key = env.new_string(key)?;
+            let value = env.new_string(value)?;
+            env.call_method(activity, jni_str!("sidebarState"),
                 jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
                 &[JValue::Object(&key), JValue::Object(&value)])?;
             Ok(())

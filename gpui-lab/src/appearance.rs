@@ -89,7 +89,6 @@ appearance_fields! {
     ctrl_enter: bool,
     text_size: u8,
     compact_tools: bool,
-    large_rows: bool,
     autoscroll: bool,
     show_time: bool,
     show_tps: bool,
@@ -117,7 +116,6 @@ impl Default for Appearance {
             ctrl_enter: false,
             text_size: 16,
             compact_tools: true,
-            large_rows: false,
             autoscroll: true,
             show_time: true,
             show_tps: true,
@@ -134,38 +132,14 @@ impl Default for Appearance {
     }
 }
 
-/// Layout pitch, distinct from the visual heights of controls. A touch
-/// minimum belongs on the slot only when the user asks for larger targets.
-#[derive(Clone, Copy)]
-pub(crate) struct Rows {
-    pub setting: f32,
-    pub session: f32,
-    pub picker: f32,
-    /// Only the caption. The transcript or expanded list supplies both edges.
-    pub disclosure: f32,
-}
-
-impl Rows {
-    /// Unpainted room on EACH side of Back / Clear in a picker header.
-    pub(crate) fn picker_slop(self) -> f32 {
-        use crate::control_metrics as m;
-        ((self.picker - m::FACE_HEIGHT) * 0.5).clamp(0., m::PICKER_GAP)
-    }
+// All list geometry comes from the same Desktop metrics. The host applies
+// the interface scale once; changing the chat font does not resize controls.
+pub(crate) fn picker_slop() -> f32 {
+    use crate::control_metrics as m;
+    ((m::COMPACT_ROW_HEIGHT - m::FACE_HEIGHT) * 0.5).clamp(0., m::PICKER_GAP)
 }
 
 impl Appearance {
-    pub(crate) fn rows(&self) -> Rows {
-        use crate::control_metrics as m;
-        let minimum = if self.large_rows { 44. } else { 0. };
-        Rows {
-            setting: m::SETTING_HEIGHT.max(minimum),
-            // UniformList owns the separator; navigation uses the same gap outside its rows.
-            session: (m::COMPACT_ROW_HEIGHT + m::COMPACT_ROW_GAP).max(minimum),
-            picker: m::COMPACT_ROW_HEIGHT.max(minimum),
-            disclosure: m::CAPTION_LINE.max(minimum),
-        }
-    }
-
     pub fn prefer_palette(&mut self, name: &str) {
         let colors = crate::palette::find(name);
         let stored = if colors.dark { &mut self.dark_palette } else { &mut self.light_palette };
@@ -210,7 +184,7 @@ impl Appearance {
                 "theme" | "dark_palette" | "light_palette" => value.is_string(),
                 "system_theme" | "ctrl_enter" => value.is_boolean(),
                 "text_size" | "ui_percent" => u8::deserialize(&*value).is_ok(),
-                "compact_tools" | "large_rows" | "autoscroll" | "show_time" | "show_tps" | "show_model"
+                "compact_tools" | "autoscroll" | "show_time" | "show_tps" | "show_model"
                 | "show_input" | "show_output" | "show_cache" | "show_tokens" => value.is_boolean(),
                 // Drop an unsupported widget layout before applying legacy
                 // defaults, not the independent appearance preferences.
@@ -396,29 +370,26 @@ mod tests {
     }
 
     #[test]
-    fn picker_buttons_grow_without_moving_the_field_or_covering_the_next_row() {
+    fn picker_touch_target_preserves_the_desktop_header_gap() {
         use crate::control_metrics as m;
-        for (large_rows, expected) in [(false, 28.), (true, 32.)] {
-            let rows = Appearance { large_rows, ..Default::default() }.rows();
-            let extra = rows.picker_slop();
-            assert!(extra <= m::PICKER_GAP && extra <= m::PICKER_PAD);
-            assert_eq!(m::FACE_HEIGHT + 2. * extra, expected);
-        }
+        let extra = picker_slop();
+        assert!(extra <= m::PICKER_GAP && extra <= m::PICKER_PAD);
+        assert_eq!(m::FACE_HEIGHT + 2. * extra, m::COMPACT_ROW_HEIGHT);
+        assert_eq!(m::COMPACT_ROW_HEIGHT + m::COMPACT_ROW_GAP, 30.);
     }
 
     #[test]
-    fn desktop_row_spacing_and_large_touch_targets_survive_upgrade() {
-        let mut look = Appearance::load(r#"{"corners":7,"compact_tools":false}"#);
-        let pitch = |r: Rows| (r.session, r.setting, r.picker, r.disclosure);
-        assert_eq!(pitch(look.rows()), (30., 35., 28., 23.));
-        look.large_rows = true;
+    fn obsolete_density_flag_has_no_effect_on_other_preferences() {
+        let look = Appearance::load(r#"{"corners":7,"compact_tools":false,"ui_percent":125,"text_size":19}"#);
         let saved = serde_json::to_string(&look).unwrap();
+        assert!(!saved.contains("large_rows"));
         assert!(serde_json::from_str::<SavedAppearance>(&saved).is_ok());
-        let restored = Appearance::load(&saved);
-        assert_eq!(pitch(restored.rows()), (44., 44., 44., 44.));
-        assert_eq!((restored.corners, restored.compact_tools), (7., false));
-        let bad = Appearance::load(r#"{"large_rows":"other","corners":3}"#);
-        assert_eq!((bad.large_rows, bad.corners), (false, 3.));
+        for flag in ["false", "true", "null", "42"] {
+            let legacy = saved.replacen('{', &format!(r#"{{"large_rows":{flag},"#), 1);
+            let current = Appearance::load(&legacy);
+            assert_eq!(serde_json::to_string(&current).unwrap(), saved);
+            assert_eq!((current.ui_percent, current.text_size, current.corners), (125, 19, 7.));
+        }
     }
 
     #[test]

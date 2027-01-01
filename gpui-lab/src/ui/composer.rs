@@ -524,13 +524,13 @@ impl Chat {
                 InputTarget::Chat => chat_field(d, self.chat_size()),
                 InputTarget::Search => {
                     let height = if self.panel == Some(Panel::Sessions) {
-                        self.look.rows().picker
+                        metrics::COMPACT_ROW_HEIGHT
                     } else {
                         crate::control_metrics::FACE_HEIGHT
                     };
                     d.h(px(height)).px_2().py(px((height - 20.) * 0.5)).line_height(px(20.))
                 }
-                InputTarget::Request => d.px_2().py_2().min_h(px(self.look.rows().setting)),
+                InputTarget::Request => d.px_2().py_2().min_h(px(metrics::SETTING_HEIGHT)),
             })
             .when(empty, |d| {
                 let alpha = if target == InputTarget::Chat { 0.65 } else { 1. };
@@ -759,7 +759,6 @@ impl Chat {
         // In particular, the first pixels of the model must never send a draft.
         let pitch = px(bar.action_pitch);
         let extra = px(bar.hit_width - bar.action_pitch);
-        let reach = px(bar.outer_reach());
         let slot = || shared::action_slot().size(pitch);
         let hit = |id: &'static str, label: &'static str| {
             row().id(id).role(Role::Button).aria_label(label)
@@ -776,7 +775,7 @@ impl Chat {
                 .child(icon(glyph, metrics::ACTION_ICON, ink))
         };
         let t = theme();
-        let attach = slot().ml(-reach).child(
+        let attach = slot().child(
             hit("attach", if self.picking { "Загружаю вложения" } else { "Вложения и буфер обмена" })
                 .ml(-extra).pl(extra)
                 .child(face(if self.picking { "loader-circle" } else { "plus" }, t.ink,
@@ -798,7 +797,7 @@ impl Chat {
                 }),
         );
         // One right-hand slot. Touch keyboards can still queue via the + sheet.
-        let actions = row().flex_none().mr(-reach)
+        let actions = row().flex_none()
             .when_some(self.thread.tail.run_id.clone(), |el, run| {
                 let stop = hit("stop", "Остановить")
                     .child(face("square", t.stop_ink, Some(t.stop_pressed)).bg(rgb(t.stop)))
@@ -897,7 +896,7 @@ impl Chat {
                     let controls = shared::input_controls(
                         Some(attach), start.map(IntoElement::into_any_element),
                         end.map(IntoElement::into_any_element), actions,
-                    ).mb(-reach);
+                    );
                     body.child(editor).child(controls)
                 }
             });
@@ -919,7 +918,7 @@ impl Chat {
             // Attachments, recoverable drafts, approvals and user-placed
             // widgets cannot be discarded to fit. Keep them in a scrollable
             // stack, initially revealing Send/Stop and the active field.
-            let limit = (room - px(shared::BAR_HEIGHT.max(self.look.rows().picker))).max(px(0.));
+            let limit = (room - px(shared::BAR_HEIGHT)).max(px(0.));
             let old = self.input_stack.bounds();
             if old.is_empty() || old.size.height > limit || old.size.width > width {
                 self.input_stack.scroll_to_bottom();

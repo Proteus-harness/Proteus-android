@@ -5,7 +5,7 @@ use crate::remote::{
     Ticket,
     peers::{EndpointId, Hosts, LastChats},
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(super) struct Peers {
@@ -22,7 +22,6 @@ pub(super) struct Peers {
 struct Parked {
     active: Option<String>,
     drafts: HashMap<String, Saved>,
-    collapsed: HashSet<uuid::Uuid>,
     places: VecDeque<(String, transcript::SavedAnchor)>,
 }
 
@@ -79,7 +78,6 @@ impl Chat {
                     active,
                     drafts: std::mem::take(&mut self.saved),
                     places: std::mem::take(&mut self.bookmarks),
-                    collapsed: std::mem::take(&mut self.session_collapsed),
                 },
             ));
         }
@@ -98,7 +96,7 @@ impl Chat {
         self.question = 0;
         self.saved = parked.drafts;
         self.bookmarks = parked.places;
-        self.session_collapsed = parked.collapsed;
+        self.session_collapsed.clear();
         self.active = parked.active;
         (
             self.editor,

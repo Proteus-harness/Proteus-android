@@ -503,7 +503,7 @@ impl Chat {
 
     fn header_bar(&self) -> Div {
         shared::tab_strip(row(), rgb(theme().rail).into())
-            .min_h(px(self.look.rows().picker))
+            .min_h(px(crate::control_metrics::COMPACT_ROW_HEIGHT))
             .gap_0p5()
             .text_sm()
     }

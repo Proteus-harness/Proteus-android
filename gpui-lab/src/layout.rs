@@ -177,22 +177,16 @@ pub(crate) struct BarMetrics {
 impl BarMetrics {
     pub const SLOT_SCALE: f32 = 1.;
 
-    pub fn new(rows: crate::appearance::Rows, scale: f32) -> Self {
+    pub fn new(scale: f32) -> Self {
         use crate::control_metrics as m;
         let badge = m::COMPACT_ROW_HEIGHT * scale;
         Self {
             badge,
-            badge_slot_height: rows.picker.max(badge),
-            action_pitch: rows.picker.max(m::ACTION_SLOT),
-            hit_width: rows.picker.max(30.),
-            hit_height: rows.picker.max(36.),
+            badge_slot_height: m::COMPACT_ROW_HEIGHT.max(badge),
+            action_pitch: m::ACTION_SLOT,
+            hit_width: 30.,
+            hit_height: 36.,
         }
-    }
-
-    // In large mode the extra half-pitch fits inside input_body's padding.
-    // Keep the full 44px target but don't indent icons by another 8px.
-    pub fn outer_reach(self) -> f32 {
-        (self.action_pitch - crate::control_metrics::ACTION_SLOT) * 0.5
     }
 }
 
@@ -256,49 +250,35 @@ mod tests {
     use super::{Lane::*, Widget::*, *};
     #[test]
     fn only_badges_zoom_with_the_widget_slider() {
-        let mut look = crate::appearance::Appearance::default();
-        for large in [false, true] {
-            look.large_rows = large;
-            for scale in [0.8, 1., 1.1, 1.25] {
-                let bar = BarMetrics::new(look.rows(), scale);
-                assert_eq!(bar.badge, 28. * scale);
-                assert_eq!(bar.action_pitch, if large { 44. } else { 28. });
-                assert_eq!((bar.hit_width, bar.hit_height), if large { (44., 44.) } else { (30., 36.) });
-                look.text_size = 22;
-                assert_eq!(bar, BarMetrics::new(look.rows(), scale));
-            }
+        for scale in [0.8, 1., 1.1, 1.25] {
+            let bar = BarMetrics::new(scale);
+            assert_eq!(bar.badge, 28. * scale);
+            assert_eq!(bar.action_pitch, 28.);
+            assert_eq!((bar.hit_width, bar.hit_height), (30., 36.));
         }
     }
 
     #[test]
     fn three_outside_edges_have_the_same_inset_without_moving_hits_into_a_neighbour() {
         use crate::control_metrics as m;
-        let mut look = crate::appearance::Appearance::default();
-        for large in [false, true] {
-            look.large_rows = large;
-            let bar = BarMetrics::new(look.rows(), 1.);
-            let center = 1. + 8. - bar.outer_reach() + bar.action_pitch * 0.5;
-            assert_eq!(center, 23.);
-            assert_eq!(center - m::FACE_HEIGHT * 0.5, 11.);
-            assert!(bar.outer_reach() + bar.hit_width - bar.action_pitch <= 8.);
-            assert!((bar.hit_height - bar.action_pitch) * 0.5 <= 4.);
-            assert!(bar.action_pitch >= m::FACE_HEIGHT);
-        }
+        let bar = BarMetrics::new(1.);
+        let center = 1. + 8. + bar.action_pitch * 0.5;
+        assert_eq!(center, 23.);
+        assert_eq!(center - m::FACE_HEIGHT * 0.5, 11.);
+        assert!(bar.hit_width - bar.action_pitch <= 8.);
+        assert!((bar.hit_height - bar.action_pitch) * 0.5 <= 4.);
+        assert!(bar.action_pitch >= m::FACE_HEIGHT);
     }
 
     #[test]
     fn badge_spacing_is_independent_of_the_vertical_target_and_face_scale() {
         use crate::control_metrics::WidgetBar;
-        let mut look = crate::appearance::Appearance::default();
-        for large in [false, true] {
-            look.large_rows = large;
-            for scale in [0.8, 1., 1.25] {
-                let bar = BarMetrics::new(look.rows(), scale);
-                assert!(bar.badge_slot_height >= bar.badge);
-                for (kind, gap) in [(WidgetBar::Header, 2.), (WidgetBar::Composer, 4.)] {
-                    let inset = kind.inset() * BarMetrics::SLOT_SCALE;
-                    assert_eq!(inset * 2., gap);
-                }
+        for scale in [0.8, 1., 1.25] {
+            let bar = BarMetrics::new(scale);
+            assert!(bar.badge_slot_height >= bar.badge);
+            for (kind, gap) in [(WidgetBar::Header, 2.), (WidgetBar::Composer, 4.)] {
+                let inset = kind.inset() * BarMetrics::SLOT_SCALE;
+                assert_eq!(inset * 2., gap);
             }
         }
     }

@@ -213,7 +213,7 @@ fn toggle(on: bool, radii: CornersFor, cx: &App) -> Stateful<Div> {
 }
 impl Chat {
     fn form_height(&self) -> Pixels {
-        px(self.look.rows().setting)
+        px(metrics::SETTING_HEIGHT)
     }
 
     fn card(&self) -> Div {
@@ -663,21 +663,7 @@ impl Chat {
             .child(choice(3))
             .child(cell(self.numeric("Скругление углов", Control::Radius, cx), true))
             .child(cell(choice(4), true))
-            .child(cell(choice(5), true))
-            .child(cell(
-                self.switch_row(
-                    switch_line("Крупные строки", false, self.form_height()).id("large-rows"),
-                    "Крупные строки",
-                    self.look.large_rows,
-                    Appearance::default().large_rows,
-                    cx,
-                    |chat, value| {
-                        chat.look.large_rows = value;
-                        chat.list.remeasure();
-                    },
-                ),
-                true,
-            ));
+            .child(cell(choice(5), true));
         col().gap_5()
             .child(section("Тема").child(themes))
             .child(section("Интерфейс").child(appearance))
@@ -1073,7 +1059,7 @@ impl Chat {
             .flex_1()
             .id(("track", key as usize))
             .min_w_0()
-            .h(if pill { px(self.look.rows().picker) } else { self.form_height() })
+            .h(if pill { px(metrics::COMPACT_ROW_HEIGHT) } else { self.form_height() })
             .relative()
             .child(
                 canvas(

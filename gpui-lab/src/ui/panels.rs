@@ -15,14 +15,12 @@ const CONFIRM_TARGET: f32 = 44.;
 
 // Leave at least one caption above a tall landscape keyboard. A short
 // sheet may use the picker's height instead of the normal 40px panel bar.
-fn header_height(look: &Appearance, height: Pixels) -> Pixels {
-    let room = height - sheet_gap(look) - px(8. + metrics::CAPTION_LINE);
-    room.min(px(40.)).max(px(look.rows().picker))
+fn header_height(height: Pixels) -> Pixels {
+    let room = height - SHEET_GAP - px(8. + metrics::CAPTION_LINE);
+    room.min(px(40.)).max(px(metrics::COMPACT_ROW_HEIGHT))
 }
 
-fn sheet_gap(look: &Appearance) -> Pixels {
-    px(if look.large_rows { 8. } else { 4. })
-}
+const SHEET_GAP: Pixels = px(4.);
 
 #[derive(Clone)]
 pub(super) struct InputQuestionView {
@@ -204,7 +202,7 @@ impl Chat {
     }
 
     fn request(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let mut content = col().gap(sheet_gap(&self.look));
+        let mut content = col().gap(SHEET_GAP);
         if self.thread.input_answer_accepted() {
             return content.child(small().child("Ответ принят. Жду обновления чата…"));
         }
@@ -443,7 +441,7 @@ impl Chat {
                     row()
                         .flex_wrap()
                         .justify_end()
-                        .gap(sheet_gap(&self.look))
+                        .gap(SHEET_GAP)
                         .when(index > 0, |d| d.child(previous))
                         .child(next),
                 )
@@ -494,7 +492,7 @@ impl Chat {
             return self.widget_popup(frame, window, turn, cx);
         }
         let visit = self.visit;
-        let gap = sheet_gap(&self.look);
+        let gap = SHEET_GAP;
         let (title, body) = match panel {
             Panel::Sessions | Panel::Appearance | Panel::Models | Panel::ModelList | Panel::Metrics => {
                 unreachable!("separate surfaces")
@@ -509,7 +507,6 @@ impl Chat {
                 .when_some(self.thread.tail.run_id.clone().filter(|_| self.can_send()), |d, run| {
                     d.child(self.line("queue-input", "В очередь", self.line_face().w_full()
                         .child(icon("arrow-up", metrics::ACTION_ICON, theme().ink)).child("В очередь"))
-                        .min_h(px(44.))
                         .on_click(cx.listener(move |chat, _, w, cx| {
                             if chat.visit == visit && chat.panel == Some(Panel::Attach)
                                 && chat.thread.tail.run_id.as_ref() == Some(&run) && chat.can_send()
@@ -521,21 +518,18 @@ impl Chat {
                 })
                 .child(self.line("images", "Прикрепить изображения для модели", self.line_face().w_full()
                     .child(icon("plus", metrics::ACTION_ICON, theme().ink)).child("Изображения для модели"))
-                    .min_h(px(44.))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.visit == visit { chat.pick(crate::platform::PICK_IMAGES, w, cx); }
                     })))
                 .child(self.line("file", "Загрузить файл в проект", self.line_face().w_full()
                     .child(icon("file", metrics::ACTION_ICON, theme().ink)).child("Файл в проект на ПК"))
-                    .min_h(px(44.))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.visit == visit { chat.pick(crate::platform::PICK_FILE, w, cx); }
                     })))
-                .child(small().px_2().child("До 4 вложений, суммарно до 5 МиБ"))
                 .child(self.line("paste", "Вставить", self.line_face().w_full()
                     .child(icon("clipboard-paste", metrics::ACTION_ICON, theme().ink)).child("Вставить из буфера"))
-                    .min_h(px(44.))
-                    .on_click(cx.listener(move |chat, _, w, cx| chat.paste_from_clipboard(visit, w, cx))))),
+                    .on_click(cx.listener(move |chat, _, w, cx| chat.paste_from_clipboard(visit, w, cx))))
+                .child(small().px_2().child("До 4 вложений, суммарно до 5 МиБ"))),
             Panel::Pair => ("Подключить второй ПК", col().gap_2()
                 .child(small().child("На другом ПК откройте «Настройки → Телефон и ПК» и создайте приглашение. Первая привязка сохранится."))
                 .child(self.primary("paste-link", "Вставить код")
@@ -597,7 +591,7 @@ impl Chat {
             .occlude()
             .child(
                 shared::panel_header()
-                    .h(header_height(&self.look, sheet_height))
+                    .h(header_height(sheet_height))
                     .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_sm().child(title))
                     .when(self.loading || self.pending, |d| {
                         d.child(motion::spinner(17., theme().dim))
@@ -658,15 +652,12 @@ mod sheet_geometry_tests {
 
     #[test]
     fn compact_sheet_controls_leave_room_for_the_body_above_the_ime() {
-        let mut look = Appearance::default();
         let (_, height) = fit_sheet(px(320.), px(24.), px(230.));
-        assert_eq!(header_height(&look, px(240.)), px(40.));
-        let header = header_height(&look, height);
-        assert!(header >= px(look.rows().picker));
-        assert!(height - header - sheet_gap(&look) - px(8.) >= px(metrics::CAPTION_LINE));
-        look.large_rows = true;
-        assert_eq!(header_height(&look, height), px(44.));
-        assert!(CONFIRM_TARGET >= look.rows().picker);
+        assert_eq!(header_height(px(240.)), px(40.));
+        let header = header_height(height);
+        assert!(header >= px(metrics::COMPACT_ROW_HEIGHT));
+        assert!(height - header - SHEET_GAP - px(8.) >= px(metrics::CAPTION_LINE));
+        assert!(CONFIRM_TARGET >= metrics::COMPACT_ROW_HEIGHT);
     }
 
     #[test]

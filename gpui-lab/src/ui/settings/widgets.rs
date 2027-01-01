@@ -100,8 +100,9 @@ impl Chat {
                     }
                 })));
             rows = rows.child(cell(
-                shared::setting_line()
-                    .min_h(height)
+                // The heading has two lines (18 + 4 + 16). Keep a small
+                // gutter without adding the form's padding to every button.
+                form_line(height.max(px(38. + 2. * metrics::COMPACT_ROW_GAP)))
                     .when(tight, |d| d.px_2())
                     .flex_wrap()
                     .justify_end()

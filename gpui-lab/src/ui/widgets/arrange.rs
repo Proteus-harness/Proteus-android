@@ -211,8 +211,7 @@ impl Chat {
             .when(!active, |d| {
                 d.group_active("widget", |d| d.bg(rgb(theme().hover)))
             });
-        // Read the painted face, not the larger touch slot. In Large rows
-        // 8px of vertical hit slop used to double the 8px menu separation.
+        // Anchor the popup to the painted face, not the touch slot.
         let face_bounds = Rc::new(Cell::new(None));
         let measured = face_bounds.clone();
         let popup = active.then(|| self.popup_anchor.clone());

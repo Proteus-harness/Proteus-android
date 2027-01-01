@@ -198,7 +198,7 @@ impl Chat {
         }
     }
     pub(super) fn bar_metrics(&self) -> BarMetrics {
-        BarMetrics::new(self.look.rows(), self.widget_scale())
+        BarMetrics::new(self.widget_scale())
     }
 
     pub(super) fn widget_slot(&self, strip: Strip) -> Div {
