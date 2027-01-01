@@ -1,6 +1,6 @@
 //! The side rail owns the header, footer and IME. Only the rows scroll.
 use super::*;
-use crate::session_catalog::{SessionActivity, SessionLayout, SessionLine, project_caption};
+use crate::session_catalog::{DrawerFrame, SessionActivity, SessionLayout, SessionLine, project_caption};
 
 // A single frame's list. Only positions are shared across frames; read
 // drafts, activity and pending counts at the time a row is built.
@@ -14,9 +14,12 @@ struct SessionRows {
 
 impl SessionRows {
     fn row(&self, chat: &mut Chat, index: usize, cx: &Context<Chat>) -> AnyElement {
-        let layout = &self.layout;
+        self.draw(chat, index, &self.layout, cx)
+    }
+
+    fn draw(&self, chat: &mut Chat, index: usize, layout: &Rc<SessionLayout>, cx: &Context<Chat>) -> AnyElement {
         let Some(groups) = chat.session_groups.get().filter(|_| {
-            chat.visit == self.visit && chat.session_search.borrow().current(layout)
+            chat.visit == self.visit && chat.session_search.borrow().current(&self.layout)
         }) else {
             return chat.session_slot().into_any_element();
         };
@@ -26,12 +29,12 @@ impl SessionRows {
                 let busy = !open && chat.session_summary_hint.folder_busy(
                     layout, row, groups, &chat.sessions,
                 );
-                chat.session_project(first, count, open, busy, layout, cx).into_any_element()
+                chat.session_project(index, first, count, open, busy, layout, cx).into_any_element()
             }
             Some(SessionLine::Archive { count, open }) => chat
-                .session_more(None, count, open, layout, cx).into_any_element(),
+                .session_more(index, None, count, open, layout, cx).into_any_element(),
             Some(SessionLine::More { first, hidden, all }) => chat
-                .session_more(Some(first), hidden, all, layout, cx).into_any_element(),
+                .session_more(index, Some(first), hidden, all, layout, cx).into_any_element(),
             Some(SessionLine::Chat(i)) => chat.session_item(i, self, cx).into_any_element(),
             None => chat.session_slot().into_any_element(),
         }
@@ -68,7 +71,41 @@ impl Chat {
         }
     }
 
-    pub(super) fn sessions(&self, width: Pixels, cx: &Context<Self>) -> Div {
+    fn animate_sessions(&mut self, old: &Rc<SessionLayout>, index: usize, more: bool, cx: &App) {
+        if !motion::moves(cx) { return; }
+        let Some(groups) = self.session_groups.get() else { return };
+        let query = if self.show_search { self.search.text.as_str() } else { "" };
+        let drawer = self.session_search.get_mut();
+        drawer.rows(&self.sessions, groups, query, &self.session_collapsed);
+        drawer.animate_change(old, index, more, Instant::now());
+    }
+
+    // UniformList cannot give one moving edge a fractional height. For those
+    // frames keep the same viewport and draw only its visible slice between
+    // two spacers. At rest return to the native uniform list and its cache.
+    fn revealing_sessions(&mut self, rows: &SessionRows, frame: DrawerFrame, pitch: f32,
+        height: f32, cx: &Context<Self>) -> AnyElement {
+        let top = (-f32::from(self.sessions_scroll.offset().y) / pitch)
+            .clamp(0., (frame.height() - height).max(0.));
+        let start = (top.floor() as usize).saturating_sub(1);
+        let end = frame.slots.min((top + height).ceil() as usize + 2);
+        let mut list = col().id("sessions-fold").overflow_y_scroll()
+            .track_scroll(&self.sessions_scroll).min_h_0().w_full()
+            .child(div().flex_none().h(px(frame.top(start) * pitch)));
+        for slot in start..end {
+            let (index, fraction, outgoing) = frame.row(slot);
+            let line = rows.draw(self, index, outgoing.unwrap_or(&rows.layout), cx);
+            list = list.child(div().flex_none().relative().overflow_hidden().w_full()
+                .h(px(fraction * pitch)).child(line)
+                .when(outgoing.is_some() || fraction < 1., |d| {
+                    d.child(div().absolute().inset_0().occlude())
+                }));
+        }
+        list.child(div().flex_none().h(px((frame.height() - frame.top(end)) * pitch)))
+            .into_any_element()
+    }
+
+    pub(super) fn sessions(&mut self, width: Pixels, w: &Window, cx: &Context<Self>) -> Div {
         let content = col().relative().min_h_0().overflow_hidden();
         if self.sessions.is_empty() {
             if self.loading || self.queued_catalog == Some(CatalogRefresh::Sessions) {
@@ -101,6 +138,16 @@ impl Chat {
             narrow: width < px(238.),
             today: OnceCell::new(),
         });
+        let pitch = self.look.rows().session;
+        let height = (f32::from(self.sessions_scroll.bounds().size.height) / pitch).max(1.);
+        let moving = self.panel == Some(Panel::Sessions) && motion::moves(cx);
+        if let Some(frame) = self.session_search.get_mut().frame(
+            Instant::now(), moving, height.ceil() as usize + 2,
+        ) {
+            w.request_animation_frame();
+            return content.child(self.revealing_sessions(&rows, frame, pitch, height, cx))
+                .child(fades::panel(self.sessions_scroll.clone(), theme().rail));
+        }
         let list = uniform_list(
             "sessions-list",
             rows.layout.len,
@@ -145,6 +192,7 @@ impl Chat {
 
     fn session_project(
         &self,
+        index: usize,
         first: usize,
         count: usize,
         open: bool,
@@ -190,12 +238,13 @@ impl Chat {
                     chat.session_search
                         .get_mut()
                         .toggle(project, &mut chat.session_collapsed);
+                    chat.animate_sessions(&layout, index, false, cx);
                     cx.notify();
                 }
             }))
     }
 
-    fn session_more(&self, first: Option<usize>, count: usize, open: bool,
+    fn session_more(&self, index: usize, first: Option<usize>, count: usize, open: bool,
         layout: &Rc<SessionLayout>, cx: &Context<Self>) -> Stateful<Div> {
         let project = first.map(|i| self.sessions[i].project);
         let title = if project.is_none() {
@@ -225,6 +274,7 @@ impl Chat {
                     && chat.session_search.get_mut().controls_epoch == epoch
                     && chat.session_search.get_mut().current(&layout) {
                     chat.session_search.get_mut().more(project);
+                    chat.animate_sessions(&layout, index, project.is_some(), cx);
                     cx.notify();
                 }
             }))

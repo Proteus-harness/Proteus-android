@@ -9,6 +9,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod reveal;
+pub(crate) use reveal::DrawerFrame;
+
 // Only a matching watch can consume a saved place. A selection is tentative:
 // the user may leave again before its first snapshot (or the watch may fail).
 pub(crate) fn take_bookmark<T>(
@@ -140,7 +143,9 @@ struct Section {
     first: usize,
     hits_start: usize,
     more: Option<(usize, usize, bool)>,
-    extra: Option<usize>,
+    // Original catalog index and rank in the hidden tail. Keep the current
+    // chat visible while More reveals the rows before and after it.
+    extra: Option<(usize, usize)>,
     count: usize,
     open: bool,
 }
@@ -227,7 +232,7 @@ impl SessionLayout {
                 return Some(SessionLine::More { first: section.first, hidden, all });
             }
             if !all && offset == PROJECT_ROWS {
-                return section.extra.map(SessionLine::Chat);
+                return section.extra.map(|(i, _)| SessionLine::Chat(i));
             }
         }
         let index = if self.hits.is_empty() {
@@ -257,6 +262,7 @@ impl SessionActivity {
 /// positions are cached: selected, running, requests and drafts are live.
 #[derive(Default)]
 pub(crate) struct SessionDrawer {
+    transition: Option<reveal::Transition>,
     expanded: HashSet<Uuid>,
     selected: Option<String>,
     archived: bool,
@@ -274,6 +280,7 @@ const PROJECT_ROWS: usize = 5;
 impl SessionDrawer {
     pub fn select(&mut self, id: Option<&str>) {
         if self.selected.as_deref() != id {
+            self.transition = None;
             self.selected = id.map(str::to_owned);
             self.layout = None;
         }
@@ -293,6 +300,7 @@ impl SessionDrawer {
     }
 
     pub fn clear_search(&mut self) {
+        self.transition = None;
         self.controls_epoch = self.controls_epoch.wrapping_add(1);
         // reset_panel also runs when a preview commits and on dismissal.
         // The ordinary tree already has the requested empty filter. Keep
@@ -307,6 +315,7 @@ impl SessionDrawer {
     }
 
     pub fn invalidate(&mut self) {
+        self.transition = None;
         self.search.invalidate();
         self.layout = None;
     }
@@ -336,6 +345,7 @@ impl SessionDrawer {
     ) -> Rc<SessionLayout> {
         let query = query.trim();
         if self.query != query {
+            self.transition = None;
             self.query = query.to_owned();
             self.search_collapsed.clear();
             if query.is_empty() {
@@ -380,11 +390,11 @@ impl SessionDrawer {
             let limited = open && query.is_empty() && count > PROJECT_ROWS;
             let all = self.expanded.contains(&cards[first].project);
             let extra = if limited && !all && let Some(active) = self.selected.as_deref() {
-                let matches = |&i: &usize| cards[i].id.as_ref() == active;
+                let matches = |(rank, i): (usize, usize)| (cards[i].id.as_ref() == active).then_some((i, rank));
                 if mixed {
-                    layout.hits[hits_start + PROJECT_ROWS..].iter().copied().find(matches)
+                    layout.hits[hits_start + PROJECT_ROWS..].iter().copied().enumerate().find_map(matches)
                 } else {
-                    entries.indexes().skip(PROJECT_ROWS).find(matches)
+                    entries.indexes().skip(PROJECT_ROWS).enumerate().find_map(matches)
                 }
             } else { None };
             let visible = if !open { 0 } else if limited && !all {
@@ -818,6 +828,80 @@ mod drawer_tests {
         assert_eq!(reads.get(), scan);
         drawer.select(None);
         assert!(!drawer.current(&refreshed));
+    }
+
+    #[test]
+    fn more_and_collapse_animate_the_hidden_rows_without_duplicating_the_active_chat() {
+        use crate::primitives::motion::SLOW;
+        use std::time::Instant;
+        let mut cards: Vec<_> = (0..13).map(|i| entry(i, 1, "chat")).collect();
+        cards[1].archived = true;
+        cards.push(entry(13, 2, "other"));
+        let groups = session_groups(&cards);
+        for active in [None, Some("opaque-6"), Some("opaque-9"), Some("opaque-12")] {
+            let mut drawer = SessionDrawer::default();
+            let folds = HashSet::new();
+            drawer.select(active);
+            for opening in [true, false] {
+                let old = drawer.rows(&cards, &groups, "", &folds);
+                let trigger = (0..old.len).find(|&i| matches!(old.line(old.drawer_row(i, false), &groups),
+                    Some(SessionLine::More { .. }))).unwrap();
+                drawer.more(Some(cards[0].project));
+                let new = drawer.rows(&cards, &groups, "", &folds);
+                let start = Instant::now();
+                drawer.animate_change(&old, trigger, true, start);
+                for step in 0..10 {
+                    let f = drawer.frame(start + SLOW * step / 10, true, 50).unwrap();
+                    let mut seen = HashSet::new();
+                    let mut partial = 0;
+                    for slot in 0..f.slots {
+                        let (i, part, from) = f.row(slot);
+                        assert!((f.top(slot + 1) - f.top(slot) - part).abs() < 0.00001);
+                        if part < 1. { partial += 1; }
+                        assert!(from.is_none() || !opening);
+                        let layout = from.unwrap_or(&new);
+                        if let Item(i) = layout.line(layout.drawer_row(i, false), &groups).unwrap() {
+                            assert!(seen.insert(&cards[i].id));
+                        }
+                    }
+                    assert!(partial <= 1);
+                    assert!(active.is_none_or(|id| seen.iter().any(|item| *item == id)));
+                    assert!(seen.contains(&cards[13].id));
+                    assert_eq!(f.top(f.slots), f.height());
+                }
+                assert!(drawer.frame(start + SLOW, true, 50).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn archive_reverses_and_motion_stops_on_invalidation_or_reduced_motion() {
+        use crate::primitives::motion::SLOW;
+        use std::time::Instant;
+        let mut cards: Vec<_> = (0..10_000).map(|i| entry(i, 1, "chat")).collect();
+        for c in &mut cards { c.archived = true; }
+        let groups = session_groups(&cards);
+        let mut drawer = SessionDrawer::default();
+        let folds = HashSet::new();
+        let start = Instant::now();
+        let half = start + SLOW / 2;
+        let collapsed = drawer.rows(&cards, &groups, "", &folds);
+        drawer.more(None);
+        let full = drawer.rows(&cards, &groups, "", &folds);
+        drawer.animate_change(&collapsed, 0, false, start);
+        let before = drawer.frame(half, true, 20).unwrap().height();
+        assert!(before > 1. && before < 21.);
+        drawer.more(None);
+        drawer.rows(&cards, &groups, "", &folds);
+        drawer.animate_change(&full, 0, false, half);
+        assert_eq!(drawer.frame(half, true, 20).unwrap().height(), before);
+        assert!(drawer.frame(half, false, 20).is_none());
+        assert!(drawer.frame(half, true, 20).is_none());
+        drawer.more(None);
+        drawer.rows(&cards, &groups, "", &folds);
+        drawer.animate_change(&collapsed, 0, false, half);
+        drawer.invalidate();
+        assert!(drawer.frame(half, true, 20).is_none());
     }
 
     #[test]

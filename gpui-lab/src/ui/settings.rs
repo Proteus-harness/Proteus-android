@@ -606,15 +606,11 @@ impl Chat {
             && Rc::ptr_eq(opening, &self.motion_anchor)
     }
 
-    // A picker marks the saved value with an inset accent and a check. The
-    // transient cursor/press belongs underneath *unselected* rows only.
-    pub(super) fn picker_background(&self, selected: bool, cursor: bool) -> Div {
+    pub(super) fn picker_cursor(&self, cursor: bool) -> Div {
         let radius = self.control_radius();
-        if selected {
-            return picker::marked_background(radius, rgb(theme().marked).into());
-        }
-        let hover = rgb(theme().menu_hover).into();
-        picker::cursor_background(radius, if cursor { hover } else { transparent_black() })
+        let hover: Hsla = rgb(theme().menu_hover).into();
+        div().absolute().inset_0().rounded(radius)
+            .when(cursor, |d| d.bg(hover))
             .child(div().id("picker-press").absolute().inset_0().rounded(radius)
                 .group_active(picker::GROUP, move |d| d.bg(hover)))
     }

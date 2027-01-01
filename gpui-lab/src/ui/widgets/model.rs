@@ -389,10 +389,9 @@ impl Chat {
                         let option = &field.options[i];
                         let label = SharedString::from(option.name.as_str());
                         let selected = option.value == chat.thread.selected(field);
-                        let fill = chat.picker_background(selected, cursor == Some(index));
-                        picker::choice(index, height, label.clone(), selected, Some(fill),
-                            faded(label),
-                            selected.then(|| icon("check", metrics::CHECK, theme().ink)))
+                        picker::choice(index, height, label.clone(), faded(label),
+                            selected.then(|| chat.menu_mark()),
+                            || chat.picker_cursor(cursor == Some(index)))
                             .aria_description(option.value.clone())
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.owns_widget(event, Panel::ModelList) {

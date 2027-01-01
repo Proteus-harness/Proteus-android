@@ -278,7 +278,7 @@ impl Chat {
     }
 
     pub(in crate::ui) fn session_rail(
-        &self,
+        &mut self,
         progress: f32,
         pc_menu: Option<Frame<()>>,
         w: &Window,
@@ -320,7 +320,7 @@ impl Chat {
             .when(live, |d| {
                 d.children(self.problem(cx)).children(self.receipt(cx))
             })
-            .child(self.sessions(body_width, cx).flex_1())
+            .child(self.sessions(body_width, w, cx).flex_1())
             .when(room >= px(145.) && !self.show_search, |d| {
                 d.child(self.rail_footer(body_width, cx))
             })
