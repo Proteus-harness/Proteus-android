@@ -25,6 +25,8 @@ enum Field {
     ModelWaitMs,
     Context,
     LiveUsage,
+    SessionUsage,
+    Cache,
     Quota,
     Messages,
     Requests,
@@ -73,6 +75,8 @@ impl<'de, M: MapAccess<'de>> MapAccess<'de> for Body<'_, M> {
                 Some(Field::ModelWaitMs) => "model_wait_ms",
                 Some(Field::Context) => "context",
                 Some(Field::LiveUsage) => "live_usage",
+                Some(Field::SessionUsage) => "session_usage",
+                Some(Field::Cache) => "cache",
                 Some(Field::Quota) => {
                     if self.quota.is_some() {
                         return Err(de::Error::duplicate_field("quota"));
@@ -141,6 +145,21 @@ mod tests {
             serde_json::to_vec(&a).unwrap(),
             serde_json::to_vec(&b).unwrap()
         );
+    }
+
+    #[test]
+    fn volume_keeps_the_watch_fast_path_and_rejects_impossible_ratios() {
+        let mut frame = json!({"type":"state", "chat":"a", "title":"", "requests":[],
+            "run_id":"r", "truncated":false, "messages":[],
+            "session_usage":{"input_tokens":1200,"model":""},
+            "cache":{"requests":1,"input":900,"hits":200,"unmeasured":0,"last":0.25}});
+        let bytes = serde_json::to_vec(&frame).unwrap();
+        let state = serde_json::from_slice::<WatchState>(&bytes).unwrap().0;
+        assert_eq!(state.session_usage.unwrap().input_tokens, Some(1200));
+        assert_eq!(state.cache.unwrap().hits, 200);
+        direct_and_previous(&bytes);
+        frame["cache"]["last"] = json!(2.0);
+        assert!(parse_watch(&serde_json::to_vec(&frame).unwrap(), &mut false).is_err());
     }
 
     #[test]

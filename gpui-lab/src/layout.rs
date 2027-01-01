@@ -1,5 +1,5 @@
 //! The phone has three horizontal widget hosts and no vertical rail. Position,
-//! visibility and pinning are independent: a missing metric never edits layout.
+//! visibility and pinning are saved: a missing metric never edits layout.
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod reorder;
@@ -16,10 +16,10 @@ pub enum Widget {
 impl Widget {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Model => "Модель",
-            Self::Usage => "Токены и кэш",
-            Self::Speed => "Скорость",
-            Self::Context => "Контекст",
+            Self::Model => "Model",
+            Self::Usage => "Объём сессии",
+            Self::Speed => "TPS",
+            Self::Context => "Context",
             Self::Quota => "Лимиты модели",
         }
     }
@@ -99,6 +99,37 @@ impl Layout {
             .iter_mut()
             .find(|p| p.widget == widget)
             .expect("validated widget layout")
+    }
+
+    pub fn toggle_pin(&mut self, widget: Widget) -> bool {
+        let p = self.entry_mut(widget);
+        if !p.visible {
+            return false;
+        }
+        p.pinned = !p.pinned;
+        true
+    }
+
+    pub fn toggle_visibility(&mut self, widget: Widget) -> bool {
+        let p = self.entry_mut(widget);
+        if p.visible {
+            if p.pinned {
+                return false;
+            }
+            p.visible = false;
+        } else {
+            // Restoring removes the placement override, including a legacy
+            // hidden pin. Do not reset any other widget's lane or order.
+            let defaults = Self::default();
+            let original = defaults.entry(widget);
+            let next = defaults.0.iter().skip_while(|d| d.widget != widget).skip(1)
+                .map(|d| self.entry(d.widget))
+                .find(|d| d.lane == original.lane && d.end == original.end)
+                .map(|d| d.widget);
+            *self.entry_mut(widget) = original;
+            self.place(widget, original.lane, original.end, next);
+        }
+        true
     }
 
     pub fn place(&mut self, widget: Widget, lane: Lane, end: bool, before: Option<Widget>) {
@@ -282,6 +313,27 @@ mod tests {
         assert!(empty.model.is_none() && !empty.summary());
         assert_eq!(empty.empty_label(), "Выбор модели недоступен");
         assert_eq!(empty.empty_label(), ModelMenu::new(&[], None, false).empty_label());
+    }
+
+    #[test]
+    fn restore_clears_only_the_hidden_override_and_pins_prevent_hiding() {
+        let mut layout = Layout::default();
+        layout.place(Usage, Header, true, None);
+        assert!(layout.toggle_pin(Usage));
+        let pinned = layout;
+        assert!(!layout.toggle_visibility(Usage));
+        assert_eq!(layout, pinned);
+        assert!(layout.toggle_pin(Usage));
+        assert!(layout.toggle_visibility(Usage));
+        assert!(!layout.toggle_pin(Usage));
+        layout.entry_mut(Usage).pinned = true; // saved by an older phone
+        layout.place(Context, Controls, true, None);
+        let other = layout.entry(Context);
+        assert!(layout.toggle_visibility(Usage));
+        assert_eq!(layout.entry(Usage), Layout::default().entry(Usage));
+        assert_eq!(layout.entry(Context), other);
+        assert_eq!(layout.0.iter().filter(|p| p.lane == Dock && !p.end)
+            .map(|p| p.widget).collect::<Vec<_>>(), [Model, Usage, Quota]);
     }
 
     #[test]

@@ -562,3 +562,33 @@ mod tests {
         }
     }
 }
+
+/// Keep the clipboard source intact; never derive a later page from a preview.
+/// Admitted live details fit FULL_CHARS, inline legacy results may be longer.
+pub(crate) fn page(text: &str, wanted: usize) -> (&str, usize, bool) {
+    let mut rest = text;
+    let mut number = 0;
+    loop {
+        let mut end = rest.floor_char_boundary(FULL_CHARS.min(rest.len()));
+        if let Some(at) = memchr::memchr_iter(b'\n', &rest.as_bytes()[..end]).nth(FULL_LINES - 1) {
+            end = at + 1;
+        } else if rest.as_bytes().get(end) == Some(&b'\n') && rest[..end].ends_with('\r') {
+            end -= 1;
+        }
+        let (page, next) = rest.split_at(end);
+        if next.is_empty() || number == wanted { return (page, number, !next.is_empty()); }
+        number += 1;
+        rest = next;
+    }
+}
+
+#[test]
+fn every_page_is_reachable_without_splitting_crlf_or_unicode() {
+    for text in ["x\r\n".repeat(401), "a".repeat(39_999) + "я", "a".repeat(39_999) + "\r\n"] {
+        let (first, index, more) = page(&text, 0);
+        assert!(more && index == 0 && !first.ends_with('\r'));
+        let (last, index, more) = page(&text, 20);
+        assert!(!more && index == 1 && !last.is_empty());
+        assert_eq!(format!("{first}{last}"), text);
+    }
+}

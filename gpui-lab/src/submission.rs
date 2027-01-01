@@ -2,33 +2,32 @@
 //! settles, independently of any newer edits (including identical text).
 use crate::{
     draft::Draft,
-    remote::{SendText, Upload},
+    remote::{Attachments, SendText},
 };
 use std::{cell::OnceCell, ops::Range, sync::Arc};
 use uuid::Uuid;
 
-type Attachment = Option<Arc<Upload>>;
 struct Original {
     input: Draft,
     // The RPC owns another handle until it settles. Leave selection and
     // revision in the original Draft while sharing just the byte buffer.
     sending: Option<Arc<String>>,
-    file: Attachment,
+    file: Attachments,
 }
 impl Original {
-    fn take(editor: &mut Draft, file: &mut Attachment) -> Self {
+    fn take(editor: &mut Draft, file: &mut Attachments) -> Self {
         editor.marked = None;
         Self {
             input: std::mem::take(editor),
             sending: None,
-            file: file.take(),
+            file: std::mem::take(file),
         }
     }
     fn text(&self) -> &str {
         self.sending.as_deref().unwrap_or(&self.input.text)
     }
 
-    fn restore(mut self, editor: &mut Draft, file: &mut Attachment) {
+    fn restore(mut self, editor: &mut Draft, file: &mut Attachments) {
         if let Some(text) = self.sending.take() {
             // A connection can close while the worker is still encoding.
             // Only that overlapping recovery needs a new editable buffer.
@@ -60,7 +59,7 @@ impl Retained {
 
     fn caption(&self) -> &str {
         let source = self.original.text();
-        let name = self.original.file.as_ref().map_or("", |file| file.name.as_str());
+        let name = self.original.file.0.first().map_or("", |file| file.upload.name.as_str());
         match self.caption.get_or_init(|| {
             let mut file = false;
             let shown = draft_caption(source, || {
@@ -91,8 +90,8 @@ impl Submissions {
     pub fn begin(
         &mut self,
         editor: &mut Draft,
-        file: &mut Attachment,
-    ) -> (SendText, Attachment) {
+        file: &mut Attachments,
+    ) -> (SendText, Attachments) {
         debug_assert!(self.pending.is_none());
         let mut original = Original::take(editor, file);
         // A short clone is cheaper than allocating a shared owner.
@@ -123,18 +122,18 @@ impl Submissions {
         self.pending_edit = None;
     }
 
-    pub fn finish_edit(&mut self, show: bool, editor: &mut Draft, file: &mut Attachment) {
+    pub fn finish_edit(&mut self, show: bool, editor: &mut Draft, file: &mut Attachments) {
         let Some(text) = self.pending_edit.take() else { return; };
         let mut input = Draft::default();
         input.paste(text);
         let id = Uuid::new_v4();
-        self.retained.push(Retained::new(id, Original { input, file: None, sending: None }));
+        self.retained.push(Retained::new(id, Original { input, file: Default::default(), sending: None }));
         if show {
             self.restore(id, editor, file);
         }
     }
 
-    pub fn interrupted(&mut self, editor: &mut Draft, file: &mut Attachment) -> bool {
+    pub fn interrupted(&mut self, editor: &mut Draft, file: &mut Attachments) -> bool {
         if self.pending_edit.is_some() {
             // A lost response can't prove whether Core removed the message.
             // Offer a separate recovery draft instead of overwriting the field.
@@ -144,7 +143,7 @@ impl Submissions {
         let Some(old) = self.pending.take() else {
             return false;
         };
-        if editor.text.is_empty() && file.is_none() {
+        if editor.text.is_empty() && file.0.is_empty() {
             old.restore(editor, file);
         } else {
             self.retained.push(Retained::new(Uuid::new_v4(), old));
@@ -158,12 +157,12 @@ impl Submissions {
     pub fn drafts(&self) -> impl Iterator<Item = (Uuid, &str)> {
         self.retained.iter().map(|draft| (draft.id, draft.caption()))
     }
-    pub fn restore(&mut self, id: Uuid, editor: &mut Draft, file: &mut Attachment) {
+    pub fn restore(&mut self, id: Uuid, editor: &mut Draft, file: &mut Attachments) {
         let Some(index) = self.retained.iter().position(|d| d.id == id) else {
             return;
         };
         let old = self.retained.remove(index).original;
-        if !editor.text.is_empty() || file.is_some() {
+        if !editor.text.is_empty() || !file.0.is_empty() {
             self.retained
                 .push(Retained::new(Uuid::new_v4(), Original::take(editor, file)));
         }
@@ -214,23 +213,55 @@ fn caption_prefix(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::{Attachment, Upload};
+
+    fn document(upload: Arc<Upload>) -> Attachments {
+        Attachments(vec![Attachment::document(upload)])
+    }
+
+    #[test]
+    fn attachment_only_drafts_swap_without_losing_a_later_selection() {
+        let mut drafts = Submissions::default();
+        let mut editor = Draft::default();
+        let item = |n| {
+            let mut part = Attachment::document(Arc::new(Upload {
+                name: "same.gif".into(), bytes: vec![b'G', b'I', b'F', b'8', b'9', b'a', n],
+            }));
+            part.image = true;
+            part
+        };
+        let mut files = Attachments(vec![item(1), item(2)]);
+        let (_, sent) = drafts.begin(&mut editor, &mut files);
+        files.append(vec![item(3)]).unwrap();
+        assert!(drafts.interrupted(&mut editor, &mut files));
+        assert_eq!(files.0.len(), 1);
+        let id = drafts.drafts().next().unwrap().0;
+        drafts.restore(id, &mut editor, &mut files);
+        assert_eq!(files.0.len(), 2);
+        for (restored, original) in files.0.iter().zip(&sent.0) {
+            assert!(restored.image && Arc::ptr_eq(&restored.upload, &original.upload));
+        }
+        let newer = drafts.drafts().next().unwrap().0;
+        drafts.restore(newer, &mut editor, &mut files);
+        assert_eq!(files.0[0].upload.bytes.last(), Some(&3));
+    }
 
     #[test]
     fn editing_a_queue_row_waits_for_ack_and_keeps_the_current_input_and_attachment() {
         let mut drafts = Submissions::default();
         let mut editor = Draft::default();
-        let mut file = Some(Arc::new(Upload { name: "local.txt".into(), bytes: vec![42] }));
+        let mut file = document(Arc::new(Upload { name: "local.txt".into(), bytes: vec![42] }));
         editor.paste("мой текст".into());
         drafts.begin_edit("✦ новый\nтекст");
         assert_eq!(editor.text, "мой текст");
         drafts.finish_edit(true, &mut editor, &mut file);
-        assert!(file.is_none());
+        assert!(file.0.is_empty());
         assert_eq!(editor.text, "✦ новый\nтекст");
         assert_eq!(editor.selection, editor.text.len()..editor.text.len());
         let (key, label) = drafts.drafts().next().unwrap();
         assert_eq!(label, "мой текст");
         drafts.restore(key, &mut editor, &mut file);
-        assert_eq!(file.unwrap().bytes, [42]);
+        assert_eq!(file.0[0].upload.bytes, [42]);
         assert_eq!(editor.text, "мой текст");
     }
 
@@ -238,7 +269,7 @@ mod tests {
     fn consumed_queue_row_is_not_restored_but_a_lost_ack_is_recoverable_once() {
         let mut drafts = Submissions::default();
         let mut editor = Draft::default();
-        let mut file = None;
+        let mut file = Attachments::default();
         editor.paste("draft".into());
         drafts.begin_edit("already sent");
         drafts.reject_edit();
@@ -281,12 +312,12 @@ mod tests {
         ] {
             let mut drafts = Submissions::default();
             let mut editor = Draft::default();
-            let mut file = Some(Arc::new(Upload {name: "Пример 🪶.txt".repeat(100),bytes:vec![1]}));
+            let mut file = document(Arc::new(Upload {name: "Пример 🪶.txt".repeat(100),bytes:vec![1]}));
             drafts.begin_edit("earlier queue input");
             drafts.finish_edit(false, &mut editor, &mut file);
             let first = drafts.drafts().next().unwrap().0;
             editor.paste(text.clone());
-            let expected = text.trim().lines().next().unwrap_or(&file.as_ref().unwrap().name)
+            let expected = text.trim().lines().next().unwrap_or(&file.0[0].upload.name)
                 .chars().take(200).collect::<String>();
             let ptr = editor.text.as_ptr();
             drafts.restore(first, &mut editor, &mut file);
@@ -305,7 +336,7 @@ mod tests {
     fn immediate_clear_and_ack_never_touch_a_new_identical_draft() {
         let mut sends = Submissions::default();
         let mut editor = Draft::default();
-        let mut file = None;
+        let mut file = Attachments::default();
         editor.paste("текст".into());
         let (text, _) = sends.begin(&mut editor, &mut file);
         assert!(matches!(text, SendText::Owned(_)));
@@ -323,10 +354,10 @@ mod tests {
             name: "файл".into(),
             bytes: vec![1, 2, 3],
         });
-        let mut file = Some(upload.clone());
+        let mut file = document(upload.clone());
         editor.paste("А".into());
         let _ = sends.begin(&mut editor, &mut file);
-        assert!(file.is_none());
+        assert!(file.0.is_empty());
         assert!(sends.interrupted(&mut editor, &mut file));
         assert!(!sends.interrupted(&mut editor, &mut file));
         assert_eq!(editor.text, "А");
@@ -337,7 +368,7 @@ mod tests {
         let id = sends.drafts().next().unwrap().0;
         sends.restore(id, &mut editor, &mut file);
         assert_eq!(editor.text, "А");
-        assert!(Arc::ptr_eq(file.as_ref().unwrap(), &upload));
+        assert!(Arc::ptr_eq(&file.0[0].upload, &upload));
         assert_eq!(sends.drafts().next().unwrap().1, "Б");
     }
 
@@ -355,11 +386,11 @@ mod tests {
             name: "файл".into(),
             bytes: vec![1, 10, 3],
         });
-        let mut file = Some(upload.clone());
+        let mut file = document(upload.clone());
         let (text, worker_file) = sends.begin(&mut editor, &mut file);
         assert_eq!(text.as_ptr(), ptr);
-        assert!(Arc::ptr_eq(worker_file.as_ref().unwrap(), &upload));
-        assert!(editor.text.is_empty() && file.is_none());
+        assert!(Arc::ptr_eq(&worker_file.0[0].upload, &upload));
+        assert!(editor.text.is_empty() && file.0.is_empty());
 
         drop(text); // The completed query is released before recovery.
         assert!(sends.interrupted(&mut editor, &mut file));
@@ -367,7 +398,7 @@ mod tests {
         assert_eq!(editor.text_revision(), revision);
         assert_eq!(editor.selection, 0..2);
         assert_eq!(editor.marked, None);
-        assert!(Arc::ptr_eq(file.as_ref().unwrap(), &upload));
+        assert!(Arc::ptr_eq(&file.0[0].upload, &upload));
         assert!(!sends.interrupted(&mut editor, &mut file));
     }
 
@@ -375,7 +406,7 @@ mod tests {
     fn early_disconnect_keeps_in_flight_text_and_restored_edits_independent() {
         let mut sends = Submissions::default();
         let mut editor = Draft::default();
-        let mut file = None;
+        let mut file = Attachments::default();
         let prefix = format!("Первое {} ", "x".repeat(4096));
         let original = format!("{prefix}🦀");
         editor.paste(original.clone());

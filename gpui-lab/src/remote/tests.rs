@@ -467,6 +467,7 @@ fn desktop_interop() {
     };
     assert!(folders && summaries);
     let id = &chats[0].id;
+    assert!(chats[0].archived);
     let query = |q| client.query(id, &q).unwrap();
     let act = |op| query(Query::Do(op));
     let Reply::Options { settings, picker_supported: true, blocked: false, .. } = query(Query::Options) else {
@@ -525,7 +526,14 @@ fn desktop_interop() {
         name: "test.bin".into(),
         bytes: (0..137123).map(|i| i as u8).collect(),
     };
-    act(Send("Проба".into(), Some(Arc::new(file))));
+    let mut image = Attachment::document(Arc::new(Upload {
+        name: "logo.png".into(),
+        bytes: include_bytes!("../../../branding/icon.png").to_vec(),
+    }));
+    image.image = true;
+    let mut files = Attachments::default();
+    files.append(vec![image, Attachment::document(Arc::new(file))]).unwrap();
+    act(Send(" Проба\n".into(), files.into_body()));
     let mut progress = crate::progress::Progress::default();
     let pending = until(|s| s.requests.len() == 2);
     assert_eq!(progress.observe(&pending).unwrap().phase, crate::progress::Phase::Approval);
@@ -548,6 +556,9 @@ fn desktop_interop() {
     assert_eq!(parts[1].value, 6000.);
     assert_eq!(parts[2].value, 800.);
     assert_eq!(active.live_usage.as_ref().unwrap().output_tokens, Some(80));
+    assert_eq!(active.session_usage.as_ref().unwrap().input_tokens, Some(3200));
+    let cache = active.cache.as_ref().unwrap();
+    assert_eq!((cache.input, cache.hits, cache.unmeasured), (1200, 200, 1));
     // Exercise the same run-specific action as the background notification.
     let status = progress.observe(&active).unwrap();
     assert_eq!(status.phase, crate::progress::Phase::Writing);

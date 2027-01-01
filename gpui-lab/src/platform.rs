@@ -1,6 +1,6 @@
 //! JNI calls are limited to Android-owned capabilities; no raw pointers are
 //! carried between threads. Picker returns are tied to the initiating visit.
-use crate::remote::{Failure, MAX_UPLOAD_BYTES, Result, Upload};
+use crate::remote::{Attachment, Attachments, Failure, MAX_UPLOAD_BYTES, Result, Upload};
 use jni::{
     Env, EnvUnowned, JavaVM,
     errors::ThrowRuntimeExAndDefault,
@@ -18,12 +18,13 @@ pub struct Platform {
 }
 
 pub enum Pick {
-    File(Upload),
+    Files(Vec<Attachment>),
     Code(Zeroizing<String>),
     Cancel,
     Error(Failure),
 }
-const PICK_FILE: i32 = 51;
+pub const PICK_FILE: i32 = 51;
+pub const PICK_IMAGES: i32 = 54;
 const FILE_CHUNK: usize = 32 * 1024;
 
 struct Pending {
@@ -32,6 +33,7 @@ struct Pending {
     tx: async_channel::Sender<Pick>,
     bytes: Vec<u8>,
     deferred_size_hint: usize,
+    images: Attachments,
 }
 impl Pending {
     fn matches(&self, kind: i32, token: i64) -> bool {
@@ -85,6 +87,18 @@ fn with_fixed_picker_scratch<const N: usize, T>(
 
 // Java owns the opt-in (including the notification action). Only the latest
 // value matters when GPUI resumes; this receiver belongs to the root chat.
+static NIGHT: LazyLock<(async_channel::Sender<bool>, async_channel::Receiver<bool>)> =
+    LazyLock::new(|| async_channel::bounded(1));
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_proteus_gpuilab_LabActivity_nightChanged(
+    _: EnvUnowned, _: JClass, dark: bool,
+) {
+    let _ = NIGHT.0.force_send(dark);
+}
+
+pub fn night_changes() -> async_channel::Receiver<bool> { NIGHT.1.clone() }
+
 static BACKGROUND: LazyLock<(async_channel::Sender<bool>, async_channel::Receiver<bool>)> =
     LazyLock::new(|| async_channel::bounded(1));
 
@@ -253,10 +267,32 @@ impl Platform {
             Ok(())
         });
     }
+    pub fn dark_mode(&self) -> bool {
+        self.access(|env, activity| {
+            Ok(env.call_method(activity, jni_str!("darkMode"), jni_sig!("()Z"), &[])?.z()?)
+        }).unwrap_or(true)
+    }
     pub fn bar_icons(&self, light_background: bool) {
         let _ = self.access(|env, activity| {
             env.call_method(activity, jni_str!("barIcons"), jni_sig!("(Z)V"),
                 &[JValue::Bool(light_background)])?;
+            Ok(())
+        });
+    }
+    pub fn open_web_link(&self, raw: &str) {
+        let Some(url) = crate::markup::web_url(raw) else { return };
+        let _ = self.access(|env, activity| {
+            // The GPUI thread is native: resolve the adapter via the app loader.
+            let loader = env.call_method(activity, jni_str!("getClassLoader"),
+                jni_sig!("()Ljava/lang/ClassLoader;"), &[])?.l()?;
+            let name = env.new_string("dev.proteus.gpuilab.Platform")?;
+            let class = env.call_method(&loader, jni_str!("loadClass"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"), &[JValue::Object(&name)])?.l()?;
+            let class = env.cast_local::<JClass>(class)?;
+            let address = env.new_string(url.as_str())?;
+            env.call_static_method(&class, jni_str!("openWebLink"),
+                jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+                &[JValue::Object(activity), JValue::Object(&address)])?;
             Ok(())
         });
     }
@@ -295,6 +331,7 @@ impl Platform {
             tx,
             bytes: Vec::new(),
             deferred_size_hint: 0,
+            images: Attachments::default(),
         });
         drop(previous);
         if let Err(error) = self.access(|env, activity| {
@@ -336,7 +373,7 @@ pub extern "system" fn Java_dev_proteus_gpuilab_Platform_picked<'a>(
                 "large" => Pick::Error(Failure::TooLarge),
                 _ => Pick::Error(Failure::Rejected),
             }
-        } else if kind == PICK_FILE {
+        } else if matches!(kind, PICK_FILE | PICK_IMAGES) {
             // Files are committed only after the streamed read reaches EOF.
             Pick::Error(Failure::Rejected)
         } else if let Ok(bytes) = env.convert_byte_array(&data) {
@@ -405,10 +442,42 @@ pub extern "system" fn Java_dev_proteus_gpuilab_Platform_filePicked<'a>(
     raw.with_env(|env| -> jni::errors::Result<()> {
         let name = name.try_to_string(env)?;
         bytes.shrink_to_fit();
-        let _ = tx.try_send(Pick::File(Upload { name, bytes }));
+        let file = Attachment::document(Arc::new(Upload { name, bytes }));
+        let _ = tx.try_send(Pick::Files(vec![file]));
         Ok(())
     })
     .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+// Stage the whole selection under its original request token. Cancellation,
+// a bad later URI or a superseding visit must not commit a partial selection.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_proteus_gpuilab_Platform_imagePicked<'a>(
+    mut raw: EnvUnowned<'a>, _: JClass<'a>, token: i64, name: JString<'a>,
+    data: JByteArray<'a>, preview: JByteArray<'a>, last: bool,
+) -> bool {
+    raw.with_env(|env| -> jni::errors::Result<bool> {
+        let part = Attachment {
+            upload: Arc::new(Upload { name: name.try_to_string(env)?, bytes: env.convert_byte_array(&data)? }),
+            image: true,
+            preview: Some(Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png, env.convert_byte_array(&preview)?,
+            ))),
+        };
+        let mut slot = PICK.lock().unwrap();
+        let Some(pending) = slot.as_mut().filter(|p| p.matches(PICK_IMAGES, token)) else {
+            return Ok(false);
+        };
+        let result = match pending.images.append(vec![part]) {
+            Err(error) => Pick::Error(error),
+            Ok(()) if !last => return Ok(true),
+            Ok(()) => Pick::Files(std::mem::take(&mut pending.images.0)),
+        };
+        let _ = pending.tx.try_send(result);
+        slot.take();
+        Ok(false)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 // Updated on the Android UI thread, consumed by GPUI's single activity.

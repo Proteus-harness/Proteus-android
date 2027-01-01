@@ -225,7 +225,7 @@ pub enum Reply {
         before: Option<usize>,
         page: ChildPage,
     },
-    State(State),
+    State(Box<State>),
     Ping,
     Error {
         code: String,
@@ -295,7 +295,7 @@ fn parse_watch(bytes: &[u8], legacy: &mut bool) -> Result<Reply> {
     // not one on every streamed snapshot after the schema has changed.
     if !*legacy && (32..=MAX_DIRECT_WATCH_FRAME).contains(&bytes.len()) {
         if let Ok(watch_state::WatchState(state)) = serde_json::from_slice(bytes) {
-            return validate_reply(Reply::State(state));
+            return validate_reply(Reply::State(Box::new(state)));
         }
         let frame = parse(bytes)?;
         if matches!(frame, Reply::State(_)) {
@@ -333,6 +333,8 @@ fn validate_reply(frame: Reply) -> Result<Reply> {
                 || s.queue_controls.len() > s.messages.len()
                 || s.live_usage.as_ref().and_then(|u| u.tps)
                     .is_some_and(|n| !n.is_finite() || n < 0.)
+                || s.cache.as_ref().is_some_and(|c| c.hits > c.input
+                    || [c.mean, c.last, c.recent].iter().flatten().any(|r| !(0.0..=1.0).contains(r)))
                 || s.older.is_some_and(|c| !crate::history::row_cursor(c))
                 || !crate::history::valid_prefixes(&s.messages, s.older) =>
         {
@@ -367,14 +369,124 @@ pub struct Upload {
     pub name: String,
     pub bytes: Vec<u8>,
 }
-// Let the composer reject an impossible send without disturbing its draft.
-pub(crate) fn validate_send_size(text: &str, file: Option<&Upload>) -> Result<()> {
-    if text.len() > MAX_TEXT
-        || file.is_some_and(|f| f.bytes.is_empty() || f.bytes.len() > MAX_UPLOAD_BYTES)
+pub(crate) const MAX_ATTACHMENTS: usize = 4;
+
+#[derive(Clone)]
+pub(crate) struct Attachment {
+    pub upload: Arc<Upload>,
+    pub image: bool,
+    #[cfg(target_os = "android")]
+    pub preview: Option<Arc<gpui::Image>>,
+}
+
+impl Attachment {
+    pub fn document(upload: Arc<Upload>) -> Self {
+        Self {
+            upload, image: false,
+            #[cfg(target_os = "android")]
+            preview: None,
+        }
+    }
+}
+
+// Mirror Desktop's remote/upload.rs and Core's image_mime_type. Never infer
+// intent from the extension: a JPEG chosen as a project file stays a file.
+fn validate_part(file: &Upload, image: bool) -> Result<()> {
+    let name = file.name.as_str();
+    if name.trim().is_empty() || name.len() > 200 || matches!(name, "." | "..")
+        || name.chars().any(|c| c.is_control()
+            || matches!(c, '/' | '\\' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
     {
+        return Err(Failure::Rejected);
+    }
+    let data = &file.bytes;
+    if data.is_empty() || data.len() > MAX_UPLOAD_BYTES {
         return Err(Failure::TooLarge);
     }
+    if image && !(data.starts_with(b"\x89PNG\r\n\x1a\n") || data.starts_with(b"\xff\xd8\xff")
+        || data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")
+        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP")))
+    {
+        return Err(Failure::Unsupported);
+    }
     Ok(())
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Attachments(pub Vec<Attachment>);
+
+impl Attachments {
+    pub fn append(&mut self, incoming: Vec<Attachment>) -> Result<()> {
+        if incoming.is_empty() { return Err(Failure::Rejected); }
+        // Validate the entire picker transaction before modifying the draft.
+        self.validate_with(&incoming)?;
+        self.0.extend(incoming);
+        Ok(())
+    }
+
+    fn validate_with(&self, incoming: &[Attachment]) -> Result<usize> {
+        if self.0.len() + incoming.len() > MAX_ATTACHMENTS { return Err(Failure::TooLarge); }
+        let mut size = 0;
+        for part in self.0.iter().chain(incoming) {
+            validate_part(&part.upload, part.image)?;
+            size += part.upload.bytes.len();
+            if size > MAX_UPLOAD_BYTES { return Err(Failure::TooLarge); }
+        }
+        Ok(size)
+    }
+
+    pub fn into_body(self) -> Option<Arc<dyn UploadBody>> {
+        match self.0.as_slice() {
+            [] => None,
+            [part] if !part.image => Some(part.upload.clone()),
+            _ => Some(Arc::new(Batch { parts: self, joined: Default::default() })),
+        }
+    }
+}
+
+// The transport takes one contiguous slice. Reuse a single upload directly;
+// concatenate only multi-part bodies, on the RPC worker, in header order.
+pub(crate) trait UploadBody: Send + Sync {
+    fn prepare(&self) -> Result<(Vec<FileHeader<'_>>, &[u8])>;
+}
+
+impl UploadBody for Upload {
+    fn prepare(&self) -> Result<(Vec<FileHeader<'_>>, &[u8])> {
+        validate_part(self, false)?;
+        Ok((vec![FileHeader { name: &self.name, size: self.bytes.len(), kind: "file" }], &self.bytes))
+    }
+}
+
+struct Batch {
+    parts: Attachments,
+    joined: std::sync::OnceLock<Vec<u8>>,
+}
+
+impl UploadBody for Batch {
+    fn prepare(&self) -> Result<(Vec<FileHeader<'_>>, &[u8])> {
+        let size = self.parts.validate_with(&[])?;
+        let parts = &self.parts.0;
+        let headers = parts.iter().map(|part| FileHeader {
+            name: &part.upload.name,
+            size: part.upload.bytes.len(),
+            kind: if part.image { "image" } else { "file" },
+        }).collect();
+        let bytes = if let [only] = parts.as_slice() {
+            &only.upload.bytes
+        } else {
+            self.joined.get_or_init(|| {
+                let mut bytes = Vec::with_capacity(size);
+                for part in parts { bytes.extend_from_slice(&part.upload.bytes); }
+                bytes
+            })
+        };
+        Ok((headers, bytes))
+    }
+}
+
+pub(crate) fn validate_send_size(text: &str, files: &Attachments) -> Result<()> {
+    if text.trim().len() > MAX_TEXT { return Err(Failure::TooLarge); }
+    files.validate_with(&[]).map(|_| ())
 }
 
 /// Ordinary small sends own their text; large drafts can share it with
@@ -414,7 +526,7 @@ impl std::ops::Deref for SendText {
 }
 
 pub enum Action {
-    Send(SendText, Option<Arc<Upload>>),
+    Send(SendText, Option<Arc<dyn UploadBody>>),
     Cancel(String),
     Queue(Uuid, crate::wire::QueueOp),
     Approve(String, bool),
@@ -511,7 +623,7 @@ enum QueryHeader<'a> {
         chat: &'a str,
         id: Uuid,
         text: &'a str,
-        files: [FileHeader<'a>; 1],
+        files: Vec<FileHeader<'a>>,
     },
     Answer {
         chat: &'a str,
@@ -522,7 +634,7 @@ enum QueryHeader<'a> {
 }
 
 #[derive(Serialize)]
-struct FileHeader<'a> {
+pub(crate) struct FileHeader<'a> {
     name: &'a str,
     size: usize,
     kind: &'static str,
@@ -553,23 +665,16 @@ impl Query {
         use Action::*;
         let data = match self {
             Self::Do(Send(text, file)) => {
-                validate_send_size(text, file.as_deref())?;
+                let text = text.trim();
+                if text.len() > MAX_TEXT { return Err(Failure::TooLarge); }
                 if let Some(file) = file {
+                    let (files, payload) = file.prepare()?;
                     return encode_header(
-                        &QueryHeader::SendFiles {
-                            chat,
-                            id: Uuid::new_v4(),
-                            text,
-                            files: [FileHeader {
-                                name: &file.name,
-                                size: file.bytes.len(),
-                                kind: "file",
-                            }],
-                        },
-                        &file.bytes,
+                        &QueryHeader::SendFiles { chat, id: Uuid::new_v4(), text, files },
+                        payload,
                     );
                 }
-                if text.trim().is_empty() {
+                if text.is_empty() {
                     return Err(Failure::Rejected);
                 }
                 QueryHeader::Send {
@@ -911,6 +1016,8 @@ fn decode_catalog_rows<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Vec<Chat>, D::Error> {
     #[derive(Deserialize)]
     struct CatalogChat {
+        #[serde(default)]
+        archived: bool,
         id: String,
         title: String,
         workspace: String,
@@ -926,6 +1033,7 @@ fn decode_catalog_rows<'de, D: serde::Deserializer<'de>>(
 
     let mut rows = decode_projected_rows::<D, CatalogChat, Chat, _, 0, { usize::MAX }>(
         de, |c| Chat {
+            archived: c.archived,
             id: c.id,
             title: c.title,
             workspace: c.workspace,
@@ -1673,7 +1781,7 @@ impl Frames {
             }
             match reply {
                 Reply::Ping => {}
-                Reply::State(s) if s.chat == chat => send(s)?,
+                Reply::State(s) if s.chat == chat => send(*s)?,
                 _ => return Err(Failure::Protocol),
             }
         }
@@ -1751,3 +1859,67 @@ fn watch_handles_a_split_line_and_multiple_terminators_in_one_chunk() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    fn photo(bytes: &[u8]) -> Attachment {
+        let mut item = Attachment::document(Arc::new(Upload {
+            name: "фото.png".into(), bytes: bytes.to_vec(),
+        }));
+        item.image = true;
+        item
+    }
+
+    #[test]
+    fn send_files_preserves_order_duplicates_binary_boundaries_and_explicit_intent() {
+        let data = b"\x89PNG\r\n\x1a\n\x00\xff";
+        let mut doc = photo(data);
+        doc.image = false;
+        let mut files = Attachments::default();
+        files.append(vec![photo(data), doc]).unwrap();
+        files.append(vec![photo(b"GIF89a\n"), photo(data)]).unwrap();
+        let query = Query::Do(Action::Send(" \n".into(), files.into_body()));
+        let request = query.encode("chat").unwrap();
+        let header: serde_json::Value = serde_json::from_slice(request.header.strip_suffix(b"\n").unwrap()).unwrap();
+        assert_eq!(header["op"], "send_files");
+        assert_eq!(header["text"], "");
+        let mut tail = request.payload;
+        for (i, (kind, bytes)) in [("image", data.as_slice()), ("file", data.as_slice()),
+            ("image", b"GIF89a\n".as_slice()), ("image", data.as_slice())].into_iter().enumerate()
+        {
+            let entry = &header["files"][i];
+            assert_eq!(entry["kind"], kind);
+            assert_eq!(entry["name"], "фото.png");
+            assert_eq!(entry["size"], bytes.len());
+            tail = tail.strip_prefix(bytes).unwrap();
+        }
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn failed_selections_are_atomic_and_limits_are_inclusive() {
+        let mut files = Attachments::default();
+        files.append(vec![photo(b"GIF87a")]).unwrap();
+        let first = files.0[0].upload.clone();
+        for invalid in [b"".as_slice(), b"not actually a png"] {
+            assert!(files.append(vec![photo(b"GIF89a"), photo(invalid)]).is_err());
+        }
+        for bad in ["..", " ", "a/b", "a\\b", "\u{202e}txt", "\u{2066}photo"] {
+            let mut file = photo(b"GIF89a");
+            Arc::get_mut(&mut file.upload).unwrap().name = bad.into();
+            assert!(files.append(vec![file]).is_err());
+        }
+        assert_eq!(files.append(vec![photo(b"GIF89a"); 4]), Err(Failure::TooLarge));
+        assert_eq!(files.0.len(), 1);
+        assert!(Arc::ptr_eq(&first, &files.0[0].upload));
+        let mut big = photo(b"\xff\xd8\xff");
+        Arc::get_mut(&mut big.upload).unwrap().bytes.resize(MAX_UPLOAD_BYTES - first.bytes.len(), 0);
+        files.append(vec![big]).unwrap();
+        assert_eq!(files.append(vec![photo(b"GIF89a")]), Err(Failure::TooLarge));
+        assert_eq!(files.0.len(), 2);
+        let q = Query::Do(Action::Send("".into(), files.into_body()));
+        assert_eq!(q.encode("chat").unwrap().payload.len(), MAX_UPLOAD_BYTES);
+    }
+}

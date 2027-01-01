@@ -47,7 +47,7 @@ impl Chat {
         MIRROR.with_borrow_mut(|last| {
             if last.as_ref() == Some(&state) { return; }
             state.token = last.as_ref().map_or(1, |m| m.token + 1);
-            let picker = state.target == InputTarget::Search && self.panel == Some(Panel::ModelList);
+            let picker = state.target == InputTarget::Search;
             if crate::host::sync_editor(state.token, self.input(), picker) {
                 self.input().ime_token.set(state.token);
                 *last = Some(state);
@@ -60,12 +60,35 @@ impl Chat {
         if !MIRROR.with_borrow(|last| last.as_ref() == Some(&old)) {
             return;
         }
+        if let Some(packet) = event.strip_prefix("hardware:") {
+            if old.target == InputTarget::Chat && old.token != 0 && self.panel.is_none()
+                && old.marked.is_none() && self.focus.is_focused(w)
+                && let Some((token, key @ ("enter" | "ctrl-enter"))) = packet.split_once(':')
+                && token.parse() == Ok(old.token)
+            {
+                if self.look.ctrl_enter == (key == "ctrl-enter") {
+                    self.send(old.visit, w, cx);
+                } else {
+                    self.editor.edit(None, "\n", false, None);
+                    self.changed(w, cx);
+                }
+            } else if old.target == InputTarget::Request && old.token != 0 && old.marked.is_none()
+                && packet.split_once(':').is_some_and(|(token, _)| token.parse() == Ok(old.token)) {
+                self.request_draft.edit(None, "\n", false, None);
+                self.changed(w, cx);
+            }
+            return;
+        }
         if let Some(packet) = event.strip_prefix("picker:") {
             if old.target == InputTarget::Search && old.token != 0
                 && let Some((token, key)) = packet.split_once(':')
                 && token.parse() == Ok(old.token)
             {
-                self.model_keys(key, w, cx);
+                if self.panel == Some(Panel::Sessions) && key == "enter" {
+                    self.first_search_hit(w, cx);
+                } else {
+                    self.model_keys(key, w, cx);
+                }
             }
             return;
         }
@@ -103,7 +126,12 @@ fn chat_field<T: Styled>(field: T, font: f32) -> T {
 }
 
 const CHAT_HINT: &str = "Сообщение для Proteus";
-const DRAFT_HEIGHT: f32 = 90.;
+// Match Desktop's 12 full lines when space permits. On a short display,
+// reserve the header, dock and controls above the actual keyboard edge.
+fn draft_height(font: f32, available: f32) -> f32 {
+    let line = (font * 1.25).max(20.);
+    line * (available / line).floor().clamp(1., 12.)
+}
 
 fn has_send_text(text: &str) -> bool {
     // A non-whitespace scalar at either edge is enough. Do not walk
@@ -304,16 +332,26 @@ impl Chat {
         &self.field_scroll[self.input_target() as usize]
     }
 
-    fn can_send(&self) -> bool {
+    fn chat_draft_height(&self, w: &Window) -> f32 {
+        let safe = safe_area(w);
+        let bottom = safe.bottom.max(px(gpui_mobile::keyboard_height() / w.scale_factor()));
+        let mut room = f32::from(w.viewport_size().height - safe.top - bottom) - 200.;
+        if !self.attachment.0.is_empty() { room -= 52.; }
+        if self.submissions.has_retained() { room -= 100.; }
+        if self.unconfirmed || !self.thread.tail.requests.is_empty() { room -= 48.; }
+        draft_height(self.chat_size(), room)
+    }
+
+    pub(super) fn can_send(&self) -> bool {
         self.ready
             && !self.model_blocked()
             && self.thread.tail.requests.is_empty()
             && !self.pending
             && !self.unconfirmed
             && !self.picking
-            && (self.attachment.is_some() || has_send_text(&self.editor.text))
+            && (!self.attachment.0.is_empty() || has_send_text(&self.editor.text))
     }
-    fn send(&mut self, visit: u64, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn send(&mut self, visit: u64, w: &mut Window, cx: &mut Context<Self>) {
         if self.visit != visit {
             return;
         }
@@ -328,21 +366,19 @@ impl Chat {
         if !self.can_send() {
             return;
         }
-        if let Err(error) = validate_send_size(&self.editor.text, self.attachment.as_deref()) {
+        if let Err(error) = validate_send_size(&self.editor.text, &self.attachment) {
             self.show_action(error.label(), cx);
             return;
         }
         self.submit_editor(w, cx);
     }
     fn discard_attachment(&mut self, visit: u64, rendered: &Weak<Upload>, cx: &mut Context<Self>) {
-        if self.visit == visit
-            && !self.pending
-            && self
-                .attachment
-                .as_ref()
-                .is_some_and(|file| std::ptr::eq(rendered.as_ptr(), Arc::as_ptr(file)))
+        if self.visit == visit && !self.pending && !self.picking
+            && let Some(index) = self.attachment.0.iter().position(|part| {
+                std::ptr::eq(rendered.as_ptr(), Arc::as_ptr(&part.upload))
+            })
         {
-            self.attachment = None;
+            self.attachment.0.remove(index);
             cx.notify();
         }
     }
@@ -410,7 +446,7 @@ impl Chat {
         let label = match target {
             InputTarget::Chat => CHAT_HINT,
             InputTarget::Request => "Свой ответ",
-            InputTarget::Search if self.panel == Some(Panel::Sessions) => "Чат или проект",
+            InputTarget::Search if self.panel == Some(Panel::Sessions) => "Поиск по сессиям",
             InputTarget::Search => "Model",
         };
         let mut styled = StyledText::new(draft_display(&input.text, label));
@@ -488,7 +524,11 @@ impl Chat {
                             .id(("draft-scroll", target as usize))
                             .track_scroll(self.active_field_scroll())
                             .overflow_y_scroll()
-                            .max_h(px(if search { 20. } else { DRAFT_HEIGHT }))
+                            .max_h(px(match target {
+                                InputTarget::Chat => self.chat_draft_height(w),
+                                InputTarget::Search => 20.,
+                                InputTarget::Request => 90.,
+                            }))
                             .child(editor),
                     )
                     .when(target == InputTarget::Chat, |frame| {
@@ -510,7 +550,17 @@ impl Chat {
                     .input()
                     .text
                     .floor_char_boundary(index.min(this.input().text.len()));
-                this.input_mut().selection = caret..caret;
+                let text = &this.input().text;
+                let selection = match event.click_count() {
+                    2 if !text.is_empty() => crate::draft::words(text, caret, caret),
+                    3.. => {
+                        let start = text[..caret].rfind('\n').map_or(0, |i| i + 1);
+                        let end = text[caret..].find('\n').map_or(text.len(), |i| caret + i);
+                        start..end
+                    }
+                    _ => caret..caret,
+                };
+                this.input_mut().selection = selection;
                 this.input_mut().reversed = false;
                 this.input_mut().marked = None;
                 this.selected = None;
@@ -552,16 +602,16 @@ impl Chat {
                         return;
                     }
                     "enter" if this.show_search => {
-                        // Search is single-line. Keep the filter and retire its
-                        // composition before hiding the keyboard.
-                        this.search.marked = None;
-                        this.editor_epoch = this.editor_epoch.wrapping_add(1);
-                        this.root.focus(w, cx);
-                        cx.notify();
+                        if this.panel == Some(Panel::Sessions) {
+                            this.first_search_hit(w, cx);
+                        } else {
+                            this.model_keys("enter", w, cx);
+                        }
                         cx.stop_propagation();
                         return;
                     }
-                    "enter" if !key.modifiers.shift && this.panel != Some(Panel::Request) => {
+                    "enter" if !key.modifiers.shift && !key.modifiers.alt && !key.modifiers.platform
+                        && key.modifiers.control == this.look.ctrl_enter && target == InputTarget::Chat => {
                         this.send(visit, w, cx);
                         cx.stop_propagation();
                         return;
@@ -685,19 +735,19 @@ impl Chat {
         };
         let t = theme();
         let attach = slot().ml(-reach).child(
-            hit("attach", "Вложения и буфер обмена").ml(-extra).pl(extra)
-                .child(face("plus", t.ink, (!self.demo).then_some(t.attach_pressed)))
-                .when(!self.demo, |d| {
+            hit("attach", if self.picking { "Загружаю вложения" } else { "Вложения и буфер обмена" })
+                .ml(-extra).pl(extra)
+                .child(face(if self.picking { "loader-circle" } else { "plus" }, t.ink,
+                    (!self.demo && !self.picking).then_some(t.attach_pressed)))
+                .when(!self.demo && !self.picking, |d| {
                     d.on_click(cx.listener(move |chat, _, w, cx| {
-                        if chat.visit == visit {
+                        if chat.visit == visit && !chat.picking {
                             chat.open(Panel::Attach, w, cx);
                         }
                     }))
                 }),
         );
-        // Preserve an explicit Queue action for touch keyboards. Stop and
-        // Queue stay together on wrap, with separate, non-overlapping hits.
-        let show_send = !busy || ready;
+        // One right-hand slot. Touch keyboards can still queue via the + sheet.
         let actions = row().flex_none().mr(-reach)
             .when_some(self.thread.tail.run_id.clone(), |el, run| {
                 let stop = hit("stop", "Остановить")
@@ -708,20 +758,16 @@ impl Chat {
                             chat.query(Query::Do(Action::Cancel(run.clone())), w, cx);
                         }
                     }));
-                if show_send {
-                    el.child(slot().w(px(bar.hit_width)).child(stop))
-                } else {
-                    el.child(slot().child(stop.mr(-extra).pr(extra)))
-                }
+                el.child(slot().child(stop.mr(-extra).pr(extra)))
             })
-            .when(show_send, |el| {
+            .when(!busy, |el| {
                 let (fill, ink) = if ready {
                     (t.send, t.send_ink)
                 } else {
                     (t.send_disabled, t.send_disabled_ink)
                 };
                 el.child(slot().child(
-                    hit("send", if busy { "В очередь" } else { "Отправить" })
+                    hit("send", "Отправить")
                         .mr(-extra).pr(extra)
                         .child(face("arrow-up", ink, ready.then_some(t.send_pressed)).bg(rgb(fill)))
                         .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx))),
@@ -751,22 +797,28 @@ impl Chat {
                             }))
                     })))
             })
-            .when_some(self.attachment.as_ref(), |d, file| {
-                // The old button must not remove a replacement with the same
-                // name, or keep the previous upload's bytes alive.
-                let rendered = Arc::downgrade(file);
-                d.child(
-                    row().min_w_0().gap_2().pl_2()
-                        .child(icon("file", metrics::ACTION_ICON, t.quiet))
-                        .child(small().flex_1().min_w_0().truncate().child(file.name.clone()))
-                        .child(
-                            self.icon_target("discard-file", "Убрать файл", "x", t.dim)
+            .when(!self.attachment.0.is_empty(), |d| {
+                d.child(row().id("attachments").min_w_0().gap_1().px_1().overflow_x_scroll()
+                    .children(self.attachment.0.iter().enumerate().map(|(i, part)| {
+                        // Weak identity also distinguishes two picks of the same photo.
+                        let rendered = Arc::downgrade(&part.upload);
+                        let name = part.upload.name.clone();
+                        let image = part.image;
+                        row().flex_none().gap_1().rounded(self.control_radius()).bg(rgb(t.surface))
+                            .map(|row| if let Some(preview) = &part.preview {
+                                row.child(img(preview.clone()).size(px(42.)).object_fit(ObjectFit::Contain)
+                                    .rounded(self.control_radius()).aria_label(name))
+                            } else {
+                                row.pl_2().child(icon("file", metrics::ACTION_ICON, t.quiet))
+                                    .child(small().max_w(px(140.)).truncate().child(name))
+                            })
+                            .child(self.icon_target(("discard-file", i),
+                                if image { "Убрать изображение" } else { "Убрать файл" }, "x", t.dim)
                                 .min_h(px(bar.hit_height)).min_w(px(bar.hit_width))
                                 .on_click(cx.listener(move |chat, _, _, cx| {
                                     chat.discard_attachment(visit, &rendered, cx);
-                                })),
-                        ),
-                )
+                                })))
+                    })))
             })
             .map(|body| {
                 if self.demo || self.panel == Some(Panel::Request) || self.show_search {
@@ -780,7 +832,7 @@ impl Chat {
                             })
                             .child(div().id("passive-draft")
                                 .track_scroll(&self.field_scroll[InputTarget::Chat as usize])
-                                .overflow_y_scroll().max_h(px(DRAFT_HEIGHT))
+                                .overflow_y_scroll().max_h(px(self.chat_draft_height(w)))
                                 .child(StyledText::new(draft_display(text, CHAT_HINT)))),
                     )
                 } else {
@@ -884,6 +936,14 @@ impl EntityInputHandler for Chat {
 #[cfg(test)]
 mod draft_display_tests {
     use super::*;
+
+    #[test]
+    fn visible_lines_scale_with_font_and_keyboard_room() {
+        assert_eq!(draft_height(16., 500.), 240.);
+        assert_eq!(draft_height(20., 500.), 300.);
+        assert_eq!(draft_height(16., 119.), 100.);
+        assert_eq!(draft_height(16., -10.), 20.);
+    }
 
     #[test]
     fn send_text_matches_unicode_blankness_at_either_edge() {

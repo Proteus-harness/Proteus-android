@@ -35,6 +35,27 @@ impl Pan {
     }
 }
 
+/// Keep only the remainder of the frame that actually hit the boundary.
+/// The history query may have started several gestures *before* this frame.
+pub(crate) struct HeldPan {
+    cursor: crate::wire::HistoryCursor,
+    revision: u64,
+    since: std::time::Instant,
+    rest: Pan,
+}
+
+impl HeldPan {
+    pub(crate) fn new(cursor: crate::wire::HistoryCursor, revision: u64, rest: Pan) -> Self {
+        Self { cursor, revision, since: std::time::Instant::now(), rest }
+    }
+
+    pub(crate) fn resume(self, cursor: crate::wire::HistoryCursor, revision: u64) -> Option<Pan> {
+        (cursor == self.cursor && revision == self.revision
+            && self.since.elapsed() < std::time::Duration::from_millis(100))
+            .then_some(self.rest)
+    }
+}
+
 /// Give a moving reader some lead time without growing passive archive reads.
 /// A single fragmented reply can be much taller than a screen.
 pub(crate) fn near_history(row: usize, offset: f32, viewport: f32, older: bool) -> bool {
@@ -78,6 +99,25 @@ mod tests {
         pan.push(1.5);
         assert_eq!(pan.step(), 1.5);
         assert_eq!(pan.step(), 0.);
+    }
+
+    #[test]
+    fn pending_pan_belongs_to_the_frame_at_the_edge_not_the_prefetch() {
+        let cursor = crate::wire::HistoryCursor {
+            watch: uuid::Uuid::nil(), epoch: uuid::Uuid::nil(), before: 20, text_end: None,
+        };
+        let hold = || {
+            let mut pan = Pan::default();
+            pan.push(OVERDRAW + 7.);
+            assert_eq!(pan.step(), OVERDRAW);
+            HeldPan::new(cursor, 44, pan)
+        };
+        assert_eq!(hold().resume(cursor, 44).unwrap().step(), 7.);
+        assert!(hold().resume(cursor, 45).is_none());
+        assert!(hold().resume(crate::wire::HistoryCursor { before: 10, ..cursor }, 44).is_none());
+        let mut delayed = hold();
+        delayed.since -= std::time::Duration::from_millis(101);
+        assert!(delayed.resume(cursor, 44).is_none());
     }
 
     #[test]

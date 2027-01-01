@@ -1,5 +1,6 @@
 package dev.gpui.mobile;
 
+import android.icu.text.BreakIterator;
 import android.text.Editable;
 import android.text.Selection;
 import android.text.TextWatcher;
@@ -162,6 +163,19 @@ final class ImeInput extends EditText {
     @Override public boolean onKeyDown(int code, KeyEvent event) {
         if (!active || token == 0) return false;
         if (event.hasNoModifiers() && pickerKey(code)) return true;
+        // Only physical keyboards opt into the desktop shortcut. Never
+        // submit a composing region or a soft-keyboard newline as a message.
+        if (!picker && depth == 0 && markStart >= markEnd && !event.isCanceled()
+                && (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER)
+                && (event.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) == 0
+                && event.getDevice() != null && !event.getDevice().isVirtual()
+                && (event.hasNoModifiers() || event.hasModifiers(KeyEvent.META_CTRL_ON))) {
+            if (event.getRepeatCount() == 0) {
+                String action = event.isCtrlPressed() ? "ctrl-enter" : "enter";
+                GpuiInputActivity.nativeIme(session, 1, "\001hardware:" + token + ":" + action, 0, 0);
+            }
+            return true;
+        }
         depth++;
         try { return super.onKeyDown(code, event); }
         finally { endEdit(); }
@@ -311,6 +325,14 @@ final class ImeInput extends EditText {
             depth++;
             try { return super.deleteSurroundingTextInCodePoints(before, after); } finally { endEdit(); }
         }
+        // Key events target graphemes, unlike explicit surrounding-text edits
+        // whose UTF-16 or code-point lengths belong to the keyboard protocol.
+        private BreakIterator graphemes() {
+            BreakIterator breaks = BreakIterator.getCharacterInstance(java.util.Locale.ROOT);
+            breaks.setText(getText().toString());
+            return breaks;
+        }
+
         @Override public boolean sendKeyEvent(KeyEvent event) {
             if (!live()) return false;
             int key = event.getKeyCode();
@@ -325,9 +347,13 @@ final class ImeInput extends EditText {
                 int a = getSelectionStart(), b = getSelectionEnd();
                 boolean right = key == KeyEvent.KEYCODE_DPAD_RIGHT;
                 boolean extend = shift || event.isShiftPressed();
-                if (!extend && a != b) b = right ? Math.max(a, b) : Math.min(a, b);
-                else if (right ? b < getText().length() : b > 0) {
-                    b = Character.offsetByCodePoints(getText(), b, right ? 1 : -1);
+                if (a < 0 || b < 0) return false;
+                BreakIterator breaks = graphemes();
+                boolean collapse = !extend && a != b;
+                if (collapse) b = right ? Math.max(a, b) : Math.min(a, b);
+                if (!collapse || !breaks.isBoundary(b)) {
+                    int next = right ? breaks.following(b) : breaks.preceding(b);
+                    if (next != BreakIterator.DONE) b = next;
                 }
                 return setSelection(extend ? a : b, b);
             }
@@ -336,9 +362,19 @@ final class ImeInput extends EditText {
                 depth++;
                 try {
                     finishComposingText();
-                    if (getSelectionStart() != getSelectionEnd()) return commitText("", 1);
-                    boolean back = key == KeyEvent.KEYCODE_DEL;
-                    return deleteSurroundingTextInCodePoints(back ? 1 : 0, back ? 0 : 1);
+                    int left = Math.min(getSelectionStart(), getSelectionEnd());
+                    int right = Math.max(getSelectionStart(), getSelectionEnd());
+                    if (left < 0) return false;
+                    BreakIterator breaks = graphemes();
+                    boolean caret = left == right;
+                    if (!breaks.isBoundary(left) || (caret && key == KeyEvent.KEYCODE_DEL)) {
+                        left = breaks.preceding(left);
+                    }
+                    if (!breaks.isBoundary(right) || (caret && key == KeyEvent.KEYCODE_FORWARD_DEL)) {
+                        right = breaks.following(right);
+                    }
+                    if (left == BreakIterator.DONE || right == BreakIterator.DONE) return true;
+                    return setSelection(left, right) && commitText("", 1);
                 } finally { endEdit(); }
             }
             if (key == KeyEvent.KEYCODE_ENTER) return !down || commitText("\n", 1);

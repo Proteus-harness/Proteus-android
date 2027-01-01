@@ -176,7 +176,7 @@ impl Chat {
         }
         let mut body = col().w_full().min_w_0().gap_1p5();
         if let Some(field) = menu.model {
-            let name = self.thread.model_menu_label(field).unwrap_or("Model");
+            let name = self.thread.model_menu_label(field).filter(|s| !s.trim().is_empty()).unwrap_or("Model");
             let (entry, title) = self.labeled_line("choose-model", name);
             // Content-sized ghost button, not the outlined Settings selector.
             // Only the invisible hit slot grows with Large rows.
@@ -184,7 +184,7 @@ impl Chat {
                 entry.px_0().max_w_full().flex_shrink(1.)
                     .child(row().min_w_0().h(px(metrics::FACE_HEIGHT))
                         .px(px(metrics::FACE_PAD_X)).gap(px(metrics::CARET_GAP))
-                        .child(div().min_w_0().truncate().child(title))
+                        .child(Faded(title))
                         .child(icon("chevron-right", 14., theme().quiet)))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.owns_widget(event, Panel::Models) && chat.model_menu().model.is_some() {
@@ -209,6 +209,9 @@ impl Chat {
                 let value = self.thread.selected(field);
                 field.options.iter().position(|o| o.value == value)
             });
+            if selected.is_none() && self.thread.selected(field) == "_default" {
+                body = body.child(metric::note().child("Уровень выбирает провайдер"));
+            }
             if let [only] = field.options.as_slice() {
                 let name = format!("Effort · {}", only.name);
                 let (button, label) = self.labeled_line("only-effort", &name);
@@ -223,9 +226,26 @@ impl Chat {
             let label = selected.and_then(|n| field.options.get(n))
                 .map_or("Effort не выбран", |v| v.name.as_str());
             body = body.child(picker::steps(
-                div().min_w_0().truncate().child(label.to_owned()),
+                Faded(SharedString::from(label)),
                 row().w_full().child(self.track(Control::Effort, selected, field.options.len(), cx)),
             ).flex_none());
+            let count = field.options.len();
+            body = body.capture_key_down(cx.listener(move |chat, key: &KeyDownEvent, w, cx| {
+                if !chat.owns_widget(event, Panel::Models) || chat.pending || chat.refreshing_models()
+                    || key.keystroke.modifiers.modified() || chat.scrub(Control::Effort).is_some()
+                {
+                    return;
+                }
+                let next = match key.keystroke.key.as_str() {
+                    "left" => selected.map_or(count - 1, |at| at.saturating_sub(1)),
+                    "right" => selected.map_or(0, |at| (at + 1).min(count - 1)),
+                    _ => return,
+                };
+                if Some(next) != selected {
+                    chat.choose_option(event.view, "reasoning_effort", next, w, cx);
+                }
+                cx.stop_propagation();
+            }));
         }
         body
     }
@@ -411,7 +431,7 @@ impl Chat {
                 match rows.get(index) {
                     Line::Heading(i) => {
                         let label = SharedString::from(field.options[i].group.as_deref().unwrap_or_default());
-                        picker::heading(index, height, label.clone(), div().min_w_0().truncate().child(label),
+                        picker::heading(index, height, label.clone(), Faded(label),
                             rgb(theme().quiet).into(), rgb(theme().edge).into()).into_any_element()
                     }
                     Line::Choice(i) => {
@@ -424,7 +444,7 @@ impl Chat {
                             Some(picker::cursor_background(chat.control_radius(), rgb(theme().hover).into()))
                         } else { None };
                         picker::choice(index, height, label.clone(), selected, fill,
-                            div().min_w_0().truncate().child(label),
+                            Faded(label),
                             selected.then(|| icon("check", metrics::CHECK, theme().link)))
                             .rounded(chat.control_radius())
                             .active(|d| d.bg(rgb(theme().ink).opacity(0.08)))

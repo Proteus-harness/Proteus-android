@@ -25,7 +25,7 @@ impl<T: Copy + Eq> Choice for Field<T> {
     fn label(&self, index: usize) -> &'static str { self.options[index].1 }
     fn current(&self, look: &Appearance) -> usize {
         let current = (self.read)(look);
-        self.options.iter().position(|&(v, _)| v == current).expect("complete selector")
+        self.options.iter().position(|&(v, _)| v == current).unwrap_or(self.options.len())
     }
     fn set(&self, look: &mut Appearance, index: usize) -> bool {
         let Some(&(value, _)) = self.options.get(index) else { return false };
@@ -34,6 +34,22 @@ impl<T: Copy + Eq> Choice for Field<T> {
         true
     }
 }
+
+// Keep an old slider value (e.g. 115%) until the user chooses a Desktop step.
+pub(crate) const SCALE: &dyn Choice = &Field {
+    title: "Масштаб интерфейса",
+    options: &[(75, "75%"), (80, "80%"), (90, "90%"), (100, "100%"), (110, "110%"),
+        (125, "125%"), (150, "150%"), (175, "175%"), (200, "200%")],
+    read: |a| a.ui_percent,
+    write: |a, v| a.ui_percent = v,
+};
+
+pub(crate) const SEND: &dyn Choice = &Field {
+    title: "Отправка сообщения",
+    options: &[(false, "Enter"), (true, "Ctrl + Enter")],
+    read: |a| a.ctrl_enter,
+    write: |a, v| a.ctrl_enter = v,
+};
 
 pub(crate) const MOTION: &dyn Choice = &Field {
     title: "Анимации",
@@ -73,8 +89,8 @@ pub(crate) fn for_widget(widget: Widget) -> &'static [&'static dyn Choice] {
         preference!("Вид индикатора", RING, quota),
     ];
     const SPEED: &[&dyn Choice] = &[
-        preference!("Точность", &[(false, "Целое число"), (true, "Один знак после запятой")], decimal_speed),
         preference!("При отсутствии данных", EMPTY, hide_empty_speed),
+        preference!("Точность", &[(false, "Целое число"), (true, "Один знак после запятой")], decimal_speed),
     ];
     const USAGE: &[&dyn Choice] = &[
         preference!("В строке чата", &[
@@ -118,6 +134,10 @@ fn every_selector_round_trips_and_resets_only_its_own_field() {
             assert_eq!(look.indicators, original);
         }
     }
+    assert!(SEND.set(&mut look, 1));
+    assert!(Appearance::load(&serde_json::to_string(&look).unwrap()).ctrl_enter);
+    assert!(SCALE.set(&mut look, 8));
+    assert_eq!(look.ui_percent, 200);
     assert!(MOTION.set(&mut look, 2));
     assert_eq!(look.motion, Motion::Off);
     assert_eq!(look.corners, 0.);

@@ -19,6 +19,7 @@ fn key(id: &str, block: usize) -> usize {
     (id, block).hash(&mut h);
     h.finish() as usize
 }
+mod rich;
 #[path = "activity.rs"]
 mod activity;
 pub(super) use activity::{Activity, title as activity_title};
@@ -642,7 +643,65 @@ mod reading_anchor_tests {
 }
 
 impl Chat {
+    // IDs only: never reuse a paging cursor or a virtual row from a retired watch.
+    pub(super) fn remember_place(&mut self) {
+        self.bookmarks.retain(|(id, _)| id != &self.thread.tail.chat);
+        if self.show_jump && !self.list.is_following_tail() && let Some(at) = self.anchor() {
+            self.bookmarks.push_front((self.thread.tail.chat.clone(), at));
+            self.bookmarks.truncate(32);
+        }
+    }
+
+    // Reuse the existing validated page stream. New gestures win over automatic
+    // restoration, and a second clipboard action supersedes the pending copy.
+    pub(super) fn continue_read(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pager.loading.is_some() { return; }
+        let older = self.thread.previous().filter(|c| self.pager.failed != Some(*c)
+            && self.ready && self.document.is_none() && self.link.is_some());
+        if let Some((anchor, budget)) = self.returning.take() {
+            if let Some(item_ix) = locate_reading_anchor(&self.thread, &self.items, &anchor, 0) {
+                self.thread.begin_reading();
+                self.list.pause_following_tail();
+                self.list.scroll_to(ListOffset { item_ix, offset_in_item: anchor.offset });
+            } else if budget > 0 && older.is_some() {
+                self.returning = Some((anchor, budget - 1));
+            }
+        }
+        if let Some((id, budget, since)) = self.copying.take() {
+            if !w.is_window_active() || self.child.is_some() {
+                self.receipts.clear_if(&["Загружаю начало ответа…"]);
+                return;
+            }
+            if since.elapsed() >= Duration::from_secs(8) {
+                self.show_action("Ответ не скопирован: загрузка заняла слишком много времени.", cx);
+                return;
+            }
+            let Some(end) = self.thread.rows.iter().rposition(|r| r.id == id && r.turn.is_some()) else {
+                self.show_action("Ответ не скопирован: история изменилась.", cx);
+                return;
+            };
+            let (text, partial) = self.thread.answer_with_coverage(end);
+            if partial && budget > 0 && older.is_some() {
+                self.copying = Some((id, budget - 1, since));
+            } else {
+                self.receipts.clear_if(&["Загружаю начало ответа…"]);
+                if text.is_empty() {
+                    self.show_action("Текст ответа недоступен в показанной истории.", cx);
+                } else {
+                    self.copy(text, key(&id, usize::MAX), partial, cx);
+                }
+            }
+        }
+        if let Some(cursor) = older && (self.returning.is_some() || self.copying.is_some()) {
+            self.load_earlier(cursor, HistoryLoad::Auto, w, cx);
+        }
+    }
+
     pub(super) fn reset_transcript(&mut self) {
+        self.returning = None;
+        self.copying = None;
+        self.held_pan = None;
+        self.tool_pages.clear();
         self.invalidate_scroll_preload();
         self.thread = Thread::default();
         self.providers = None;
@@ -676,15 +735,18 @@ impl Chat {
         if self.visit != visit || self.items.is_empty() || self.child.is_some() || self.panel.is_some() {
             return;
         }
+        self.returning = None;
         // GPUI sends a zero-distance start when a contact catches a fling.
         // Stop its leftover frame budget even when the new finger stays still.
         if matches!(event.touch_phase, TouchPhase::Started | TouchPhase::Cancelled) {
+            self.held_pan = None;
             self.pan.take();
         }
         let dy = event.delta.pixel_delta(px(20.)).y;
         if dy == px(0.) || event.touch_phase == TouchPhase::Cancelled {
             return;
         }
+        self.held_pan = None;
         self.scroll_revision.set(self.scroll_revision.get().wrapping_add(1));
         self.glide = None;
         if dy > px(0.) {
@@ -717,6 +779,8 @@ impl Chat {
         }
     }
     pub(super) fn scroll_to_live(&mut self, cx: &App) {
+        self.returning = None;
+        self.held_pan = None;
         self.pan.take();
         if motion::moves(cx) && !self.disclosures.active() {
             let viewport = self.list.viewport_bounds();
@@ -762,6 +826,9 @@ impl Chat {
     }
 
     pub(super) fn return_to_live(&mut self) {
+        self.returning = None;
+        self.held_pan = None;
+        self.copying = None;
         self.glide = None;
 
         self.invalidate_scroll_preload();
@@ -1099,9 +1166,15 @@ impl Chat {
                             if chat.visit != visit { return; }
                             chat.observe_jump(visit, below, cx);
                             if chat.scroll_revision.get() != revision { return; }
-                            if stop { chat.pan.take(); }
                             if fill.is_some() && chat.thread.previous() == fill {
                                 chat.preload(fits, step > 0., w, cx);
+                            }
+                            if stop {
+                                let rest = chat.pan.take();
+                                if step > 0. && let Some(cursor) = chat.pager.loading
+                                    && chat.thread.previous() == Some(cursor) {
+                                    chat.held_pan = Some(crate::scroll::HeldPan::new(cursor, revision, rest));
+                                }
                             }
                         });
                     });
@@ -1241,7 +1314,7 @@ impl Chat {
                                             .on_click(cx.listener(move |chat, _, _, cx| {
                                                 if chat.visit == visit && chat.selected.is_none() && chat.panel.is_none() {
                                                     cx.stop_propagation();
-                                                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                                                    chat.copy(text.to_string(), k, false, cx);
                                                     chat.show_action(crate::primitives::feedback::COPIED, cx);
                                                 }
                                             })))
@@ -1278,8 +1351,8 @@ impl Chat {
                                 } else {
                                     icon("copy", 16., theme().dim)
                                 })
-                                .on_click(cx.listener(move |chat, _, _, cx| {
-                                    chat.copy_visible_answer(visit, end, &id, cx);
+                                .on_click(cx.listener(move |chat, _, w, cx| {
+                                    chat.copy_visible_answer(visit, end, &id, w, cx);
                                 })),
                         ))
                         .child(small().text_xs().px_1().min_w_0().truncate().child(if self.copied == Some((k, true)) {
@@ -1395,6 +1468,7 @@ impl Chat {
         let id = target.key();
         let open = target.toggle(&mut self.thread, &self.items[index], self.look.compact_tools);
         self.list.pause_following_tail();
+        if !open { self.tool_pages.remove(id); }
         let play = motion::moves(cx);
         // The chevron follows open immediately, independently of body height.
         let deferred = matches!(target, ToolDisclosure::Row(_))
@@ -1472,7 +1546,7 @@ impl Chat {
             let progress = self.disclosures.progress(&id, open, now);
             let status = *status.get_or_init(|| self.archived_tool_status.status(&self.thread, r.clone()));
             let members = status.members(r.len());
-            let (glyph, color) = status_icon(status.status);
+            let (glyph, color) = status_icon(status.status, self.ready || self.demo);
             let header = self.tool_line(("chain", group), SharedString::new_static("Вызовы инструментов"))
                 .child(status_glyph(glyph, color))
                 .children(activity.header.take())
@@ -1504,12 +1578,13 @@ impl Chat {
             let top = edges.top_px(false);
             d.pt(px(top)).gap(px(top + edges.bottom_px()))
         });
-        for m in rows {
+        for (raw, m) in r.clone().zip(rows) {
+            let Some(depth) = crate::transcript_actions::tool_depth(&self.thread, raw, r.start) else { continue };
             if matches!(m.role, Role::Reasoning) {
                 contents = contents.child(self.summary_row(index, m, compact.is_some(), cx));
                 continue;
             }
-            let (glyph, color) = status_icon(ToolStatus::for_message(m));
+            let (glyph, color) = status_icon(ToolStatus::for_message(m), self.ready || self.demo);
             let layout = m.tool_layout.as_ref();
             if let Some(handle) = m.child.clone() {
                 let label = SharedString::from(handle.title.as_str());
@@ -1533,14 +1608,18 @@ impl Chat {
             let expanded = expandable && self.thread.open.contains(&m.id);
             let pending = expanded && watch.is_some() && self.thread.tool_detail_pending(&m.id);
             // One immutable label feeds both text and accessibility.
-            let name = SharedString::from(crate::session::tool_label(m));
+            let code_mode = m.tool_name.as_deref() == Some("code_mode");
+            let name = SharedString::from(if code_mode { "Code Mode" } else { crate::session::tool_label(m) });
             let grouped = compact.is_some();
             let mut tool = col().min_w_0()
                 .when(grouped, |d| d.pl_4())
-                .when(layout.is_some_and(|l| l.parent.is_some()), |d| d.ml_4());
+                .ml(px(depth as f32 * 12.));
             let heading = self.tool_line(("tool", k), name.clone())
                 .child(status_glyph(glyph, color))
                 .child(activity.name(&m.id, name))
+                .when_some(layout.and_then(|l| l.calls).filter(|&n| code_mode && n > 0), |r, n| {
+                    r.child(small().text_xs().child(format!("Вызовов: {n}")))
+                })
                 .when(self.ready && self.document.is_none() && self.thread.busy()
                     && ToolStatus::for_message(m) == ToolStatus::Running
                     && matches!(m.tool_name.as_deref(), Some("exec_command" | "shell" | "write_stdin")),
@@ -1571,10 +1650,15 @@ impl Chat {
                 let mut details = shared::tool_details().pt_1();
                 let shell = matches!(m.tool_name.as_deref(), Some("exec_command" | "shell"));
                 if let Some(detail) = detail {
+                    if code_mode && !detail.output.is_empty() {
+                        details = details.child(small().child("Вывод"))
+                            .child(self.tool_block(index, m, false, &detail.output, None, cx));
+                    }
                     if !detail.subject.is_empty() {
+                        if code_mode { details = details.child(small().child("JavaScript")); }
                         details = details.child(self.tool_block(index, m, true, &detail.subject, shell.then_some(&detail.syntax), cx));
                     }
-                    if !detail.output.is_empty() {
+                    if !code_mode && !detail.output.is_empty() {
                         details = details.child(self.tool_block(index, m, false, &detail.output, None, cx));
                     }
                     if detail.truncated {
@@ -1613,7 +1697,19 @@ impl Chat {
             .when(!subject && matches!(message.tool_status.as_deref(), Some("failed" | "denied")), |d| {
                 d.border_1().border_color(Hsla::from(rgb(theme().danger)).opacity(0.5))
             });
-        let command = |text: SharedString, preview| {
+        let member = message.id.clone();
+        let id = format!("{}:{member}", if subject { "subject" } else { "output" });
+        let open = self.thread.open.contains(&id);
+        let clipboard = source.original();
+        let (slice, number, more) = if open {
+            tool_preview::page(&clipboard, self.tool_pages.get(&id).copied().unwrap_or(0))
+        } else { ("", 0, false) };
+        let paged = number > 0 || more;
+        let patch = subject && message.tool_layout.as_ref().is_some_and(|l| l.patch.is_some());
+        let command = |text: SharedString, preview: bool| {
+            // Cached Bash spans belong to one exact preview/full pair, not arbitrary pages.
+            let local = crate::shell_syntax::Cache::default();
+            let syntax = syntax.map(|cache| if paged && !preview { &local } else { cache });
             let styles = syntax.map(|parser| parser.spans(&text, preview))
                 .into_iter().flatten().map(|(range, color)| {
                     (range, HighlightStyle {
@@ -1621,7 +1717,25 @@ impl Chat {
                         ..Default::default()
                     })
                 });
-            self.selectable(k, text, styles, cx)
+            let mut spans = styles.collect::<Vec<_>>();
+            if patch {
+                let mut offset = 0;
+                for line in text.split_inclusive('\n') {
+                    let color = match line.as_bytes().first() {
+                        Some(b'+') => Some(theme().success),
+                        Some(b'-') => Some(theme().danger),
+                        Some(b'@' | b'*') => Some(theme().link),
+                        _ => None,
+                    };
+                    if let Some(color) = color {
+                        spans.push((offset..offset+line.len(), HighlightStyle {
+                            color: Some(rgb(color).into()), ..Default::default()
+                        }));
+                    }
+                    offset += line.len();
+                }
+            }
+            self.selectable(k, text, spans, cx)
                 .text_size(px(13.))
                 .line_height(px(19.))
                 .when_some(self.mono.clone(), |d, f| d.font_family(f))
@@ -1629,9 +1743,6 @@ impl Chat {
         if !source.needs_preview() {
             return surface.px_3().py_2().child(command(source.original().into(), false));
         };
-        let member = message.id.clone();
-        let id = format!("{}:{member}", if subject { "subject" } else { "output" });
-        let open = self.thread.open.contains(&id);
         let progress = self.disclosures.progress(&id, open, Instant::now());
         let label: SharedString = if open {
             "Свернуть".into()
@@ -1653,11 +1764,35 @@ impl Chat {
                     .overflow_hidden()
                     .child(fades::bottom(rgb(theme().surface).into(), rems(3.5)).max_h(relative(1.)))
             },
-            || block(source.expanded(), false),
+            || block(if paged { Arc::from(tool_preview::expanded(slice).as_ref()) } else { source.expanded() }, false),
         );
-        let clipboard = source.original();
+        let navigation = |footer| paged.then(|| {
+            let jump = |title: &'static str, next: usize| {
+                let id = id.clone();
+                let member = member.clone();
+                row().id((title, if footer { k.wrapping_add(1) } else { k })).px_2().min_h(px(self.look.rows().picker))
+                    .role(gpui::Role::Button).aria_label(title).text_sm().child(title)
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        let target = ToolDisclosure::Block { key: &id, member: &member };
+                        if chat.visit == visit && chat.thread.open.contains(&id)
+                            && chat.items.get(index).is_some_and(|r| target.matches(r, &chat.thread)) {
+                            chat.tool_pages.insert(id.clone(), next);
+                            chat.list.pause_following_tail();
+                            chat.list.remeasure_items(index..index + 1);
+                            chat.list.scroll_to_reveal_item(index);
+                            cx.notify();
+                        }
+                    }))
+            };
+            row().px_1().w_full().justify_between().flex_wrap()
+                .when(number > 0, |r| r.child(jump("Назад", number - 1)))
+                .child(small().child(format!("Часть {}", number + 1)))
+                .when(more, |r| r.child(jump("Далее", number + 1)))
+        });
         surface
+            .children(navigation(false))
             .child(content)
+            .children(navigation(true))
             .child(
                 row()
                     .px_3()
@@ -1706,6 +1841,7 @@ impl Chat {
         visit: u64,
         index: usize,
         id: &str,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.visit != visit {
@@ -1727,7 +1863,12 @@ impl Chat {
         const EMPTY: &str = "В этом ходе нет текста ответа.";
 
         let (text, partial) = self.thread.answer_with_coverage(end);
-        if text.is_empty() {
+        if partial && self.thread.previous().is_some() && self.document.is_none()
+            && self.ready && self.link.is_some() {
+            self.show_action("Загружаю начало ответа…", cx);
+            self.copying = Some((id.to_owned(), 12, Instant::now()));
+            self.continue_read(w, cx);
+        } else if text.is_empty() {
             self.show_action(if !partial {
                 EMPTY
             } else if self.thread.previous().is_some() {
@@ -1741,26 +1882,24 @@ impl Chat {
         }
     }
 
-    fn answer_shell(prefix: &str, quote: bool, depth: usize, was_item: bool) -> Div {
-        row()
-            .items_start()
-            .min_w_0()
-            .when(quote, |d| {
-                d.border_l_2()
-                    .border_color(rgb(theme().dim))
-                    .pl(px(10.))
-                    .text_color(rgb(theme().quiet))
-            })
+    fn answer_shell(&self, prefix: &str, quote: u8, depth: usize) -> Div {
+        let size = self.chat_size();
+        let task = matches!(prefix, markup::CHECKED | markup::UNCHECKED);
+        div().flex().flex_row().min_w_0()
+            .when(quote > 0, |d| d.text_color(rgb(theme().quiet))
+                .children((0..quote.min(6)).map(|_| div().flex_none().w(px(size * 0.72))
+                    .border_l_2().border_color(rgb(theme().dim)))))
             .when(depth > 0, |d| {
-                d.pl(px(5. + depth.saturating_sub(1).min(4) as f32 * 14.))
-                    .when(was_item, |d| d.mt(px(-8.)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .min_w(px(17.))
-                            .text_color(rgb(theme().quiet))
-                            .child(SharedString::from(prefix)),
-                    )
+                d.when(prefix == markup::CHECKED, |d| d.text_color(rgb(theme().dim)))
+                    .child(col().flex_none().child(row().flex_none().min_w(px(size * 1.35)).pr(px(4.))
+                        .ml(px(size * depth.saturating_sub(1).min(5) as f32))
+                        .min_h(px(size * 1.5)).text_color(rgb(theme().quiet))
+                        .when(task, |d| d.child(row().justify_center().size(px(size * 0.92))
+                            .border_1().rounded(px(3.)).border_color(rgb(theme().dim))
+                            .when(prefix == markup::CHECKED, |d| d.bg(rgb(theme().primary))
+                                .border_color(rgb(theme().primary))
+                                .child(icon("check", size * 0.75, theme().on_primary)))))
+                        .when(!task, |d| d.child(SharedString::from(prefix)))))
             })
     }
 
@@ -1773,8 +1912,8 @@ impl Chat {
                 markdown.answer(&m.text, m.streaming)
             }
         };
-        let plain = |text: SharedString| col().gap(px(14.)).min_w_0().child(
-            Self::answer_shell("", false, 0, false).child(
+        let plain = |text: SharedString| col().min_w_0().child(
+            self.answer_shell("", 0, 0).child(
                 self.selectable(key(&m.id, 0), text, vec![], cx).min_w_0().flex_1(),
             ),
         );
@@ -1801,127 +1940,111 @@ impl Chat {
     where
         for<'a> SharedString: From<&'a T>,
     {
-        let body = col().gap(px(14.)).min_w_0();
-        let mut was_item = false;
-        blocks.into_iter().enumerate().fold(body, |body, (i, block)| {
+        let size = self.chat_size();
+        let mut previous = (0, false);
+        blocks.into_iter().enumerate().fold(col().min_w_0(), |body, (i, block)| {
             let block = block.borrow();
             let k = key(&m.id, i);
-            let (place, content) = match block {
-                Block::Paragraph {
-                    text,
-                    prefix,
-                    heading,
-                    quote,
-                    depth,
-                } => {
-                    let spans = text
-                        .spans
-                        .iter()
-                        .map(|(r, s)| {
-                            (
-                                r.clone(),
-                                HighlightStyle {
-                                    color: s.link.then(|| rgb(theme().link).into()),
-                                    font_weight: s.bold.then_some(FontWeight::SEMIBOLD),
-                                    font_style: s.italic.then_some(FontStyle::Italic),
-                                    strikethrough: s.strike.then(|| StrikethroughStyle {
-                                        thickness: px(1.),
-                                        color: None,
-                                    }),
-                                    background_color: s.code.then(|| rgb(theme().edge).into()),
-                                    ..Default::default()
-                                },
-                            )
-                        });
-                    let p = Self::answer_shell(prefix, *quote, *depth, was_item)
-                    .when(*heading > 0, |d| {
-                        d.font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(if *heading == 1 { 21. } else { 18. }))
-                    })
-                    .child(self.selectable(k, SharedString::from(&text.value), spans, cx).min_w_0().flex_1());
-                    was_item = *depth > 0;
-                    return body.child(p);
+            let (depth, quote, prefix, content) = match block {
+                Block::Paragraph { text, prefix, heading, quote, depth } => {
+                    let font = markup::code::heading_size(size, *heading);
+                    let paragraph = self.paragraph(k, SharedString::from(&text.value), &text.spans, cx)
+                        .when(*heading > 0, |d| d.font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(font)).line_height(px(font * 1.35)))
+                        .when(*heading == 6, |d| d.text_color(rgb(theme().dim)));
+                    (*depth, *quote, prefix, paragraph)
                 }
-                Block::Code(language, text, place) => (place, self.code(k, language, SharedString::from(text), cx)),
-                Block::Table(rows, align, place) => {
-                    let width = 1. / align.len().max(1) as f32;
-                    (
-                        place,
-                        col()
-                            .overflow_hidden()
-                            .rounded(self.corners() * 0.5)
-                            .border_1()
-                            .border_color(rgb(theme().edge))
-                            .children(rows.iter().enumerate().map(|(n, cells)| {
-                                row()
-                                    .w_full()
-                                    .items_start()
-                                    .when(n == 0, |d| {
-                                        d.bg(rgb(theme().surface)).font_weight(FontWeight::SEMIBOLD)
-                                    })
-                                    .when(n > 0, |d| d.border_t_1().border_color(rgb(theme().edge)))
-                                    .children(cells.iter().enumerate().map(|(column, cell)| {
-                                        let alignment = align.get(column);
-                                        div()
-                                            .w(relative(width))
-                                            .when(matches!(alignment, Some(markup::AlignKind::Center)), |d| d.text_center())
-                                            .when(matches!(alignment, Some(markup::AlignKind::Right)), |d| d.text_right())
-                                            .p(px(6.))
-                                            .text_size(px(14.))
-                                            .child(SharedString::from(cell))
-                                    }))
-                            })),
-                    )
-                }
-                Block::Rule(place) => (place, div().h(px(1.)).bg(rgb(theme().edge))),
+                Block::Code(language, text, place) => (place.depth, place.quote, &place.prefix,
+                    self.code(m, k, language, SharedString::from(text), place, cx)),
+                Block::Table(rows, align, place) => (place.depth, place.quote, &place.prefix,
+                    self.answer_table(k, rows, align, cx)),
+                Block::Rule(place) => (place.depth, place.quote, &place.prefix,
+                    div().h(px(1.)).bg(rgb(theme().edge))),
             };
-            let item = place.depth > 0;
-            let child = if item || place.quote {
-                Self::answer_shell(&place.prefix, place.quote, place.depth, was_item).child(content.min_w_0().flex_1())
-            } else {
-                content
-            };
-            was_item = item;
-            body.child(child)
+            let rule = matches!(block, Block::Rule(_));
+            let gap = if i == 0 { 0. } else if rule || previous.1 {
+                if depth > 0 || quote > 0 { 0.85 } else { 1.35 }
+            } else if depth > 0 && previous.0 > 0 { 0.375 }
+            else if matches!(block, Block::Paragraph { heading: 1..=6, .. }) { 1.1 }
+            else { 0.875 };
+            previous = (depth, rule);
+            let content = if depth != 0 || quote != 0 {
+                self.answer_shell(prefix, quote, depth).child(content.min_w_0().flex_1())
+            } else { content };
+            body.child(content.mt(px(size * gap)))
         })
     }
+
     fn code(
-        &self,
-        k: usize,
-        language: &str,
-        rendered: SharedString,
-        cx: &Context<Self>,
+        &self, m: &Message, k: usize, language: &str, rendered: SharedString,
+        place: &markup::Placement, cx: &Context<Self>,
     ) -> Div {
-        // The copy button shares the rendered buffer until it is clicked.
-        let clipboard = rendered.clone();
-        shared::card(self.corners())
-            .bg(rgb(theme().surface))
-            .gap_0p5()
-            .child(
-                shared::code_header()
-                    .child(small().text_xs().flex_1().truncate().child(language.to_owned()))
-                    .child(
-                        self.copy_button(("copy-block", k), "Скопировать блок")
-                            .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                                icon("check", 16., theme().success)
-                            } else {
-                                icon("copy", 15., theme().dim)
-                            })
-                            .on_click(
-                                cx.listener(move |chat, _, _, cx| {
-                                    chat.copy(clipboard.as_str().to_owned(), k, false, cx)
-                                }),
-                            ),
-                    ),
-            )
-            .child(
-                shared::code_body().child(
-                    self.selectable(k, rendered, vec![], cx)
-                        .text_size(px(13.))
-                        .line_height(px(19.))
-                        .when_some(self.mono.clone(), |d, f| d.font_family(f)),
-                ),
-            )
+        let top = place.depth == 0 && place.quote == 0;
+        let named = top && !language.is_empty();
+        let plain = markup::code::plain(language);
+        let size = self.chat_size() * 0.9;
+        let visit = self.visit;
+        let mut card = shared::card(self.corners()).min_w_0().bg(rgb(theme().surface));
+        if named {
+            let clipboard = rendered.clone();
+            let suffix = place.copy_suffix(&m.text);
+            card = card.child(shared::code_header()
+                .child(small().text_xs().flex_1().truncate().child(language.to_owned()))
+                .child(self.copy_button(("copy-block", k), "Скопировать блок")
+                    .child(if self.copied.is_some_and(|(id, _)| id == k) {
+                        icon("check", 16., theme().success)
+                    } else { icon("copy", 15., theme().dim) })
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        if chat.visit == visit {
+                            let mut text = clipboard.as_str().to_owned();
+                            text.push_str(suffix);
+                            chat.copy(text, k, false, cx);
+                        }
+                    }))));
+        } else { card = card.pt(px(6.)); }
+        let mut body = shared::code_body().text_size(px(size)).line_height(px(size * 1.5))
+            .when_some(self.mono.clone(), |d, f| d.font_family(f));
+        if plain {
+            let short = markup::code::preview(&rendered, false);
+            let expandable = short.len() < rendered.len();
+            let open = expandable && self.markdown.borrow().expanded.contains(&k);
+            let visible = if open { markup::code::preview(&rendered, true) } else { short };
+            let clipped = visible.len() < rendered.len();
+            let value = if clipped { SharedString::from(visible) } else { rendered };
+            body = body.child(self.selectable(k, value, [], cx));
+            if expandable {
+                let id = m.id.clone();
+                let label = if !open { "Показать больше" } else if clipped { "Показана часть · Свернуть" } else { "Свернуть" };
+                body = body.child(button(("code-expand", k), label).text_color(rgb(theme().link))
+                    .child(label).on_click(cx.listener(move |chat, _, _, cx| {
+                        if chat.visit != visit || chat.panel.is_some() { return; }
+                        let Some(index) = chat.thread.find_row(&chat.items, &id) else { return };
+                        let expanded = &mut chat.markdown.get_mut().expanded;
+                        expanded.retain(|item| *item != k);
+                        if !open {
+                            if expanded.len() >= 128 { expanded.pop_front(); }
+                            expanded.push_back(k);
+                        }
+                        chat.list.pause_following_tail();
+                        chat.list.remeasure_items(index..index + 1);
+                        cx.notify();
+                    })));
+            }
+        } else {
+            let styles = rich::syntax(self, language, &rendered);
+            let count = memchr::memchr_iter(b'\n', rendered.as_bytes()).count() + 1;
+            let mut numbers = String::new();
+            use std::fmt::Write as _;
+            for line in 1..=count.min(10_000) {
+                if line > 1 { numbers.push('\n'); }
+                let _ = write!(numbers, "{line}");
+            }
+            body = body.child(row().items_start().min_w_0()
+                .child(div().flex_none().text_right().text_color(rgb(theme().dim)).pr_2().child(numbers))
+                .child(row().id(("code-lines", k)).flex_1().min_w_0().overflow_x_scroll()
+                    .child(self.selectable(k, rendered, styles, cx).flex_none().whitespace_nowrap())));
+        }
+        card.child(body)
     }
     fn set_text_selection(
         &mut self,
@@ -2115,8 +2238,9 @@ fn selection_highlights(
     result
 }
 
-fn status_icon(status: ToolStatus) -> (&'static str, u32) {
+fn status_icon(status: ToolStatus, online: bool) -> (&'static str, u32) {
     match status {
+        ToolStatus::Running | ToolStatus::WaitingApproval if !online => ("circle-stop", theme().dim),
         ToolStatus::Failed => ("circle-x", theme().danger),
         ToolStatus::Interrupted => ("circle-stop", theme().dim),
         ToolStatus::WaitingApproval => ("circle-alert", theme().warning),

@@ -185,12 +185,39 @@ impl Chat {
             .filter(|q| q.id == view.field.as_ref())
     }
 
+    // Forms keep their own revision/IME/draft lifecycle. Browsing the
+    // independent approvals before them must never reorder the host snapshot.
+    fn approval_index(&self) -> (usize, usize) {
+        let list = &self.thread.tail.requests;
+        let count = list.iter().take_while(|p| !matches!(p, wire::Prompt::Input { .. })).count();
+        let index = self.pending_choice.as_deref().and_then(|id| list[..count].iter()
+            .position(|p| crate::session::prompt_id(p) == id)).unwrap_or(0);
+        (index, count)
+    }
+
     fn request(&self, w: &Window, cx: &Context<Self>) -> Div {
         let mut content = col().gap(sheet_gap(&self.look));
         if self.thread.input_answer_accepted() {
             return content.child(small().child("Ответ принят. Жду обновления чата…"));
         }
-        match self.thread.tail.requests.first() {
+        let (index, count) = self.approval_index();
+        let visit = self.visit;
+        if count > 1 {
+            let jump = |to, title: &'static str| {
+                let id = crate::session::prompt_id(&self.thread.tail.requests[to]).to_owned();
+                self.action(title, title).on_click(cx.listener(move |chat, _, _, cx| {
+                    if visit == chat.visit && !chat.pending && chat.panel == Some(Panel::Request) {
+                        chat.pending_choice = Some(id.clone());
+                        cx.notify();
+                    }
+                }))
+            };
+            content = content.child(row().w_full().justify_between().flex_wrap()
+                .when(index > 0, |d| d.child(jump(index - 1, "Назад")))
+                .child(small().child(format!("{} / {count}", index + 1)))
+                .when(index + 1 < count, |d| d.child(jump(index + 1, "Далее"))));
+        }
+        match self.thread.tail.requests.get(index) {
             Some(wire::Prompt::Desktop { title, .. }) => content
                 .child(title.clone())
                 .child(small().child("Этот запрос можно завершить только на компьютере.")),
@@ -205,14 +232,18 @@ impl Chat {
                 );
                 for (decision, label) in [(true, "Разрешить"), (false, "Отклонить")]
                 {
-                    let id = id.clone();
+                    let (id, heading, body) = (id.clone(), title.clone(), detail.clone());
                     content = content.child(
                         self.action(label, label)
                             .min_h(px(CONFIRM_TARGET))
                             .bg(rgb(theme().field))
                             .text_color(rgb(if decision { theme().ink } else { theme().danger }))
                             .on_click(cx.listener(move |chat, _, w, cx| {
-                                if chat.thread.request_id() == Some(id.as_str()) {
+                                if visit == chat.visit && !chat.pending && chat.panel == Some(Panel::Request)
+                                    && matches!(chat.thread.tail.requests.get(chat.approval_index().0),
+                                        Some(wire::Prompt::Approval { id: now, title, detail })
+                                        if now == &id && title == &heading && detail == &body)
+                                {
                                     chat.query(
                                         Query::Do(Action::Approve(id.clone(), decision)),
                                         w,
@@ -273,6 +304,7 @@ impl Chat {
                     let view = view.clone();
                     choices = choices.child(
                         entry.aria_selected(picked)
+                            .child(small().text_color(rgb(theme().quiet)).child(format!("{}.", i + 1)))
                             .px_2()
                             .py_1p5()
                             .child(
@@ -467,9 +499,29 @@ impl Chat {
                 (if projects { "Проекты" } else { "Новый чат" }, self.folders(cx))
             }
             Panel::Attach => ("Добавить", col().gap(px(metrics::COMPACT_ROW_GAP))
-                .child(self.line("file", "Прикрепить файл")
-                    .child(icon("file", 17., theme().ink)).child("Файл до 5 МБ")
-                    .on_click(cx.listener(|chat, _, w, cx| chat.pick(51, w, cx))))
+                .when_some(self.thread.tail.run_id.clone().filter(|_| self.can_send()), |d, run| {
+                    d.child(self.line("queue-input", "В очередь")
+                        .child(icon("arrow-up", 17., theme().ink)).child("В очередь")
+                        .on_click(cx.listener(move |chat, _, w, cx| {
+                            if chat.visit == visit && chat.panel == Some(Panel::Attach)
+                                && chat.thread.tail.run_id.as_ref() == Some(&run) && chat.can_send()
+                            {
+                                chat.dismiss(w, cx);
+                                chat.send(visit, w, cx);
+                            }
+                        })))
+                })
+                .child(self.line("images", "Прикрепить изображения для модели")
+                    .child(icon("plus", 17., theme().ink)).child("Изображения для модели")
+                    .on_click(cx.listener(move |chat, _, w, cx| {
+                        if chat.visit == visit { chat.pick(crate::platform::PICK_IMAGES, w, cx); }
+                    })))
+                .child(self.line("file", "Загрузить файл в проект")
+                    .child(icon("file", 17., theme().ink)).child("Файл в проект на ПК")
+                    .on_click(cx.listener(move |chat, _, w, cx| {
+                        if chat.visit == visit { chat.pick(crate::platform::PICK_FILE, w, cx); }
+                    })))
+                .child(small().px_2().child("До 4 вложений, суммарно до 5 МиБ"))
                 .child(self.line("paste", "Вставить")
                     .child(icon("clipboard-paste", 17., theme().ink)).child("Вставить из буфера")
                     .on_click(cx.listener(move |chat, _, w, cx| chat.paste_from_clipboard(visit, w, cx))))),

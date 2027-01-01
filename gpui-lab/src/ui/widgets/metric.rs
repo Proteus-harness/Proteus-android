@@ -11,7 +11,7 @@ struct Digits(SharedString, Pixels);
 
 impl RenderOnce for Digits {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        ring_label(self.0, self.1, rgb(theme().ink).into(), window)
+        ring_label(self.0, self.1, window.text_style().color, window)
     }
 }
 include!("../../../../branding/metric_count.rs");
@@ -24,6 +24,7 @@ pub(super) fn ring(fraction: f32, scale: f32, color: u32, display: Ring) -> Div 
             .flex_none()
             .whitespace_nowrap()
             .line_height(relative(1.))
+            .when(color != theme().quiet, |d| d.text_color(rgb(color)))
             .font_features(TABULAR.clone())
             .child(format!("{:.0}%", 100. * fraction));
     }
@@ -63,6 +64,7 @@ pub(super) fn ring(fraction: f32, scale: f32, color: u32, display: Ring) -> Div 
         .relative()
         .size(diameter)
         .flex_none()
+        .when(color != theme().quiet, |d| d.text_color(rgb(color)))
         .child(arc)
         .when(display == Ring::RingNumber, |d| {
             d.child(Digits(format!("{percent:.0}").into(), diameter))

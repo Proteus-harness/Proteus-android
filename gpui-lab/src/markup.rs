@@ -1,34 +1,60 @@
 //! A local-only projection: no HTML execution, remote images or link previews.
 //! Keep the original message for copy and a separate, selectable display line.
+#[path = "ui/transcript/code.rs"]
+pub(crate) mod code;
+
 pub(crate) use markdown::mdast::AlignKind;
 use markdown::{ParseOptions, mdast::Node, to_mdast};
 use std::{collections::VecDeque, fmt, mem::size_of, ops::Range, sync::Arc};
+
+// Only invoked on a real click. Reject ambiguous authorities before handing
+// the canonical URL to Android, whose URI parser has different tolerances.
+pub fn web_url(raw: &str) -> Option<url::Url> {
+    if raw.len() > 8192 || raw.contains('\\') || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        || authority.is_empty() || authority.contains('@') { return None; }
+    let url = url::Url::parse(raw).ok()?;
+    (url.has_host() && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
 
 #[derive(Clone, Default, Debug)]
 pub struct Text<T = String> {
     pub value: T,
     pub spans: Vec<(Range<usize>, Style)>,
 }
-#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub type Span = (Range<usize>, Style);
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
     pub link: bool,
+    pub target: Option<Arc<str>>,
+    pub(crate) reference: bool,
     pub strike: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Placement {
     pub prefix: String,
-    pub quote: bool,
+    pub quote: u8,
     pub depth: usize,
+    source: Option<Range<usize>>,
 }
 impl Placement {
-    fn new(depth: usize, prefix: &str, quote: bool) -> Self {
+    pub fn copy_suffix(&self, message: &str) -> &'static str {
+        self.source.clone().and_then(|range| message.get(range)).map_or("", code::closing_eol)
+    }
+
+    fn new(depth: usize, prefix: &str, quote: u8) -> Self {
         Self {
             prefix: prefix.into(),
             quote,
             depth,
+            source: None,
         }
     }
 }
@@ -38,7 +64,7 @@ pub enum Block<T = String> {
         text: Text<T>,
         prefix: String,
         heading: u8,
-        quote: bool,
+        quote: u8,
         depth: usize,
     },
     Code(String, T, Placement),
@@ -57,6 +83,7 @@ impl Block {
                 Table {
                     cells: rows.cells.into_vec().into_iter().map(T::from).collect(),
                     row_ends: rows.row_ends,
+                    styles: rows.styles,
                 },
                 align,
                 placement,
@@ -78,6 +105,8 @@ fn exact_vec<T>(items: impl Iterator<Item = T>) -> Vec<T> {
 pub struct Table<T = String> {
     cells: Box<[T]>,
     row_ends: Box<[usize]>,
+    // No per-cell allocation or span header for ordinary literal tables.
+    styles: Box<[(usize, Box<[Span]>)]>,
 }
 
 impl Table {
@@ -88,8 +117,9 @@ impl Table {
         }).sum();
         let mut cells = Vec::with_capacity(count);
         let mut row_ends = Vec::with_capacity(children.len());
-        Self::append_rows(children, columns, &mut cells, &mut row_ends);
-        Self { cells: cells.into_boxed_slice(), row_ends: row_ends.into_boxed_slice() }
+        let mut styles = Vec::new();
+        Self::append_rows(children, columns, &mut cells, &mut row_ends, &mut styles);
+        Self { cells: cells.into_boxed_slice(), row_ends: row_ends.into_boxed_slice(), styles: styles.into_boxed_slice() }
     }
 
     fn append_rows(
@@ -97,19 +127,30 @@ impl Table {
         columns: usize,
         cells: &mut Vec<String>,
         row_ends: &mut Vec<usize>,
+        styles: &mut Vec<(usize, Box<[Span]>)>,
     ) {
         for node in children {
             let Node::TableRow(row) = node else { continue };
-            cells.extend(row.children.into_iter().take(columns).filter_map(|cell| match cell {
-                Node::TableCell(cell) => Some(table_cell(cell.children)),
-                _ => None,
-            }));
+            for cell in row.children.into_iter().take(columns) {
+                let Node::TableCell(cell) = cell else { continue };
+                let Text { value, spans } = paragraph_text(cell.children);
+                if !spans.is_empty() {
+                    styles.push((cells.len(), spans.into_boxed_slice()));
+                }
+                cells.push(value);
+            }
             row_ends.push(cells.len());
         }
     }
 }
 
 impl<T> Table<T> {
+    pub fn spans(&self, row: usize, column: usize) -> &[Span] {
+        let index = row.checked_sub(1).map_or(0, |r| self.row_ends[r]) + column;
+        self.styles.binary_search_by_key(&index, |(cell, _)| *cell)
+            .map_or(&[], |i| self.styles[i].1.as_ref())
+    }
+
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &[T]> {
         let mut start = 0;
         self.row_ends.iter().map(move |&end| {
@@ -122,7 +163,7 @@ impl<T> Table<T> {
 
 impl<T: fmt::Debug> fmt::Debug for Table<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
+        f.debug_tuple("Table").field(&self.cells).field(&self.row_ends).field(&self.styles).finish()
     }
 }
 
@@ -150,43 +191,10 @@ fn html_display_value(value: String, empty: bool) -> String {
     }
 }
 
-fn table_cell(nodes: Vec<Node>) -> String {
-    fn append(text: &mut String, mut node: Node) {
-        let value = match node {
-            Node::FootnoteReference(reference) => footnote_marker(&reference.identifier),
-            Node::Text(part) => part.value,
-            Node::InlineCode(code) => code.value,
-            // mdast's generic text conversion treats images as void.
-            // Render only their local fallback label, never the source.
-            Node::Image(image) => image.alt,
-            Node::ImageReference(image) => image.alt,
-            Node::Html(html) if html.value.len() >= 16 * 1024 => {
-                html_display_value(html.value, text.is_empty())
-            }
-            _ => {
-                if let Some(children) = node.children_mut() {
-                    for child in children.drain(..) {
-                        append(text, child);
-                    }
-                    return;
-                }
-                node.to_string()
-            }
-        };
-        // Table cells flatten style; their first owned leaf can become the
-        // output even when nested under formatting or a reference.
-        if text.is_empty() {
-            *text = value;
-        } else {
-            text.push_str(&value);
-        }
+impl Style {
+    fn link(url: &str) -> Self {
+        Self { link: true, target: Some(url.into()), ..Self::default() }
     }
-
-    let mut text = String::new();
-    for node in nodes {
-        append(&mut text, node);
-    }
-    text
 }
 
 impl Text {
@@ -239,8 +247,22 @@ impl Text {
                 self.add_owned(code.value, style);
                 return;
             }
-            Node::Link(_) | Node::LinkReference(_) => style.link = true,
+            Node::Link(ref link) => {
+                style.link = true;
+                style.target = Some(link.url.as_str().into());
+            }
+            Node::LinkReference(ref link) => {
+                style.link = true;
+                style.reference = true;
+                style.target = Some(link.identifier.as_str().into());
+            }
             Node::Image(img) => {
+                // Make the alt text an explicit action, never an automatic
+                // download. An enclosing Markdown link takes precedence.
+                if !style.link && web_url(&img.url).is_some() {
+                    style.link = true;
+                    style.target = Some(img.url.as_str().into());
+                }
                 self.add_owned(img.alt, style);
                 return;
             }
@@ -260,7 +282,7 @@ impl Text {
         }
         if let Some(children) = node.children_mut() {
             for c in children.drain(..) {
-                self.append(c, style)
+                self.append(c, style.clone())
             }
         } else {
             self.add(&node.to_string(), style)
@@ -281,20 +303,57 @@ fn collect_children(
     children: Vec<Node>,
     depth: usize,
     prefix: &str,
-    quote: bool,
+    quote: u8,
 ) {
+    // GFM definitions are document-scoped and the first definition wins.
+    // Share destinations, including when one reference has many styled runs.
+    fn definitions(nodes: &[Node], urls: &mut std::collections::HashMap<String, Arc<str>>) {
+        for node in nodes {
+            match node {
+                Node::Definition(def) => {
+                    urls.entry(def.identifier.clone()).or_insert_with(|| def.url.as_str().into());
+                }
+                Node::List(_) | Node::ListItem(_) | Node::Blockquote(_) | Node::FootnoteDefinition(_) => {
+                    if let Some(children) = node.children() { definitions(children, urls); }
+                }
+                _ => {}
+            }
+        }
+    }
+    let root = depth == 0 && quote == 0;
+    let mut urls = std::collections::HashMap::new();
+    if root { definitions(&children, &mut urls); }
     let first = out.len();
     for child in children {
         let prefix = if out.len() == first { prefix } else { "" };
         collect(out, child, depth, prefix, quote);
     }
+    if !urls.is_empty() {
+        let resolve = |spans: &mut [Span]| {
+            for (_, style) in spans {
+                if style.reference {
+                    style.target = style.target.as_deref().and_then(|key| urls.get(key)).cloned();
+                    style.reference = false;
+                }
+            }
+        };
+        for block in &mut out[first..] {
+            match block {
+                Block::Paragraph { text, .. } => resolve(&mut text.spans),
+                Block::Table(table, ..) => {
+                    for (_, spans) in &mut table.styles { resolve(spans); }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 const BULLET: &str = "•";
-const CHECKED: &str = "☑";
-const UNCHECKED: &str = "☐";
+pub const CHECKED: &str = "☑";
+pub const UNCHECKED: &str = "☐";
 
-fn empty_list_item(out: &mut Vec<Block>, depth: usize, prefix: &str, quote: bool) {
+fn empty_list_item(out: &mut Vec<Block>, depth: usize, prefix: &str, quote: u8) {
     out.push(Block::Paragraph {
         text: Text::default(),
         prefix: prefix.into(),
@@ -304,7 +363,7 @@ fn empty_list_item(out: &mut Vec<Block>, depth: usize, prefix: &str, quote: bool
     });
 }
 
-fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: bool) {
+fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: u8) {
     match node {
         Node::List(l) => {
             // A child list owns its own markers; keep the enclosing item
@@ -328,7 +387,7 @@ fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: 
             }
         }
         // A quotation inside a list still owns that item's marker.
-        Node::Blockquote(b) => collect_children(out, b.children, depth, prefix, true),
+        Node::Blockquote(b) => collect_children(out, b.children, depth, prefix, quote.saturating_add(1)),
         Node::FootnoteDefinition(definition) => {
             // The key is ordinary selectable text, so a long key can wrap
             // instead of widening a list marker column.
@@ -359,7 +418,10 @@ fn collect(out: &mut Vec<Block>, node: Node, depth: usize, prefix: &str, quote: 
         Node::Code(c) => out.push(Block::Code(
             c.lang.unwrap_or_default(),
             c.value,
-            Placement::new(depth, prefix, quote),
+            Placement {
+                source: c.position.map(|p| p.start.offset..p.end.offset),
+                ..Placement::new(depth, prefix, quote)
+            },
         )),
         Node::Table(t) => {
             // The delimiter row defines the table width. Ignore excess
@@ -419,8 +481,8 @@ fn large_html_block_reuses_only_an_exact_fit_literal() {
         let backing = value.as_ptr();
         let mut blocks = Vec::new();
         collect(&mut blocks, Node::Html(markdown::mdast::Html { value, position: None }),
-            2, "2.", true);
-        let [Block::Paragraph { text, prefix, heading: 0, depth: 2, quote: true }] =
+            2, "2.", 1);
+        let [Block::Paragraph { text, prefix, heading: 0, depth: 2, quote: 1 }] =
             blocks.as_slice() else { panic!("not a literal paragraph") };
         assert_eq!(prefix, "2.");
         assert_eq!(text.value, raw);
@@ -458,6 +520,10 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Projection<T> {
 #[derive(Default)]
 pub(crate) struct Cache<T> {
     finished: VecDeque<Entry<T>>,
+    pub expanded: VecDeque<usize>,
+    // Avoid rerunning the Bash grammar on every selection or animation frame.
+    #[cfg(target_os = "android")]
+    pub shells: VecDeque<(T, crate::shell_syntax::Cache)>,
     live: Option<LiveProjection<T>>,
 }
 
@@ -496,6 +562,8 @@ impl<T: From<String>> Cache<T> {
     /// The reader discarded its paged archive. Do not retain cached
     /// Markdown unless the same source still exists in the live window.
     pub(crate) fn retain_live<'a>(&mut self, sources: impl Iterator<Item = &'a str> + Clone) {
+        #[cfg(target_os = "android")]
+        self.shells.clear();
         self.finished.retain(|entry| sources.clone().any(|live| live == entry.source.as_ref()));
         if self.finished.is_empty() {
             self.finished = VecDeque::new();
@@ -657,9 +725,9 @@ fn table_budget_rejects_only_proven_oversize_projections() {
             .map(|i| if i % 3 == 0 { String::new() } else { "Résumé 🐙".to_owned() })
             .collect();
         let table = Block::Table(
-            Table { cells, row_ends: vec![0, count].into_boxed_slice() },
+            Table { cells, row_ends: vec![0, count].into_boxed_slice(), styles: Box::default() },
             vec![AlignKind::None; count.min(8)].into_boxed_slice(),
-            Placement::new(0, "", false),
+            Placement::new(0, "", 0),
         );
         let blocks = [table];
         for fixed in [1037, 4095, 4096, 10370] {
@@ -684,10 +752,13 @@ fn projection_bytes<T>(blocks: &[Block]) -> usize {
         let align = size_of::<usize>();
         (text.len() + SHARED_TEXT_HEADER).next_multiple_of(align)
     }
+    fn target_bytes(spans: &[Span]) -> usize {
+        spans.iter().map(|(_, style)| style.target.as_deref().map_or(0, shared_heap)).sum()
+    }
     blocks.len() * size_of::<Block<T>>()
         + blocks.iter().map(|block| match block {
             Block::Paragraph { text, prefix, .. } => {
-                shared_heap(&text.value) + vector_bytes(&text.spans) + prefix.capacity()
+                shared_heap(&text.value) + vector_bytes(&text.spans) + target_bytes(&text.spans) + prefix.capacity()
             }
             Block::Code(language, code, place) => {
                 language.capacity() + shared_heap(code) + place.prefix.capacity()
@@ -696,6 +767,10 @@ fn projection_bytes<T>(blocks: &[Block]) -> usize {
                 place.prefix.capacity()
                     + std::mem::size_of_val(align.as_ref())
                     + std::mem::size_of_val(rows.row_ends.as_ref())
+                    + std::mem::size_of_val(rows.styles.as_ref())
+                    + rows.styles.iter().map(|(_, spans)| {
+                        std::mem::size_of_val(spans.as_ref()) + target_bytes(spans)
+                    }).sum::<usize>()
                     + rows.cells.len() * size_of::<T>()
                     + rows.cells.iter().map(|cell| shared_heap(cell)).sum::<usize>()
             }
@@ -860,7 +935,7 @@ fn literal_paragraph(source: &str) -> Block {
         prefix: String::new(),
         heading: 0,
         depth: 0,
-        quote: false,
+        quote: 0,
     }
 }
 
@@ -925,7 +1000,7 @@ fn soft_crlf_literal_paragraphs_preserve_parser_text_bytes() {
             let direct = crlf_literal_paragraphs(&source).unwrap();
             let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
             let mut expected = Vec::new();
-            for child in doc.children { collect(&mut expected, child, 0, "", false); }
+            for child in doc.children { collect(&mut expected, child, 0, "", 0); }
             assert_eq!(format!("{direct:?}"), format!("{expected:?}"));
             assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{expected:?}"));
         }
@@ -996,7 +1071,7 @@ fn a_proven_wide_final_line_keeps_the_original_paragraph_boundaries() {
             assert_eq!(rendered.len(), count);
             for (point, raw) in rendered.iter().zip(expected) {
                 assert!(matches!(point, Block::Paragraph { text, prefix, heading: 0,
-                    quote: false, depth: 0 } if text.value == raw && text.spans.is_empty()
+                    quote: 0, depth: 0 } if text.value == raw && text.spans.is_empty()
                     && prefix.is_empty()));
             }
         }
@@ -1168,7 +1243,7 @@ fn bold_lead_plain(source: &str) -> Option<Vec<Block>> {
         text,
         prefix: String::new(),
         heading: 0,
-        quote: false,
+        quote: 0,
         depth: 0,
     });
     out.extend(paragraphs.map(literal_paragraph));
@@ -1217,7 +1292,7 @@ fn literal_bold_sections(source: &str) -> Option<Vec<Block>> {
         text.add(label, Style { bold: true, ..Style::default() });
         text.value.push_str(tail);
         out.push(Block::Paragraph {
-            text, prefix: String::new(), heading: 0, quote: false, depth: 0,
+            text, prefix: String::new(), heading: 0, quote: 0, depth: 0,
         });
     }
     Some(out)
@@ -1230,7 +1305,7 @@ fn closed_bold_section_labels_preserve_literal_paragraph_spans() {
     let result = literal_bold_sections(source).expect("separate proved labels");
     let Node::Root(doc) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
     let mut reference = Vec::new();
-    collect_children(&mut reference, doc.children, 0, "", false);
+    collect_children(&mut reference, doc.children, 0, "", 0);
     assert_eq!(format!("{result:?}"), format!("{reference:?}"));
     for input in [
         "**Label**\nClose text.", "**Label**\n\nPlain paragraph",
@@ -1319,7 +1394,7 @@ fn literal_quoted_paragraphs(source: &str) -> Option<Vec<Block>> {
             text: Text { value, ..Text::default() },
             prefix: String::new(),
             heading: 0,
-            quote: true,
+            quote: 1,
             depth: 0,
         });
     }
@@ -1335,7 +1410,7 @@ fn explicit_quote_keeps_paragraph_boundaries_beyond_the_inline_size_plan() {
     let blocks = literal_quoted_paragraphs(&input).unwrap();
     assert_eq!(blocks.len(), paragraphs.len());
     for (block, expected) in blocks.into_iter().zip(paragraphs) {
-        let Block::Paragraph { text, prefix, heading: 0, quote: true, depth: 0 } = block
+        let Block::Paragraph { text, prefix, heading: 0, quote: 1, depth: 0 } = block
             else { panic!("not a literal quoted paragraph") };
         assert_eq!(text.value, expected);
         assert_eq!(text.value.capacity(), expected.len());
@@ -1416,7 +1491,7 @@ fn long_literal_http_targets_keep_exact_byte_admission() {
 
 // Explicit HTTP autolinks already contain their visible link text. One
 // per LF-separated paragraph with proven literal surrounding text needs
-// neither a Markdown tree nor a stored destination in the Android view.
+// no Markdown tree; retain the same destination as the ordinary path.
 fn explicit_link_parts(paragraph: &str) -> Option<(&str, &str, &str)> {
     let (before, link) = paragraph.split_once('<')?;
     let (url, after) = link.split_once('>')?;
@@ -1459,13 +1534,13 @@ fn explicit_link_paragraphs(source: &str) -> Option<Vec<Block>> {
             ..Text::default()
         };
         text.value.push_str(before);
-        text.add(url, Style { link: true, ..Style::default() });
+        text.add(url, Style::link(url));
         text.value.push_str(after);
         out.push(Block::Paragraph {
             text,
             prefix: String::new(),
             heading: 0,
-            quote: false,
+            quote: 0,
             depth: 0,
         });
     }
@@ -1479,7 +1554,7 @@ fn explicit_link_paragraphs_keep_visible_url_bytes_and_match_span_offsets() {
     let result = explicit_link_paragraphs(src).unwrap();
     let Node::Root(doc) = to_mdast(src, &ParseOptions::gfm()).unwrap() else { unreachable!() };
     let mut reference = Vec::new();
-    for child in doc.children { collect(&mut reference, child, 0, "", false); }
+    for child in doc.children { collect(&mut reference, child, 0, "", 0); }
     assert_eq!(format!("{result:?}"), format!("{reference:?}"));
     for changed in [
         "<https://docs.example/a&b> Notes.",
@@ -1531,16 +1606,16 @@ fn named_http_link_paragraphs(source: &str) -> Option<Vec<Block>> {
     }
     let mut out = Vec::with_capacity(count);
     for paragraph in source.split("\n\n") {
-        let (before, label, _, after) = named_link_parts(paragraph).expect("checked named link");
+        let (before, label, url, after) = named_link_parts(paragraph).expect("checked named link");
         let mut text = Text {
             value: String::with_capacity(before.len() + label.len() + after.len()),
             ..Text::default()
         };
         text.value.push_str(before);
-        text.add(label, Style { link: true, ..Style::default() });
+        text.add(label, Style::link(url));
         text.value.push_str(after);
         out.push(Block::Paragraph {
-            text, prefix: String::new(), heading: 0, quote: false, depth: 0,
+            text, prefix: String::new(), heading: 0, quote: 0, depth: 0,
         });
     }
     Some(out)
@@ -1599,15 +1674,15 @@ fn mixed_literal_http_paragraphs(source: &str) -> Option<Vec<Block>> {
     }
     let mut out = Vec::with_capacity(count);
     for p in source.split("\n\n") {
-        let (_, before, label, _, after) = mixed_http_parts(p).expect("checked mixed link");
+        let (_, before, label, url, after) = mixed_http_parts(p).expect("checked mixed link");
         let mut text = Text {
             value: String::with_capacity(before.len() + label.len() + after.len()),
             ..Text::default()
         };
         text.value.push_str(before);
-        text.add(label, Style { link: true, ..Style::default() });
+        text.add(label, Style::link(url));
         text.value.push_str(after);
-        out.push(Block::Paragraph { text, prefix: String::new(), heading: 0, quote: false, depth: 0 });
+        out.push(Block::Paragraph { text, prefix: String::new(), heading: 0, quote: 0, depth: 0 });
     }
     Some(out)
 }
@@ -1619,7 +1694,7 @@ fn literal_named_links_keep_display_text_instead_of_the_destination() {
     let result = named_http_link_paragraphs(source).unwrap();
     let Node::Root(doc) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
     let mut reference = Vec::new();
-    for child in doc.children { collect(&mut reference, child, 0, "", false); }
+    for child in doc.children { collect(&mut reference, child, 0, "", 0); }
     assert_eq!(format!("{result:?}"), format!("{reference:?}"));
     for changed in [
         "[Format **inside**](https://docs.example/a)",
@@ -1641,7 +1716,7 @@ fn literal_http_link_paragraphs(source: &str) -> Option<Vec<Block>> {
     named_http_link_paragraphs(source).or_else(|| referenced_http_link_paragraphs(source))
 }
 
-// Android shows the label, not a stored reference destination. Only
+// Android shows the label and retains the destination for taps. Only
 // resolve this simple subset when the document's definition block proves
 // every label in source order; all other Markdown still uses GFM.
 fn reference_link_parts(paragraph: &str) -> Option<(&str, &str, &str, &str)> {
@@ -1664,7 +1739,8 @@ fn referenced_http_link_paragraphs(source: &str) -> Option<Vec<Block>> {
     let last = bound + memchr::memrchr(b'\n', &source.as_bytes()[bound..])? + 1;
     reference_definition(&source[last..])?;
     let (paragraphs, definitions) = source.rsplit_once("\n\n")?;
-    let mut definitions = definitions.split('\n');
+    let definition_lines = definitions;
+    let mut definitions = definition_lines.split('\n');
     let mut count = 0;
     for paragraph in paragraphs.split("\n\n") {
         let (before, label, key, after) = reference_link_parts(paragraph)?;
@@ -1689,17 +1765,23 @@ fn referenced_http_link_paragraphs(source: &str) -> Option<Vec<Block>> {
     }
 
     let mut out = Vec::with_capacity(count);
+    let mut targets = std::collections::HashMap::new();
+    for line in definition_lines.split('\n') {
+        let (key, url) = reference_definition(line)?;
+        targets.entry(key).or_insert(url);
+    }
     for paragraph in paragraphs.split("\n\n") {
-        let (before, label, _, after) = reference_link_parts(paragraph).expect("checked reference link");
+        let (before, label, key, after) = reference_link_parts(paragraph).expect("checked reference link");
+        let url = targets[key];
         let mut text = Text {
             value: String::with_capacity(before.len() + label.len() + after.len()),
             ..Text::default()
         };
         text.value.push_str(before);
-        text.add(label, Style { link: true, ..Style::default() });
+        text.add(label, Style::link(url));
         text.value.push_str(after);
         out.push(Block::Paragraph {
-            text, prefix: String::new(), heading: 0, quote: false, depth: 0,
+            text, prefix: String::new(), heading: 0, quote: 0, depth: 0,
         });
     }
     Some(out)
@@ -1712,7 +1794,7 @@ fn reference_links_keep_only_styled_labels_and_skip_proven_definitions() {
     let result = referenced_http_link_paragraphs(source).expect("proven labels");
     let Node::Root(doc) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
     let mut reference = Vec::new();
-    collect_children(&mut reference, doc.children, 0, "", false);
+    collect_children(&mut reference, doc.children, 0, "", 0);
     assert_eq!(format!("{result:?}"), format!("{reference:?}"));
     for changed in [
         source.replace("[b_2]:", "[different]:"),
@@ -1774,7 +1856,7 @@ fn batched_rich_paragraphs(source: &str) -> Option<Vec<Block>> {
         if !doc.children.iter().all(|node| matches!(node, Node::Paragraph(_))) {
             return None;
         }
-        collect_children(&mut out, doc.children, 0, "", false);
+        collect_children(&mut out, doc.children, 0, "", 0);
     }
     Some(out)
 }
@@ -1826,8 +1908,9 @@ fn sparse_rich_table(prefix: &str, body: &str, rows: usize, columns: usize) -> O
 
     let header = parse(prefix, 1)?;
     let mut cells = Vec::with_capacity(rows * columns);
+    let mut styles = Vec::new();
     let mut row_ends = Vec::with_capacity(rows);
-    Table::append_rows(header.children, columns, &mut cells, &mut row_ends);
+    Table::append_rows(header.children, columns, &mut cells, &mut row_ends, &mut styles);
     let mut rich = &rich_rows[..rich_count];
     let mut scratch = String::new();
     for (index, line) in body.split_inclusive('\n').enumerate() {
@@ -1838,7 +1921,7 @@ fn sparse_rich_table(prefix: &str, body: &str, rows: usize, columns: usize) -> O
             let table = parse(&scratch, 2)?;
             // Drop the synthetic header; keep the actual row interpreted by
             // the same grammar and alignment as the original table.
-            Table::append_rows(table.children.into_iter().skip(1), columns, &mut cells, &mut row_ends);
+            Table::append_rows(table.children.into_iter().skip(1), columns, &mut cells, &mut row_ends, &mut styles);
             rich = &rich[1..];
         } else {
             let line = line.strip_suffix('\n').unwrap_or(line);
@@ -1849,8 +1932,8 @@ fn sparse_rich_table(prefix: &str, body: &str, rows: usize, columns: usize) -> O
     debug_assert_eq!(row_ends.len(), rows);
     debug_assert_eq!(cells.len(), rows * columns);
     Some(Block::Table(
-        Table { cells: cells.into_boxed_slice(), row_ends: row_ends.into_boxed_slice() },
-        header.align.into_boxed_slice(), Placement::new(0, "", false),
+        Table { cells: cells.into_boxed_slice(), row_ends: row_ends.into_boxed_slice(), styles: styles.into_boxed_slice() },
+        header.align.into_boxed_slice(), Placement::new(0, "", 0),
     ))
 }
 
@@ -1991,6 +2074,7 @@ fn batched_table(source: &str) -> Option<Block> {
         return Some(table);
     }
     let mut cells = Vec::with_capacity(rows * columns);
+    let mut styles = Vec::new();
     let mut row_ends = Vec::with_capacity(rows);
     let mut align = None;
     let mut scratch = String::new();
@@ -2020,7 +2104,7 @@ fn batched_table(source: &str) -> Option<Block> {
         } else {
             items.next(); // The synthetic header was already projected.
         }
-        Table::append_rows(items, columns, &mut cells, &mut row_ends);
+        Table::append_rows(items, columns, &mut cells, &mut row_ends, &mut styles);
         Some(())
     };
     if literal {
@@ -2047,8 +2131,8 @@ fn batched_table(source: &str) -> Option<Block> {
     debug_assert_eq!(row_ends.len(), rows);
     debug_assert_eq!(cells.len(), rows * columns);
     Some(Block::Table(
-        Table { cells: cells.into_boxed_slice(), row_ends: row_ends.into_boxed_slice() },
-        align?, Placement::new(0, "", false),
+        Table { cells: cells.into_boxed_slice(), row_ends: row_ends.into_boxed_slice(), styles: styles.into_boxed_slice() },
+        align?, Placement::new(0, "", 0),
     ))
 }
 
@@ -2075,7 +2159,7 @@ fn introduced_table(source: &str) -> Option<Vec<Block>> {
         return introduced_table_conclusion(doc.children, table);
     };
     let mut out = Vec::with_capacity(2);
-    collect_children(&mut out, doc.children, 0, "", false);
+    collect_children(&mut out, doc.children, 0, "", 0);
     out.push(table_block);
     Some(out)
 }
@@ -2085,7 +2169,7 @@ fn introduced_table(source: &str) -> Option<Vec<Block>> {
 fn introduced_table_conclusion(intro: Vec<Node>, table: &str) -> Option<Vec<Block>> {
     let trailing = table_with_conclusion(table)?;
     let mut out = Vec::with_capacity(1 + trailing.len());
-    collect_children(&mut out, intro, 0, "", false);
+    collect_children(&mut out, intro, 0, "", 0);
     out.extend(trailing);
     Some(out)
 }
@@ -2110,7 +2194,7 @@ fn table_with_conclusion(source: &str) -> Option<Vec<Block>> {
     let table = batched_table(table)?;
     let mut out = Vec::with_capacity(2);
     out.push(table);
-    collect_children(&mut out, doc.children, 0, "", false);
+    collect_children(&mut out, doc.children, 0, "", 0);
     Some(out)
 }
 
@@ -2298,12 +2382,23 @@ fn parse_fence_outline(source: &str, fences: &[LiteralFence]) -> Option<Node> {
               && code.position.as_ref().is_some_and(|pos| pos.start.offset == offset)))?;
     }
     drop(outline);
-    for (fence, index) in fences.iter().zip(indices) {
-        let Node::Code(code) = &mut root.children[index] else { return None };
-        let body = &source[fence.start..fence.end];
-        // The pinned compiler removes exactly the framing LF, not trailing
-        // spaces, line indentation, extra blank lines or any Unicode bytes.
-        code.value = body.strip_suffix('\n').unwrap_or(body).to_owned();
+    // Retain the parser's end semantics, even at EOF. Also shift small code
+    // blocks in the surrounding context back to original message offsets.
+    let mut delta = 0;
+    let mut next = 0;
+    for (index, node) in root.children.iter_mut().enumerate() {
+        let Node::Code(code) = node else { continue };
+        let pos = code.position.as_mut()?;
+        pos.start.offset += delta;
+        if next < fences.len() && indices[next] == index {
+            let fence = &fences[next];
+            let body = &source[fence.start..fence.end];
+            delta += body.len().checked_sub(if body.ends_with('\n') { 2 } else { 1 })?;
+            // The compiler removes exactly one framing LF.
+            code.value = body.strip_suffix('\n').unwrap_or(body).to_owned();
+            next += 1;
+        }
+        pos.end.offset += delta;
     }
     Some(Node::Root(root))
 }
@@ -2491,6 +2586,7 @@ fn compact_crlf_standalone_fence(source: &str) -> Option<Node> {
     }
     // Keep all stored line endings. As in the pinned GFM compiler, trim
     // just the final framing EOL, without normalizing internal CRLF.
+    code.position.as_mut()?.end.offset += end - start - 3;
     code.value = source[start..end].strip_suffix("\r\n")?.to_owned();
     Some(Node::Root(root))
 }
@@ -2525,7 +2621,7 @@ fn windows_code_blocks(source: &str) -> Option<Vec<Block>> {
     let Node::Root(doc) = compact_crlf_standalone_fence(source)? else { return None };
     let mut blocks = Vec::with_capacity(1);
     for child in doc.children {
-        collect(&mut blocks, child, 0, "", false);
+        collect(&mut blocks, child, 0, "", 0);
     }
     Some(blocks)
 }
@@ -2576,7 +2672,7 @@ fn literal_list_rows(source: &str, intro: Option<&str>) -> Option<Vec<Block>> {
             text: Text { value: text.to_owned(), ..Text::default() },
             prefix: prefix.into(),
             heading: 0,
-            quote: false,
+            quote: 0,
             depth: 1,
         });
     }
@@ -2629,7 +2725,7 @@ fn literal_loose_list(source: &str, intro: Option<&str>) -> Option<Vec<Block>> {
             text: Text { value: text.to_owned(), ..Text::default() },
             prefix: prefix.into(),
             heading: 0,
-            quote: false,
+            quote: 0,
             depth: 1,
         });
     }
@@ -2645,7 +2741,7 @@ fn loose_literal_bullets_keep_paragraph_depth_and_task_prefixes() {
             let got = parse_blocks(&source);
             let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
             let mut expected = Vec::new();
-            for child in doc.children { collect(&mut expected, child, 0, "", false); }
+            for child in doc.children { collect(&mut expected, child, 0, "", 0); }
             assert_eq!(format!("{got:?}"), format!("{expected:?}"));
         }
         assert!(plain_list(&items).is_some());
@@ -2734,7 +2830,7 @@ fn introduced_rich_list(source: &str) -> Option<Vec<Block>> {
     if text.value.is_empty() {
         return None;
     }
-    let lead = Block::Paragraph { text, prefix: String::new(), heading: 0, quote: false, depth: 0 };
+    let lead = Block::Paragraph { text, prefix: String::new(), heading: 0, quote: 0, depth: 0 };
     // Reuse the list's pre-sized leading slot. The temporary literal
     // is bounded by the short introduction; no list items move.
     let mut blocks = if tail.as_bytes()[0].is_ascii_digit() {
@@ -2771,7 +2867,7 @@ fn literal_list_with_conclusion(source: &str) -> Option<Vec<Block>> {
         plain_list(list).or_else(|| literal_nested_list(list))?
     };
     blocks.reserve_exact(1);
-    collect_children(&mut blocks, doc.children, 0, "", false);
+    collect_children(&mut blocks, doc.children, 0, "", 0);
     Some(blocks)
 }
 
@@ -2784,7 +2880,7 @@ fn a_literal_intro_does_not_change_verified_checklist_depth_or_text() {
     assert_eq!(blocks.len(), 1001);
     let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
     let mut reference = Vec::new();
-    for c in doc.children { collect(&mut reference, c, 0, "", false); }
+    for c in doc.children { collect(&mut reference, c, 0, "", 0); }
     assert_eq!(format!("{blocks:?}"), format!("{reference:?}"));
     for invalid in [
         format!("A [rich](/link) intro.\n\n{list}"),
@@ -2805,7 +2901,7 @@ fn ordered_literal_items_after_intro_keep_gfm_numbering_and_tasks() {
         let got = introduced_plain_list(&source).unwrap();
         let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
         let mut expected = Vec::new();
-        for child in doc.children { collect(&mut expected, child, 0, "", false); }
+        for child in doc.children { collect(&mut expected, child, 0, "", 0); }
         assert_eq!(format!("{got:?}"), format!("{expected:?}"));
         assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{expected:?}"));
         for bad in [
@@ -2915,7 +3011,7 @@ fn literal_ordered_items<'a>(
             text: Text { value: text.to_owned(), ..Text::default() },
             prefix,
             heading: 0,
-            quote: false,
+            quote: 0,
             depth: 1,
         });
     }
@@ -2931,7 +3027,7 @@ fn loose_ordered_lists_keep_start_delimiters_and_task_prefixes() {
             let got = parse_blocks(&source);
             let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
             let mut expected = Vec::new();
-            for child in doc.children { collect(&mut expected, child, 0, "", false); }
+            for child in doc.children { collect(&mut expected, child, 0, "", 0); }
             assert_eq!(format!("{got:?}"), format!("{expected:?}"));
         }
         assert!(literal_ordered_list(&items).is_some());
@@ -2957,7 +3053,7 @@ fn literal_ordered_lists_preserve_first_ordinal_and_task_positions() {
         assert!(result.iter().all(|block| matches!(block, Block::Paragraph { prefix, .. } if prefix.capacity() == prefix.len())));
         let Node::Root(doc) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
         let mut reference = Vec::new();
-        for c in doc.children { collect(&mut reference, c, 0, "", false); }
+        for c in doc.children { collect(&mut reference, c, 0, "", 0); }
         assert_eq!(format!("{result:?}"), format!("{reference:?}"));
     }
     for source in [
@@ -3059,7 +3155,7 @@ fn batched_flat_list(source: &str) -> Option<Vec<Block>> {
             let first = *first_ordinal.get_or_insert(list.start?);
             list.start = Some(first.checked_add(u32::try_from(out.len()).ok()?)?);
         }
-        collect(&mut out, Node::List(list), 0, "", false);
+        collect(&mut out, Node::List(list), 0, "", 0);
     }
     (out.len() == count).then_some(out)
 }
@@ -3176,10 +3272,10 @@ fn literal_heading_parts<'a>(
             if rich & (1 << i) == 0 {
                 out.push(Block::Paragraph {
                     text: Text { value: title.to_owned(), ..Text::default() },
-                    prefix: String::new(), heading, quote: false, depth: 0,
+                    prefix: String::new(), heading, quote: 0, depth: 0,
                 });
             } else {
-                collect(&mut out, parsed.next()?, 0, "", false);
+                collect(&mut out, parsed.next()?, 0, "", 0);
             }
             i += 1;
         } else {
@@ -3207,7 +3303,7 @@ fn initial_atx_heading_can_precede_literal_body_without_blank_line() {
             let direct = literal_heading_immediate(&source).unwrap();
             let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
             let mut expected = Vec::new();
-            for child in doc.children { collect(&mut expected, child, 0, "", false); }
+            for child in doc.children { collect(&mut expected, child, 0, "", 0); }
             assert_eq!(format!("{direct:?}"), format!("{expected:?}"));
             assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{expected:?}"));
         }
@@ -3294,7 +3390,7 @@ fn literal_nested_list_rows(source: &str, intro: Option<&str>) -> Option<Vec<Blo
             text: Text { value: text.to_owned(), ..Text::default() },
             prefix: prefix.into(),
             heading: 0,
-            quote: false,
+            quote: 0,
             depth: depth + 1,
         });
     }
@@ -3311,7 +3407,7 @@ fn nested_literal_lists_after_intro_preserve_exact_depth_and_tasks() {
             let actual = introduced_plain_list(&source).unwrap();
             let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
             let mut expected = Vec::new();
-            for child in doc.children { collect(&mut expected, child, 0, "", false); }
+            for child in doc.children { collect(&mut expected, child, 0, "", 0); }
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
             assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{expected:?}"));
         }
@@ -3389,7 +3485,7 @@ fn bold_tail_plain(source: &str) -> Option<Vec<Block>> {
         out.extend(paragraphs.map(literal_paragraph));
     }
     out.push(Block::Paragraph {
-        text, prefix: String::new(), heading: 0, quote: false, depth: 0,
+        text, prefix: String::new(), heading: 0, quote: 0, depth: 0,
     });
     Some(out)
 }
@@ -3409,7 +3505,7 @@ fn bounded_bold_tail_matches_full_gfm_across_literal_boundaries() {
                     let source = format!("{body}{separator}**{label}**{end}");
                     let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { unreachable!() };
                     let mut expected = Vec::new();
-                    collect_children(&mut expected, doc.children, 0, "", false);
+                    collect_children(&mut expected, doc.children, 0, "", 0);
                     let direct = bold_tail_plain(&source).unwrap();
                     assert_eq!(format!("{direct:?}"), format!("{expected:?}"), "{separator:?} {label} {end:?}");
                 }
@@ -3564,9 +3660,7 @@ fn parse_regular_blocks(source: &str) -> Vec<Block> {
     }
     let doc = compact_large_fence(source).or_else(|| to_mdast(source, &ParseOptions::gfm()).ok());
     if let Some(Node::Root(doc)) = doc {
-        for c in doc.children {
-            collect(&mut out, c, 0, "", false);
-        }
+        collect_children(&mut out, doc.children, 0, "", 0);
     }
     if out.is_empty() && !source.is_empty() {
         out.push(literal_paragraph(source));
@@ -3584,7 +3678,7 @@ mod tests {
             panic!("expected a document");
         };
         let mut full = Vec::new();
-        collect_children(&mut full, doc.children, 0, "", false);
+        collect_children(&mut full, doc.children, 0, "", 0);
         assert_eq!(format!("{direct:?}"), format!("{full:?}"));
         assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{full:?}"));
         assert!(literal_nested_list(&format!("{source}  - [link]")).is_none());
@@ -3599,7 +3693,7 @@ mod tests {
         assert!(literal_heading_sections(&text).is_some());
         let mut expected = vec![];
         let Node::Root(doc) = to_mdast(&text, &ParseOptions::gfm()).unwrap() else { panic!() };
-        collect_children(&mut expected, doc.children, 0, "", false);
+        collect_children(&mut expected, doc.children, 0, "", 0);
         assert_eq!(format!("{:?}", parse_blocks(&text)), format!("{expected:?}"));
         for suffix in ["\n[ref]: https://example.test", "\n### Nested with no blank line", "  \nhard break"] {
             assert!(literal_heading_sections(&format!("{text}{suffix}")).is_none());
@@ -3618,7 +3712,7 @@ mod tests {
         assert_eq!(sections.capacity(), 1);
         let mut expected = vec![];
         let Node::Root(doc) = to_mdast(&text, &ParseOptions::gfm()).unwrap() else { panic!() };
-        collect_children(&mut expected, doc.children, 0, "", false);
+        collect_children(&mut expected, doc.children, 0, "", 0);
         assert_eq!(format!("{sections:?}"), format!("{expected:?}"));
     }
 
@@ -3629,7 +3723,7 @@ mod tests {
             let Node::Root(root) = to_mdast(&doc, &ParseOptions::gfm()).unwrap()
                 else { panic!("expected a Markdown document") };
             let mut full = Vec::new();
-            collect_children(&mut full, root.children, 0, "", false);
+            collect_children(&mut full, root.children, 0, "", 0);
             let fast = literal_quoted_paragraphs(&doc).expect("explicit literal quote");
             assert_eq!(format!("{fast:?}"), format!("{full:?}"));
         }
@@ -3649,7 +3743,7 @@ mod tests {
                 let Node::Root(root) = to_mdast(&source, &ParseOptions::gfm()).unwrap()
                     else { panic!("expected a Markdown document") };
                 let mut full = Vec::new();
-                collect_children(&mut full, root.children, 0, "", false);
+                collect_children(&mut full, root.children, 0, "", 0);
                 let fast = bold_lead_plain(&source).expect("verified lead and literal body");
                 assert_eq!(format!("{fast:?}"), format!("{full:?}"));
             }
@@ -3687,8 +3781,8 @@ mod tests {
         let Node::Root(actual) = compact_large_fence(&source).expect("verified top-level fences") else { panic!() };
         let mut left = Vec::new();
         let mut right = Vec::new();
-        collect_children(&mut left, expected.children, 0, "", false);
-        collect_children(&mut right, actual.children, 0, "", false);
+        collect_children(&mut left, expected.children, 0, "", 0);
+        collect_children(&mut right, actual.children, 0, "", 0);
         assert_eq!(format!("{left:?}"), format!("{right:?}"));
     }
 
@@ -3701,7 +3795,7 @@ mod tests {
         let table = batched_table(&source).expect("bounded batches");
         let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut expected = Vec::new();
-        collect_children(&mut expected, doc.children, 0, "", false);
+        collect_children(&mut expected, doc.children, 0, "", 0);
         assert_eq!(format!("{table:?}"), format!("{:?}", expected[0]));
     }
 
@@ -3729,7 +3823,7 @@ mod tests {
                 let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap()
                     else { panic!("expected GFM root") };
                 let mut expected = Vec::new();
-                collect_children(&mut expected, doc.children, 0, "", false);
+                collect_children(&mut expected, doc.children, 0, "", 0);
                 let actual = batched_table(&source).expect("verified standalone table");
                 let [expected] = expected.as_slice() else { panic!("expected standalone table") };
                 assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
@@ -3770,7 +3864,7 @@ mod tests {
         source.push_str(&"1. **Проверка** `cargo test` с тем же выводом.\n9. [X] Verify the _next_ result.\n42. [ ] Wait for the same old log.\n".repeat(200));
         let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut expected = Vec::new();
-        collect_children(&mut expected, doc.children, 0, "", false);
+        collect_children(&mut expected, doc.children, 0, "", 0);
         let actual = batched_flat_list(&source).expect("one verified list");
         assert!(actual.len() > 600);
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
@@ -3817,7 +3911,7 @@ mod tests {
         for candidate in [source.clone(), source + "\n"] {
             let Node::Root(doc) = to_mdast(&candidate, &ParseOptions::gfm()).unwrap() else { panic!() };
             let mut expected = Vec::new();
-            collect_children(&mut expected, doc.children, 0, "", false);
+            collect_children(&mut expected, doc.children, 0, "", 0);
             let actual = wrapped_plain_paragraphs(&candidate).expect("verified soft breaks");
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
         }
@@ -3844,7 +3938,7 @@ mod tests {
             + &"| 145.25 | проверка стиля 🦀 |   |\n| counted.  | 42 | Снова текст. |\n".repeat(500);
         let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut expected = Vec::new();
-        collect_children(&mut expected, doc.children, 0, "", false);
+        collect_children(&mut expected, doc.children, 0, "", 0);
         let block = batched_table(&source).expect("validated table");
         assert_eq!(format!("{:?}", [block]), format!("{expected:?}"));
     }
@@ -3854,7 +3948,7 @@ mod tests {
         let body = "+ Проверить журнал работы программы.\n+ [X] Save the intermediate result.\n+ [ ] 整理测试结果。 🌱\n".repeat(128);
         let Node::Root(doc) = to_mdast(&body, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut expected = Vec::new();
-        collect_children(&mut expected, doc.children, 0, "", false);
+        collect_children(&mut expected, doc.children, 0, "", 0);
         let items = plain_list(&body).expect("literal list");
         assert_eq!(format!("{items:?}"), format!("{expected:?}"));
         assert!(items.capacity() <= expected.capacity());
@@ -3870,7 +3964,7 @@ mod tests {
         assert!(compact_large_fence(&source).is_some());
         let Node::Root(root) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut full = Vec::new();
-        collect_children(&mut full, root.children, 0, "", false);
+        collect_children(&mut full, root.children, 0, "", 0);
         let compact = parse_blocks(&source);
         assert_eq!(format!("{compact:?}"), format!("{full:?}"));
         assert_eq!(projection_bytes::<Arc<str>>(&compact), projection_bytes::<Arc<str>>(&full));
@@ -3882,7 +3976,7 @@ mod tests {
             + &"| **пример** 🦀 | `0.8 GiB` | [doc](https://example.test) &vert; <br> |\n".repeat(700);
         let Node::Root(root) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut full = Vec::new();
-        collect_children(&mut full, root.children, 0, "", false);
+        collect_children(&mut full, root.children, 0, "", 0);
         let partitioned = parse_blocks(&source);
         assert!(batched_table(&source).is_some());
         assert_eq!(format!("{partitioned:?}"), format!("{full:?}"));
@@ -4258,7 +4352,7 @@ mod tests {
         let body = original.value.as_ptr();
         let language = original.lang.as_ref().unwrap().as_ptr();
         let mut out = Vec::new();
-        collect(&mut out, node, 0, "", false);
+        collect(&mut out, node, 0, "", 0);
         let [Block::Code(lang, value, _)] = out.as_slice() else {
             panic!("expected a projected code block");
         };
@@ -4362,7 +4456,7 @@ mod tests {
         table.children.push(empty);
 
         let mut result = Vec::new();
-        collect(&mut result, Node::Table(table), 0, "", false);
+        collect(&mut result, Node::Table(table), 0, "", 0);
         let [Block::Table(rows, align, _)] = result.as_slice() else { panic!() };
         assert_eq!(align.as_ref(), [AlignKind::Left, AlignKind::Right]);
         assert_eq!(rows.iter().map(<[String]>::len).collect::<Vec<_>>(), [2, 0, 2, 1, 0]);
@@ -4381,7 +4475,7 @@ mod tests {
         let [Node::InlineCode(code)] = cells[1].children().unwrap().as_slice() else { panic!() };
         let ptrs = [plain.value.as_ptr(), code.value.as_ptr()];
         let mut out = Vec::new();
-        collect(&mut out, table, 0, "", false);
+        collect(&mut out, table, 0, "", 0);
         let [Block::Table(rows, _, _)] = out.as_slice() else { panic!() };
         assert_eq!(rows[1], [body.clone(), body]);
         assert_eq!([rows[1][0].as_ptr(), rows[1][1].as_ptr()], ptrs);
@@ -4410,7 +4504,7 @@ mod tests {
         };
         let ptr = leaf.value.as_ptr();
         let mut out = Vec::new();
-        collect(&mut out, table, 0, "", false);
+        collect(&mut out, table, 0, "", 0);
         let [Block::Table(rows, _, _)] = out.as_slice() else { panic!("expected table") };
         assert_eq!(rows[1], [label, "alpha β γ"]);
         assert_eq!(rows[1][0].as_ptr(), ptr, "copied nested table text");
@@ -4431,7 +4525,7 @@ mod tests {
         let ptr = leaf.value.as_ptr();
         let mut projected = Vec::new();
         for node in root.children {
-            collect(&mut projected, node, 0, "", false);
+            collect(&mut projected, node, 0, "", 0);
         }
         let [Block::Paragraph { text, .. }] = projected.as_slice() else { panic!() };
         assert_eq!(text.value, body.trim_end());
@@ -4449,7 +4543,7 @@ mod tests {
             let [Node::Text(leaf)] = node.children().unwrap().as_slice() else { panic!() };
             let ptr = leaf.value.as_ptr();
             let len = leaf.value.len();
-            collect(&mut layout, node, 0, "", false);
+            collect(&mut layout, node, 0, "", 0);
             let Block::Paragraph { text, .. } = layout.last().unwrap() else { panic!() };
             assert_eq!(text.value.len(), len);
             assert!(text.spans.is_empty());
@@ -4654,7 +4748,7 @@ fn completed_wide_root_fences_preserve_the_full_gfm_projection() {
     fn full(source: &str) -> Vec<Block> {
         let Node::Root(root) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut out = Vec::new();
-        collect_children(&mut out, root.children, 0, "", false);
+        collect_children(&mut out, root.children, 0, "", 0);
         out
     }
     let first = "  let field = process(root, payload); // Заметка 🧪\n    ``` not a closure\n".repeat(3100);
@@ -4698,7 +4792,7 @@ fn introduced_large_table_matches_full_gfm_and_preserves_fallback() {
         assert!(introduced_table(&source).is_some());
         let Node::Root(root) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut full = Vec::new();
-        collect_children(&mut full, root.children, 0, "", false);
+        collect_children(&mut full, root.children, 0, "", 0);
         assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{full:?}"));
     }
     for rejected in [
@@ -4723,7 +4817,7 @@ fn open_wide_root_fences_match_full_gfm_and_keep_ambiguous_fallback() {
             assert!((256 * 1024 + 1..=1024 * 1024).contains(&source.len()));
             let Node::Root(root) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
             let mut full = Vec::new();
-            collect_children(&mut full, root.children, 0, "", false);
+            collect_children(&mut full, root.children, 0, "", 0);
             assert!(compact_large_fence(&source).is_some(), "{marker} {ending:?}");
             assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{full:?}"));
         }
@@ -4744,7 +4838,7 @@ fn very_wide_soft_wrapped_prose_matches_exact_gfm_blocks() {
     fn full(source: &str) -> Vec<Block> {
         let Node::Root(root) = to_mdast(source, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut out = Vec::new();
-        collect_children(&mut out, root.children, 0, "", false);
+        collect_children(&mut out, root.children, 0, "", 0);
         out
     }
     let paragraph = "The visible report retains the original sentence.\nПроверенный результат остался в истории. 🧪\n確認した行をそのまま表示します。";
@@ -4799,7 +4893,7 @@ fn table_conclusion_matches_full_gfm() {
                 let source = format!("{table}{separator}{conclusion}{ending}");
                 let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
                 let mut expected = Vec::new();
-                collect_children(&mut expected, doc.children, 0, "", false);
+                collect_children(&mut expected, doc.children, 0, "", 0);
                 assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{expected:?}"), "{conclusion:?} {separator:?} {ending:?}");
             }
         }
@@ -4824,7 +4918,7 @@ fn literal_intro_quote_preserves_full_gfm() {
         let actual = introduced_quote(&source).unwrap();
         let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
         let mut expected = Vec::new();
-        collect_children(&mut expected, doc.children, 0, "", false);
+        collect_children(&mut expected, doc.children, 0, "", 0);
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
         for tail in ["\nLazy continuation.", "\n>> nested", "\n> **rich**", "\n> malformed\r\n"] {
             let bad = format!("{source}{tail}");
@@ -4843,7 +4937,7 @@ fn table_report_with_intro_and_conclusion_matches_full_gfm() {
             let actual = introduced_table(&source).unwrap();
             let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
             let mut expected = Vec::new();
-            collect_children(&mut expected, doc.children, 0, "", false);
+            collect_children(&mut expected, doc.children, 0, "", 0);
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
         }
     }
@@ -4861,7 +4955,7 @@ fn wide_literal_reply_with_early_soft_break_matches_gfm() {
     let actual = wide_wrapped_prose(&input).unwrap();
     let Node::Root(doc) = to_mdast(&input, &ParseOptions::gfm()).unwrap() else { panic!() };
     let mut expected = Vec::new();
-    collect_children(&mut expected, doc.children, 0, "", false);
+    collect_children(&mut expected, doc.children, 0, "", 0);
     assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     for streaming in [false, true] {
         let mut cache = Cache::<String>::default();
@@ -4889,7 +4983,7 @@ fn mixed_literal_links_preserve_display_and_exact_gfm_fallback() {
             assert!(mixed_literal_http_paragraphs(&source).is_some());
             let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
             let mut full = Vec::new();
-            collect_children(&mut full, doc.children, 0, "", false);
+            collect_children(&mut full, doc.children, 0, "", 0);
             assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{full:?}"));
         }
         for bad in ["[x][ref]", "![Image](https://a.example/x)", "[x](https://a.example/x \"title\")", "[x](https://a.example/a&b)", "<https://a.example/a&b>", "[x](https://a.example) next <https://b.example>", "<https://a.example> next [x](https://b.example)", "<https://docs.example> www.example.org", "<https://docs.example>\r", "<https://docs.example> **rich**", "[[nested]](https://example.org)"] {
@@ -4911,12 +5005,12 @@ fn large_inline_html_moves_literal_bytes_and_preserves_style() {
                     let mut value = String::with_capacity(raw.len()+slack);
                     value.push_str(&raw);
                     let mut expected = Text::default();
-                    expected.add(prefix, style);
-                    expected.add(&raw, style);
-                    expected.add(" suffix.", style);
+                    expected.add(prefix, style.clone());
+                    expected.add(&raw, style.clone());
+                    expected.add(" suffix.", style.clone());
                     let mut actual = Text::default();
-                    actual.add(prefix, style);
-                    actual.append(Node::Html(markdown::mdast::Html { value, position: None }), style);
+                    actual.add(prefix, style.clone());
+                    actual.append(Node::Html(markdown::mdast::Html { value, position: None }), style.clone());
                     if prefix.is_empty() && raw.len() >= 16384 {
                         assert_eq!(actual.value.capacity(), raw.len());
                     }
@@ -4952,7 +5046,7 @@ fn formatted_intro_reuses_verified_list_rows_exactly() {
             let actual = introduced_rich_list(&source).unwrap();
             let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
             let mut expected = Vec::new();
-            collect_children(&mut expected, doc.children, 0, "", false);
+            collect_children(&mut expected, doc.children, 0, "", 0);
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
             assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{expected:?}"));
         }
@@ -4979,7 +5073,7 @@ fn large_html_cells_move_exact_literal_bytes_and_capacity() {
                 nodes.push(Node::Text(markdown::mdast::Text { value: prefix.into(), position: None }));
             }
             nodes.push(node);
-            let text = table_cell(nodes);
+            let text = paragraph_text(nodes).value;
             assert_eq!(text, format!("{prefix}{html}"));
             if prefix.is_empty() {
                 assert_eq!(text.capacity(), html.len());
@@ -5013,12 +5107,45 @@ fn literal_list_conclusion_preserves_verified_items_and_full_gfm() {
                 assert!(literal_list_with_conclusion(&source).is_some());
                 let Node::Root(doc) = to_mdast(&source, &ParseOptions::gfm()).unwrap() else { panic!() };
                 let mut expected = Vec::new();
-                collect_children(&mut expected, doc.children, 0, "", false);
+                collect_children(&mut expected, doc.children, 0, "", 0);
                 assert_eq!(format!("{:?}", parse_blocks(&source)), format!("{expected:?}"));
             }
         }
         for bad in ["Conclusion [reference]", "Conclusion <b>HTML</b>", "Conclusion.\nExtra.", "  Continuation.", "Conclusion.\r", "# Heading"] {
             assert!(literal_list_with_conclusion(&format!("{list}\n\n{bad}")).is_none(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rich_links_and_safe_navigation() {
+    let source = "> Outer\n> > Inner\n\n| [**имя**][id] | `x` |\n|:-|-:|\n| ~~s~~ | ![alt](https://test/img) |\n\n[id]: https://example.org/a";
+    let blocks = parse_blocks(source);
+    let [Block::Paragraph { quote: 1, .. }, Block::Paragraph { quote: 2, .. }, Block::Table(rows, _, _)] = blocks.as_slice() else { panic!("{blocks:?}") };
+    assert!(rows.spans(0, 0)[0].1.bold && rows.spans(0, 1)[0].1.code);
+    assert_eq!(rows.spans(0, 0)[0].1.target.as_deref(), Some("https://example.org/a"));
+    assert!(rows.spans(1, 0)[0].1.strike);
+    assert_eq!(rows.spans(1, 1)[0].1.target.as_deref(), Some("https://test/img"));
+    assert!(web_url("HTTPS://example.org/a#fragment").is_some());
+    for bad in ["file:///private", "intent://app", "javascript:x", "https:/example.org", "https:///host",
+        "https://user@example.org", "https://x\\@evil", "http://example.org\n", "content://provider"] {
+        assert!(web_url(bad).is_none(), "{bad}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn named_code_restores_only_the_physical_closing_separator() {
+    for count in [1, 5000] {
+        for eol in ["\n", "\r\n"] {
+            let body = "ls -l".repeat(count);
+            for end in ["```", ""] {
+                let source = format!("```sh{eol}{body}{eol}{end}");
+                let blocks = parse_blocks(&source);
+                let [Block::Code(_, _, place)] = blocks.as_slice() else { panic!() };
+                assert_eq!(place.copy_suffix(&source), if end.is_empty() { "" } else { eol });
+            }
         }
     }
 }

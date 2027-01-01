@@ -44,8 +44,8 @@ pub(crate) struct DisplayToolDetail {
 impl From<ToolDetail> for DisplayToolDetail {
     fn from(mut detail: ToolDetail) -> Self {
         // Enforce the server's per-block limit locally as well. Even with
-        // every live tool open, retained detail text stays under 3.2 MiB.
-        const LIMIT: usize = 16 * 1024;
+        // every live tool open, retained detail text stays under 8 MiB.
+        const LIMIT: usize = 40_000;
         for text in [&mut detail.subject, &mut detail.output] {
             if text.len() > LIMIT {
                 text.truncate(text.floor_char_boundary(LIMIT));
@@ -2483,7 +2483,7 @@ mod tests {
     fn selected_title_never_borrows_another_watch_or_overwrites_a_live_rename() {
         let cards = [crate::session_catalog::SessionEntry {
             id: "b".to_owned(), title: "Из каталога".to_owned(), workspace: "Проект".to_owned(),
-            project: Uuid::from_u128(1), running: false, pending: 0,
+            project: Uuid::from_u128(1), archived: false, running: false, pending: 0,
         }];
         let mut thread = Thread::default();
         thread.tail.chat = "a".into();
@@ -2848,12 +2848,12 @@ mod tests {
     #[test]
     fn each_retained_detail_block_is_bounded_on_utf8_boundaries() {
         let detail = DisplayToolDetail::from(ToolDetail {
-            subject: "a".repeat(16 * 1024 - 1) + "界",
-            output: "b".repeat(17 * 1024),
+            subject: "a".repeat(40_000 - 1) + "界",
+            output: "b".repeat(40_001),
             truncated: false,
         });
-        assert_eq!(detail.subject.original().len(), 16 * 1024 - 1);
-        assert_eq!(detail.output.original().len(), 16 * 1024);
+        assert_eq!(detail.subject.original().len(), 40_000 - 1);
+        assert_eq!(detail.output.original().len(), 40_000);
         assert!(detail.truncated);
     }
 
