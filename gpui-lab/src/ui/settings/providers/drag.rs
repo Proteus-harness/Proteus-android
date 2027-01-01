@@ -53,13 +53,6 @@ fn slot(
 }
 
 impl Chat {
-    // The visible padding stays on the shared row; only the hit slot grows.
-    fn provider_pitch(&self, w: &Window) -> Pixels {
-        w.pixel_snap(
-            (w.rem_size() * (paint::ROW_HEIGHT / 16.) + px(1.)).max(self.form_height()),
-        )
-    }
-
     pub(in crate::ui) fn advance_provider_drag(&mut self, w: &Window, cx: &mut Context<Self>) {
         if !self.providers_open() {
             return;
@@ -87,7 +80,8 @@ impl Chat {
         let scroll = self.provider_view.list.0.borrow().base_handle.clone();
         let b = scroll.bounds();
         let at = drag.at;
-        let edge = self.provider_pitch(w).min(b.size.height / 4.);
+        let pitch = ProviderLayout::new(w, self.form_height()).pitch;
+        let edge = pitch.min(b.size.height / 4.);
         if !b.contains(&at) || edge <= px(0.) {
             return;
         }
@@ -111,6 +105,7 @@ impl Chat {
         ticket: &Rc<Ticket>,
         m: usize,
         label: Div,
+        layout: ProviderLayout,
         cx: &Context<Self>,
     ) -> Div {
         let entity = cx.entity();
@@ -137,8 +132,7 @@ impl Chat {
                             }
                             let handle = chat.provider_view.list.0.borrow().base_handle.clone();
                             let b = handle.bounds();
-                            let top =
-                                b.top() + handle.offset().y + chat.provider_pitch(w) * m as f32;
+                            let top = b.top() + handle.offset().y + layout.pitch * m as f32;
                             chat.provider_view.drag = Some(Moving {
                                 ticket: ticket.clone(),
                                 source: m,
@@ -159,13 +153,15 @@ impl Chat {
             .left(-px(16.))
             .right(-px(4.))
             .top(-px(7.))
-            .bottom(-px(7.)),
+            .bottom(-px(7.))
+            // The stacked ID already fills its slot. Don't overlap the controls below.
+            .when(layout.stacked, |d| d.top_0().bottom_0().left(-px(8.)).right(-px(8.))),
         )
     }
 
     // Finish on the list, not the row: after auto-scroll the source may
     // already have been unmounted. Cancel / outside / same slot are no-ops.
-    fn drag_listener(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn drag_listener(&self, pitch: Pixels, cx: &Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         canvas(
             |_, _, _| (),
@@ -197,7 +193,7 @@ impl Chat {
                                 .models
                                 .len();
                             if let Some((target, after)) =
-                                slot(&handle, event.position, chat.provider_pitch(w), count)
+                                slot(&handle, event.position, pitch, count)
                             {
                                 let to = insertion(drag.source, target, after);
                                 if drag.source != to {
@@ -223,10 +219,10 @@ impl Chat {
         &self,
         ticket: Rc<Ticket>,
         count: usize,
-        w: &Window,
+        layout: ProviderLayout,
         cx: &Context<Self>,
     ) -> Div {
-        let pitch = self.provider_pitch(w);
+        let pitch = layout.pitch;
         let view = &self.provider_view;
         let scroll = view.list.0.borrow().base_handle.clone();
         let target = view
@@ -248,7 +244,7 @@ impl Chat {
                             return div().h(pitch);
                         };
                         let mut row = chat
-                            .provider_row(&ticket, model, m, cx)
+                            .provider_row(&ticket, model, m, layout, cx)
                             .h(pitch)
                             .when(m > 0, |r| r.border_t_1().border_color(transparent_black()));
                         if let Some(drag) = drag {
@@ -293,7 +289,7 @@ impl Chat {
             .relative()
             .child(list)
             .child(fades::panel(scroll.clone(), theme().group))
-            .child(self.drag_listener(cx));
+            .child(self.drag_listener(pitch, cx));
         let mut host = col().min_h_0().relative().child(card);
         if let Some(drag) = &view.drag
             && let Some(c) = &self.providers
@@ -307,7 +303,11 @@ impl Chat {
                 .py_2()
                 .text_sm()
                 .overflow_hidden()
-                .child(div().truncate().child(SharedString::from(id.as_str())));
+                .when_else(
+                    layout.stacked,
+                    |d| d.px_2().py_1().child(self.model_label(id)),
+                    |d| d.child(div().truncate().child(SharedString::from(id.as_str()))),
+                );
             host = host.child(
                 lifted(
                     face,

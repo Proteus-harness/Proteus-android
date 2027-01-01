@@ -33,22 +33,51 @@ impl RenderOnce for ModelCaret {
 #[derive(IntoElement)]
 struct Faded(SharedString);
 
-// Leave both rings, the speed reading and the volume label room on
-// narrow screens. Below the minimum readable model width let the groups
-// wrap, rather than eating the rest of the model name or shrinking hits.
+// Measure the *current* neighbouring labels, not an assumed number of
+// characters. In particular the live speed and the session volume can both
+// change without a change to the widget layout.
 #[derive(IntoElement)]
-struct DockModel(Div, f32);
+struct DockModel {
+    caption: SharedString,
+    model_end: usize,
+    scale: f32,
+    speed: SharedString,
+    volume: UsageFace,
+    rings: [indicators::Ring; 2],
+}
 
 impl RenderOnce for DockModel {
     fn render(self, w: &mut Window, _: &mut App) -> impl IntoElement {
         let safe = safe_area(w);
         let width = w.viewport_size().width - safe.left - safe.right;
         let margins = if w.viewport_size().width < w.rem_size() * 30. { 1.5 } else { 3. };
-        let room = width - w.rem_size() * (margins + 1.25);
-        // Two square indicators, two labelled faces, and model padding.
-        let square = metrics::COMPACT_ROW_HEIGHT;
-        let reserve = px((2. * (square + 4.) + 2. * 6. * metrics::WidgetBar::Composer.font() + 14.) * self.1);
-        self.0.max_w((room - reserve).clamp(px(112. * self.1), px(240. * self.1)))
+        // chat_column, dock(mx_3 + border), activity_strip(px_2 + gap_1).
+        let room = width - w.rem_size() * (margins + 1.5 + 1.25) - px(2.);
+        let style = w.text_style();
+        let font = style.font_size.to_pixels(w.rem_size());
+        let measure = |s: SharedString| {
+            let run = style.to_run(s.len());
+            w.text_system().shape_line(s, font, &[run], None).width().ceil()
+        };
+        let scale = self.scale;
+        let volume = match self.volume {
+            UsageFace::Title => px(18. * scale) + measure("Объём".into()),
+            UsageFace::Icon => px(22. * scale),
+            UsageFace::Text(value) => measure(value.into()),
+        };
+        let rings = self.rings.into_iter().map(|ring| {
+            if ring == indicators::Ring::Number { measure("100%".into()) } else { px(22. * scale) }
+        }).fold(px(0.), |a, b| a + b);
+        let slots = px(5. * (2. * metrics::WidgetBar::Composer.inset() + 8. * scale));
+        let budget = (room - slots - volume - rings - measure(self.speed))
+            .clamp(px(112. * scale), px(240. * scale));
+        // Never leave a separator followed by an arbitrary fragment of the
+        // effort. The complete level remains on the model's first tap.
+        let mut label = self.caption;
+        if self.model_end < label.len() && measure(label.clone()) > budget {
+            label = SharedString::from(&label[..self.model_end]);
+        }
+        row().min_w_0().max_w(budget).child(Faded(label))
     }
 }
 
@@ -190,24 +219,20 @@ impl Chat {
     ) -> Div {
         let scale = self.widget_scale();
         let header = strip.0 == Lane::Header;
-        let body = self.badge_content(id, turn, sample);
         let dense = strip.0 == Lane::Dock && id == Widget::Model
             && self.look.widgets.0.iter().all(|p| p.lane == Lane::Dock && self.visible(p, turn));
+        let body = self.badge_content(id, turn, sample, dense);
         strip.bar().face(scale)
             .rounded(self.control_radius())
             .line_height(px(20. * scale))
             .text_color(rgb(if header { theme().quiet } else { theme().ink }))
-            .child(if dense {
-                DockModel(body, scale).into_any_element()
-            } else {
-                body.when(!header, |d| d.max_w(px(240. * scale))).into_any_element()
-            })
+            .child(body.when(!header, |d| d.max_w(px(240. * scale))))
             .when(header && id == Widget::Model, |d| {
                 d.child(ModelCaret(matches!(self.panel, Some(Panel::Models | Panel::ModelList))))
             })
     }
 
-    fn badge_content(&self, id: Widget, turn: Option<&wire::TurnInfo>, sample: bool) -> Div {
+    fn badge_content(&self, id: Widget, turn: Option<&wire::TurnInfo>, sample: bool, dense: bool) -> Div {
         let scale = self.widget_scale();
         let mut body = row()
             .min_w_0()
@@ -217,10 +242,21 @@ impl Chat {
             Widget::Model if self.model_blocked() => "Model".into(),
             Widget::Model => {
                 let caption = self.thread.caption();
-                if self.thread.settings.iter().find(|f| f.id == "model")
+                if let Some(name) = self.thread.settings.iter().find(|f| f.id == "model")
                     .and_then(|field| self.thread.model_menu_label(field))
-                    .is_some_and(|name| !name.trim().is_empty())
+                    .filter(|name| !name.trim().is_empty())
                 {
+                    if dense {
+                        let prefs = &self.look.indicators;
+                        let state = &self.thread.tail;
+                        let model_end = crate::layout::model_prefix(&caption, name);
+                        return body.child(DockModel {
+                            caption: caption.into(), model_end, scale,
+                            speed: prefs.speed_label(turn, state.live_usage.as_ref()).into(),
+                            volume: prefs.usage_face(state.session_usage.as_ref(), state.cache.as_ref()),
+                            rings: [prefs.context, prefs.quota],
+                        });
+                    }
                     caption.into()
                 } else {
                     "Model".into()

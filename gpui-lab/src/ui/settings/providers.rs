@@ -11,6 +11,35 @@ use wire::{PickerCatalog, PickerChange, PickerModel};
 pub(in crate::ui) use drag::ProviderView;
 const PAGE: Page = Page::Tab(Tab::Providers);
 
+// UniformList needs the same pitch even when some models have no effort menu.
+#[derive(Clone, Copy)]
+struct ProviderLayout {
+    stacked: bool,
+    tight: bool,
+    pitch: Pixels,
+}
+
+impl ProviderLayout {
+    fn new(w: &Window, height: Pixels) -> Self {
+        let safe = safe_area(w);
+        let width = w.viewport_size().width - safe.left - safe.right;
+        // Both breakpoints are well below the two-pane settings threshold.
+        let stacked = width < w.rem_size() * 20.;
+        let tight = width < w.rem_size() * 14.;
+        let pitch = if stacked {
+            // One 20px ID line, 4px on either side, controls and separator.
+            height + px(28.) + px(1.)
+        } else {
+            (w.rem_size() * (paint::ROW_HEIGHT / 16.) + px(1.)).max(height)
+        };
+        Self {
+            stacked,
+            tight,
+            pitch: w.pixel_snap(pitch),
+        }
+    }
+}
+
 // A late gesture must never affect the row that took its place. Keep a
 // single immutable ticket per list render, not a clone of the model catalog.
 #[derive(Clone, PartialEq, Eq)]
@@ -114,6 +143,7 @@ impl Chat {
         &self,
         catalog: &PickerCatalog,
         ticket: &Rc<Ticket>,
+        layout: ProviderLayout,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let scroll = &self.provider_view.tabs;
@@ -126,6 +156,7 @@ impl Chat {
                 let active = p == ticket.provider;
                 let name = SharedString::from(provider.name.as_str());
                 let tab = shared::tab_target(row(), false, rgb(theme().tab_ink).into())
+                    .when(layout.stacked, |d| d.max_w_full().px_2().gap_1())
                     .id(("provider-tab", p))
                     .group("provider-tab")
                     .role(Role::Tab)
@@ -161,6 +192,7 @@ impl Chat {
     }
 
     pub(super) fn provider_options(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let layout = ProviderLayout::new(w, self.form_height());
         let busy = self.picker_busy() || self.connecting;
         let reload = (!self.demo && self.link.is_some() && self.active.is_some()).then(|| {
             let item = self.setting_icon(
@@ -172,6 +204,7 @@ impl Chat {
             );
             if busy {
                 return row()
+                    .flex_none()
                     .size(self.form_height())
                     .justify_center()
                     .child(motion::spinner(14., theme().quiet))
@@ -192,6 +225,8 @@ impl Chat {
             .max_w(px(752.))
             .p_4()
             .gap_1p5()
+            .when(layout.stacked, |d| d.p_2())
+            .when(layout.tight, |d| d.p_1().gap_1())
             .children(self.problem(cx))
             .children(self.receipt(cx));
         let surface = col()
@@ -216,18 +251,19 @@ impl Chat {
                 );
             }
         };
-        let tabs = self.provider_tabs(catalog, &ticket, cx);
+        let tabs = self.provider_tabs(catalog, &ticket, layout, cx);
         let count = catalog.providers[ticket.provider].models.len();
         let header = shared::section_header(
             paint::TITLE,
-            (count > 0).then(|| paint::HINT.into()),
+            // The fixed header must leave vertical space for the scrolling list.
+            (count > 0 && !layout.stacked).then(|| paint::HINT.into()),
             None::<Div>,
             rgb(theme().quiet).into(),
         );
         let list = if count == 0 {
             self.card().child(small().px_4().py_2().child(paint::EMPTY))
         } else {
-            self.provider_list(ticket, count, w, cx)
+            self.provider_list(ticket, count, layout, cx)
         };
         pane.child(
             row()
@@ -253,6 +289,7 @@ impl Chat {
         ticket: &Rc<Ticket>,
         model: &PickerModel,
         m: usize,
+        layout: ProviderLayout,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let mut hash = DefaultHasher::new();
@@ -268,13 +305,18 @@ impl Chat {
                 copied,
                 metrics::FACE_HEIGHT,
             )
-            .size(px(metrics::FACE_HEIGHT));
+            .size(px(metrics::FACE_HEIGHT))
+            .when(layout.stacked, |d| d.h(self.form_height()));
         let copy = ticket.button(copy, cx, move |_, chat, _, cx| {
             chat.copy(id.clone(), key, false, cx)
         });
         let effort = (!model.efforts.is_empty()).then(|| {
             let count = model.efforts.iter().filter(|e| e.visible).count();
-            let label = paint::effort_label(count, model.efforts.len());
+            let label = if layout.tight {
+                format!("{count}/{}", model.efforts.len())
+            } else {
+                paint::effort_label(count, model.efforts.len())
+            };
             let nav = PickerNav {
                 provider: Some(ticket.name.clone()),
                 model: Some(model.id.clone()),
@@ -285,14 +327,9 @@ impl Chat {
             } else {
                 Rc::default()
             };
-            let trigger = self.selector_trigger(
-                "model-effort",
-                label.into(),
-                "Effort",
-                open,
-                anchor.clone(),
-                cx,
-            );
+            let trigger = self
+                .selector_trigger("model-effort", label.into(), "Effort", open, anchor.clone(), cx)
+                .when(layout.tight, |d| d.aria_label(paint::effort_label(count, model.efforts.len())));
             ticket.button(trigger, cx, move |_, chat, _, cx| {
                 chat.settings_nav.picker = nav.clone();
                 chat.settings_nav.menu = ScrollHandle::new();
@@ -309,15 +346,24 @@ impl Chat {
             .aria_label(format!("{}: {}", paint::VISIBLE, model.id))
             .aria_toggled(visible.into())
             .h(px(metrics::FACE_HEIGHT))
+            .when(layout.stacked, |d| d.h(self.form_height()))
             .child(toggle(visible, self.radii(), cx));
         let toggle = ticket.button(toggle, cx, move |t, chat, w, cx| {
             t.edit(chat, m, PickerChange::Visible { visible: !visible }, w, cx);
         });
-        // The ID yields first. At high UI scales also let the effort label
-        // shrink rather than pushing the switch past the card's right inset.
-        let controls = paint::model_controls(copy, effort, toggle).flex_initial().min_w_0();
-        let label = self.drag_label(ticket, m, self.model_label(&model.id), cx);
+        let controls = paint::model_controls(copy, effort, toggle)
+            .min_w_0()
+            .when(!layout.stacked, |d| d.flex_initial())
+            .when(layout.stacked, |d| d.w_full().gap_1().justify_between());
+        let label = self.model_label(&model.id);
+        let label = if layout.stacked {
+            row().w_full().child(label.w_full())
+        } else {
+            label
+        };
+        let label = self.drag_label(ticket, m, label, layout, cx);
         paint::model_row(label, controls, visible, rgb(theme().quiet).into())
+            .when(layout.stacked, |d| d.flex_col().gap_0().px_2().py_0())
             .id(("provider-model", key))
             .aria_label(model.id.clone())
     }
@@ -336,6 +382,7 @@ impl Chat {
         };
         let model = &catalog.providers[p].models[m];
         let natural = w.rem_size() * (paint::EFFORT_WIDTH / 16.);
+        let tight = ProviderLayout::new(w, self.form_height()).tight;
         self.settings_popup(
             frame,
             w,
@@ -346,10 +393,15 @@ impl Chat {
                 let level = &model.efforts[index];
                 let visible = level.visible;
                 let ticket = ticket.clone();
-                let slot = paint::effort_row(
-                    self.model_label(&level.name),
-                    toggle(visible, self.radii(), cx),
-                );
+                // Fixed-width ID labels truncate in the catalog. In a very
+                // narrow menu the row can grow, so keep the whole level name.
+                let label = if tight {
+                    div().min_w_0().child(level.name.clone())
+                } else {
+                    self.model_label(&level.name)
+                };
+                let slot = paint::effort_row(label, toggle(visible, self.radii(), cx))
+                    .when(tight, |d| d.gap_1());
                 self.settings_option(("effort-visible", index), slot)
                     .role(Role::MenuItemCheckBox)
                     .aria_label(level.name.clone())

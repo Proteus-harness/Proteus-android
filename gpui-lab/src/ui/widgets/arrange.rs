@@ -214,8 +214,13 @@ impl Chat {
             .when(!active, |d| {
                 d.group_active("widget", |d| d.bg(rgb(theme().hover)))
             });
+        // Read the painted face, not the larger touch slot. In Large rows
+        // 8px of vertical hit slop used to double the 8px menu separation.
+        let face_bounds = Rc::new(Cell::new(None));
+        let measured = face_bounds.clone();
         self.widget_slot(strip)
             .relative()
+            .on_children_prepainted(move |bounds, _, _| measured.set(bounds.last().copied()))
             .id(("badge", id as usize))
             .group("widget")
             .role(Role::Button)
@@ -231,7 +236,10 @@ impl Chat {
                 {
                     return;
                 }
-                if let Some(anchor) = chat.geometry.visible(p) {
+                if let Some(slot) = chat.geometry.visible(p)
+                    && let Some(anchor) = face_bounds.get().map(|b| b.intersect(&slot))
+                    && !anchor.is_empty()
+                {
                     chat.open_widget(id, anchor, p.lane == Lane::Header, w, cx);
                 }
             }))

@@ -1,6 +1,6 @@
 //! The side rail owns the header, footer and IME. Only the rows scroll.
 use super::*;
-use crate::session_catalog::{SessionLayout, SessionLine, project_caption};
+use crate::session_catalog::{SessionActivity, SessionLayout, SessionLine, project_caption};
 
 impl Chat {
     // UniformList measures one slot for all projects, sessions and retired rows.
@@ -8,21 +8,27 @@ impl Chat {
         row().w_full().min_w_0().h(px(self.look.rows().session))
     }
 
+    pub(super) fn session_activity(&self) -> SessionActivity {
+        SessionActivity::new(self.demo, self.loading, self.pending)
+    }
+
+    fn can_select_session(&self) -> bool {
+        self.panel == Some(Panel::Sessions) && self.can_browse()
+            && !self.rail.dragging() && self.session_activity().selectable
+    }
+
     pub(in crate::ui) fn first_search_hit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.panel != Some(Panel::Sessions) || !self.show_search
-            || self.search.text.trim().is_empty() || self.search.marked.is_some() || self.loading {
+        if !self.can_select_session() || !self.show_search
+            || self.search.text.trim().is_empty() || self.search.marked.is_some() {
             return;
         }
         let groups = self.session_groups.get_or_init(|| crate::catalog::session_groups(&self.sessions));
         let drawer = self.session_search.get_mut();
         drawer.select(self.active.as_deref());
         let layout = drawer.rows(&self.sessions, groups, &self.search.text, &self.session_collapsed);
-        for row in 0..layout.len {
-            if let Some(SessionLine::Chat(i)) = layout.line(row, groups) {
-                let id = self.sessions[i].id.clone();
-                self.select_from_sessions(id.as_str(), i, self.visit, w, cx);
-                break;
-            }
+        if let Some(i) = layout.first_visible_hit() {
+            let id = self.sessions[i].id.clone();
+            self.select_from_sessions(id.as_str(), i, self.visit, w, cx);
         }
     }
 
@@ -254,7 +260,9 @@ impl Chat {
             .active(|s| s.bg(rgb(theme().ink).opacity(0.08)))
             .child(face)
             .on_click(cx.listener(move |chat, _, w, cx| {
-                chat.select_from_sessions(id.as_str(), i, visit, w, cx)
+                if chat.can_select_session() {
+                    chat.select_from_sessions(id.as_str(), i, visit, w, cx);
+                }
             }))
     }
 }

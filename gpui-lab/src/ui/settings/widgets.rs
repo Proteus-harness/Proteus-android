@@ -4,8 +4,10 @@ use crate::indicators::Preferences;
 use crate::layout::{Layout, reorder::Strip};
 
 impl Chat {
-    pub(super) fn widget_options(&self, compact: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn widget_options(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let height = self.form_height();
+        let compact = width < px(352.);
+        let tight = width < px(270.);
         let mut rows = self.card();
         // Dragging in chat changes placement, never the order of settings.
         for (widget, glyph) in [
@@ -23,16 +25,20 @@ impl Chat {
                 .line_height(px(16.))
                 .text_color(rgb(theme().quiet))
                 .child(placement.location());
-            let caption = shared::setting_title().flex_1().min_w_0().child(
-                shared::package_heading(
-                    shared::package_icon(icon(glyph, metrics::PACKAGE_ICON, theme().quiet))
-                        .when(compact, |d| d.size(px(metrics::PACKAGE_ICON))),
-                    div().min_w_0().line_height(px(18.)).child(title),
-                    Some(location),
-                )
-                .when(compact, |d| d.gap_2()),
-            );
-            let caption = caption
+            let package = shared::package_heading(
+                shared::package_icon(icon(glyph, metrics::PACKAGE_ICON, theme().quiet))
+                    .when(compact, |d| d.size(px(metrics::PACKAGE_ICON))),
+                div().min_w_0().line_height(px(18.)).child(title),
+                Some(location),
+            )
+            .when(compact, |d| d.gap_2())
+            .when(tight, |d| d.gap_1());
+            // Wrap the controls before the icon and chevron crowd out the name.
+            let caption = shared::setting_title()
+                .flex_1()
+                .flex_basis(px(140.))
+                .when(tight, |d| d.gap_1().min_h(height))
+                .child(package)
                 .id(("widget-settings", widget as usize))
                 .role(Role::Button)
                 .aria_label(title)
@@ -99,8 +105,11 @@ impl Chat {
             rows = rows.child(cell(
                 shared::setting_line()
                     .min_h(height)
+                    .when(tight, |d| d.px_2())
+                    .flex_wrap()
+                    .justify_end()
                     .child(caption)
-                    .child(shared::item_controls().flex_none().child(pin).child(switch)),
+                    .child(shared::item_controls().flex_none().max_w_full().child(pin).child(switch)),
                 widget != Widget::Model,
             ));
         }
@@ -110,6 +119,7 @@ impl Chat {
             .child(
                 row()
                     .min_h(height)
+                    .flex_wrap()
                     .justify_between()
                     .child(heading("Расположение").min_w_0())
                     .when(changed, |d| {
@@ -122,7 +132,7 @@ impl Chat {
                                 chat.persist();
                                 cx.notify();
                             },
-                        ))
+                        ).ml_auto())
                     }),
             )
             .child(rows)

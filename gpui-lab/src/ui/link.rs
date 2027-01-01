@@ -452,7 +452,7 @@ impl Chat {
         // old read-only transcript painted until we have an authenticated
         // replacement. The new watch UUID invalidates old paging handles.
         let resume = self.active.as_ref() == Some(&id) && self.thread.tail.chat == id;
-        if !resume && self.ready && self.active.as_deref() == Some(&self.thread.tail.chat) {
+        if !resume {
             self.remember_place();
         }
         self.copying = None;
@@ -484,9 +484,6 @@ impl Chat {
         self.os.desktop_watching(self.visit);
         if !resume {
             self.reset_transcript();
-            if let Some(index) = self.bookmarks.iter().position(|(key, _)| key == &id) {
-                self.returning = self.bookmarks.remove(index).map(|(_, at)| (at, 8));
-            }
             self.list.set_follow_mode(FollowMode::Tail);
         } else {
             self.thread.cancel_tool_detail();
@@ -582,7 +579,13 @@ impl Chat {
                             } else if summary.running_changed {
                                 chat.session_search.get_mut().invalidate_activity();
                             }
-                            chat.replace(state, !chat.ready && !resume, w, cx);
+                            let first = !chat.ready && !resume;
+                            chat.replace(state, first, w, cx);
+                            if first {
+                                chat.returning = crate::session_catalog::take_bookmark(
+                                    &mut chat.bookmarks, chat.active.as_deref(), &chat.thread.tail.chat,
+                                );
+                            }
                             chat.ready = true;
                             chat.retry = 0;
                             if failure.is_none() {

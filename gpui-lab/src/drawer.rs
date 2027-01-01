@@ -41,6 +41,9 @@ struct Settle {
 pub struct Drawer {
     position: f32,
     drag: Option<Drag>,
+    // Release can run before an already dispatched Android Back. Keep the
+    // swipe as its owner until the closed frame, even at zero distance.
+    closing_swipe: bool,
     settle: Option<Settle>,
 }
 
@@ -49,8 +52,13 @@ impl Drawer {
         self.drag.is_some()
     }
 
+    pub fn owns_back(&self) -> bool {
+        self.dragging() || self.closing_swipe
+    }
+
     pub fn begin(&mut self, open: bool, width: f32, now: Instant) {
         self.settle = None;
+        self.closing_swipe = false;
         self.drag = Some(Drag {
             started_open: open,
             width,
@@ -77,7 +85,9 @@ impl Drawer {
     }
 
     pub fn cancel(&mut self) {
-        self.drag = None;
+        if let Some(drag) = self.drag.take() {
+            self.closing_swipe = !drag.started_open;
+        }
     }
 
     pub fn release(&mut self, now: Instant) -> Option<bool> {
@@ -90,13 +100,15 @@ impl Drawer {
         let fast = drag.recent.abs() >= 16.
             && now.duration_since(drag.last) < Duration::from_millis(80)
             && drag.recent.abs() / now.duration_since(drag.since).as_secs_f32().max(0.035) >= 550.;
-        Some(if fast && fraction * drag.width >= 36. {
+        let open = if fast && fraction * drag.width >= 36. {
             drag.recent > 0.
         } else if fraction >= 0.38 {
             !drag.started_open
         } else {
             drag.started_open
-        })
+        };
+        self.closing_swipe = !open;
+        Some(open)
     }
 
     pub fn frame(&mut self, open: bool, motion: bool, now: Instant) -> (f32, bool) {
@@ -107,6 +119,9 @@ impl Drawer {
             self.cancel();
         }
         let target = destination(open);
+        if open || !motion || self.position == target {
+            self.closing_swipe = false;
+        }
         if !motion || self.position == target {
             self.position = target;
             self.settle = None;
@@ -121,6 +136,7 @@ impl Drawer {
         }
         let step = self.settle.as_ref().unwrap();
         if !step.clock.running(now) {
+            self.closing_swipe = false;
             self.settle = None;
             self.position = target;
             return (target, false);
@@ -171,6 +187,46 @@ mod tests {
         assert_eq!(d.release(t + MS * 442), None);
         assert_eq!(d.frame(true, false, t + MS * 443), (1., false));
     }
+    #[test]
+    fn back_cancels_the_drag_before_release_and_leaves_the_starting_panel_intact() {
+        let t = Instant::now();
+        for open in [false, true] {
+            let mut d = Drawer::default();
+            d.frame(open, false, t);
+            d.begin(open, 320., t);
+            d.shift(if open { -280. } else { 280. }, t + MS * 50);
+            assert!(d.owns_back());
+            d.cancel();
+            assert!(!d.dragging());
+            d.shift(80., t + MS * 51);
+            assert_eq!(d.release(t + MS * 52), None);
+            assert_eq!(d.frame(open, false, t + MS * 53), (destination(open), false));
+            assert!(!d.owns_back());
+        }
+    }
+
+    #[test]
+    fn released_swipe_owns_queued_back_until_closed_but_click_dismissal_does_not() {
+        let t = Instant::now();
+        for (open, dx) in [(false, 48.), (true, -280.), (true, -320.)] {
+            let mut d = Drawer::default();
+            d.frame(open, false, t);
+            d.begin(open, 320., t);
+            d.shift(dx, t + MS * 50);
+            assert_eq!(d.release(t + MS * 300), Some(false));
+            assert!(d.owns_back());
+            d.cancel();
+            let (_, settling) = d.frame(false, true, t + MS * 301);
+            assert_eq!(d.owns_back(), settling);
+            assert_eq!(d.frame(false, true, t + MS * 900), (0., false));
+            assert!(!d.owns_back());
+        }
+        let mut d = Drawer::default();
+        d.frame(true, false, t);
+        d.frame(false, true, t + MS);
+        assert!(!d.owns_back());
+    }
+
     #[test]
     fn short_flick_is_distinct_from_a_slow_tug_and_fling_ticks() {
         let t = Instant::now();

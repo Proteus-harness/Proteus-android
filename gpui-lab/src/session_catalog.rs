@@ -4,11 +4,31 @@ use crate::catalog::{SessionGroup, SessionSearch};
 use crate::wire::{Chat, State};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
     rc::Rc,
 };
 use uuid::Uuid;
+
+// Only a matching watch can consume a saved place. A selection is tentative:
+// the user may leave again before its first snapshot (or the watch may fail).
+pub(crate) fn take_bookmark<T>(
+    places: &mut VecDeque<(String, T)>, active: Option<&str>, owner: &str,
+) -> Option<(T, u8)> {
+    if active != Some(owner) { return None; }
+    let index = places.iter().position(|(id, _)| id == owner)?;
+    places.remove(index).map(|(_, anchor)| (anchor, 8))
+}
+
+pub(crate) fn save_bookmark<T>(
+    places: &mut VecDeque<(String, T)>, owner: &str, place: Option<T>,
+) {
+    places.retain(|(id, _)| id != owner);
+    if let Some(anchor) = place {
+        places.push_front((owner.to_owned(), anchor));
+        places.truncate(32);
+    }
+}
 
 pub(crate) struct SessionEntry<T> {
     pub id: T,
@@ -136,6 +156,13 @@ pub(crate) enum SessionLine {
 }
 
 impl SessionLayout {
+    // Enter follows display order: open projects first, then the archive
+    // only when it actually shows a matching row. Never open a folded hit.
+    pub fn first_visible_hit(&self) -> Option<usize> {
+        self.sections.iter().find(|section| section.open).map(|section| section.first)
+            .or_else(|| self.archive.first().copied().filter(|_| self.len > self.archive_start + 1))
+    }
+
     // Place Archive above the projects without moving the cached project
     // ranges. In search, rank live hits first (including the Enter key).
     pub fn drawer_row(&self, row: usize, searching: bool) -> usize {
@@ -230,6 +257,19 @@ impl SessionLayout {
     }
 }
 
+// A read can be superseded by a new visit. A write must finish first.
+// The offline example only dismisses the drawer; it never changes watches.
+pub(crate) struct SessionActivity {
+    pub busy: bool,
+    pub selectable: bool,
+}
+
+impl SessionActivity {
+    pub fn new(demo: bool, loading: bool, pending: bool) -> Self {
+        Self { busy: !demo && (loading || pending), selectable: demo || !pending }
+    }
+}
+
 /// Lives beside the catalog's search and activity invalidation points.
 /// Selection, requests and drafts remain live; wide collapsed activity
 /// observations are retired independently of the positional layout.
@@ -241,6 +281,7 @@ pub(crate) struct SessionDrawer {
     search: SessionSearch,
     query: String,
     search_collapsed: HashSet<Uuid>,
+    search_archive_collapsed: bool,
     layout: Option<Rc<SessionLayout>>,
     // A fold retires row addresses immediately but leaves the exact
     // membership available until the next layout.
@@ -263,8 +304,10 @@ impl SessionDrawer {
             if !self.expanded.remove(&project) {
                 self.expanded.insert(project);
             }
-        } else {
+        } else if self.query.is_empty() {
             self.archived = !self.archived;
+        } else {
+            self.search_archive_collapsed = !self.search_archive_collapsed;
         }
         self.layout = None;
         self.refold = None;
@@ -273,6 +316,7 @@ impl SessionDrawer {
     pub fn clear_search(&mut self) {
         self.query.clear();
         self.search_collapsed.clear();
+        self.search_archive_collapsed = false;
         self.invalidate();
     }
 
@@ -340,6 +384,9 @@ impl SessionDrawer {
         if self.query != query {
             self.query = query.to_owned();
             self.search_collapsed.clear();
+            if query.is_empty() {
+                self.search_archive_collapsed = false;
+            }
             self.layout = None;
             self.refold = None;
         }
@@ -412,7 +459,8 @@ impl SessionDrawer {
         layout.archive_start = layout.len;
         if !layout.archive.is_empty() {
             layout.len += 1;
-            if self.archived || !query.is_empty() {
+            let open = if query.is_empty() { self.archived } else { !self.search_archive_collapsed };
+            if open {
                 layout.len += layout.archive.len();
             }
         }
@@ -586,6 +634,33 @@ mod drawer_tests {
     }
 
     #[test]
+    fn rapid_switch_before_first_snapshot_preserves_each_owners_place() {
+        let mut places = VecDeque::new();
+        save_bookmark(&mut places, "B", Some(22));
+        save_bookmark(&mut places, "A", Some(11));
+        // A -> B -> A: neither an empty transcript nor B's late frame owns A.
+        assert_eq!(take_bookmark(&mut places, Some("B"), ""), None);
+        assert_eq!(take_bookmark(&mut places, Some("A"), "B"), None);
+        assert_eq!(take_bookmark(&mut places, Some("A"), "A"), Some((11, 8)));
+        assert_eq!(take_bookmark(&mut places, Some("A"), "A"), None);
+        assert_eq!(take_bookmark(&mut places, Some("B"), "B"), Some((22, 8)));
+        assert!(places.is_empty());
+    }
+
+    #[test]
+    fn bookmarks_are_bounded_and_returning_to_tail_retires_the_old_place() {
+        let mut places = VecDeque::new();
+        for i in 0..33 { save_bookmark(&mut places, &i.to_string(), Some(i)); }
+        assert_eq!(places.len(), 32);
+        assert_eq!(take_bookmark(&mut places, Some("0"), "0"), None);
+        save_bookmark(&mut places, "1", Some(99));
+        assert_eq!(places.len(), 32);
+        assert_eq!(take_bookmark(&mut places, Some("1"), "1"), Some((99, 8)));
+        save_bookmark(&mut places, "2", None);
+        assert_eq!(take_bookmark(&mut places, Some("2"), "2"), None);
+    }
+
+    #[test]
     fn folding_namesakes_and_search_results_keeps_original_session_indexes() {
         let cards = [entry(0, 1, "a"), entry(1, 2, "Чат"), entry(2, 1, "Чат")];
         let groups = session_groups(&cards);
@@ -701,6 +776,66 @@ mod drawer_tests {
         assert_eq!(rows.drawer_row(0, true), 0);
         let rows = drawer.rows(&cards, &groups, "chat", &folds);
         assert_eq!(rows.line(10, &groups), Some(Item(2)));
+    }
+
+    #[test]
+    fn archive_search_fold_survives_refinement_but_not_clearing_the_query() {
+        let mut cards = [entry(0, 1, "retired")];
+        cards[0].archived = true;
+        let groups = session_groups(&cards);
+        let folds = HashSet::new();
+        for persistent in [false, true] {
+            let mut drawer = SessionDrawer::default();
+            if persistent { drawer.more(None); }
+            let hits = drawer.rows(&cards, &groups, "ret", &folds);
+            assert_eq!(hits.line(1, &groups), Some(Item(0)));
+            assert_eq!(hits.first_visible_hit(), Some(0));
+            drawer.more(None);
+            assert!(!drawer.current(&hits));
+            for query in ["ret", "retired"] {
+                let folded = drawer.rows(&cards, &groups, query, &folds);
+                assert_eq!(folded.len, 1);
+                assert_eq!(folded.line(0, &groups), Some(SessionLine::Archive { count: 1, open: false }));
+                assert_eq!(folded.line(1, &groups), None);
+                assert_eq!(folded.first_visible_hit(), None);
+            }
+            let base = drawer.rows(&cards, &groups, "  ", &folds);
+            assert_eq!(base.line(0, &groups), Some(SessionLine::Archive { count: 1, open: persistent }));
+            assert_eq!(drawer.rows(&cards, &groups, "ret", &folds).len, 2);
+            drawer.more(None);
+            drawer.clear_search();
+            assert_eq!(drawer.rows(&cards, &groups, "ret", &folds).len, 2);
+        }
+    }
+
+    #[test]
+    fn enter_prefers_open_projects_and_skips_folded_hits() {
+        let mut cards = [entry(0, 1, "hit"), entry(1, 2, "hit"), entry(2, 1, "hit")];
+        cards[0].archived = true;
+        let groups = session_groups(&cards);
+        let mut folds = HashSet::new();
+        let mut drawer = SessionDrawer::default();
+        let hits = drawer.rows(&cards, &groups, "hit", &folds);
+        assert_eq!(hits.first_visible_hit(), Some(2));
+        drawer.toggle(cards[2].project, &mut folds);
+        assert_eq!(drawer.rows(&cards, &groups, "hit", &folds).first_visible_hit(), Some(1));
+        drawer.toggle(cards[1].project, &mut folds);
+        let hits = drawer.rows(&cards, &groups, "hit", &folds);
+        assert_eq!(hits.line(hits.len - 1, &groups), Some(Item(0)));
+        assert_eq!(hits.first_visible_hit(), Some(0));
+        assert!(folds.is_empty());
+    }
+
+    #[test]
+    fn session_selection_remains_available_while_the_refresh_indicator_is_visible() {
+        let refresh = SessionActivity::new(false, true, false);
+        assert!(refresh.busy && refresh.selectable);
+        for loading in [false, true] {
+            let write = SessionActivity::new(false, loading, true);
+            assert!(write.busy && !write.selectable);
+            let demo = SessionActivity::new(true, loading, false);
+            assert!(!demo.busy && demo.selectable);
+        }
     }
 
     #[test]

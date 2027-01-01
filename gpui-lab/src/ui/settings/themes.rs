@@ -29,7 +29,7 @@ impl Chat {
         cx.notify();
     }
 
-    pub(super) fn theme_link(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn theme_link(&self, narrow: bool, cx: &Context<Self>) -> Stateful<Div> {
         form_line(self.form_height())
             .id("choose-theme")
             .role(Role::Button)
@@ -37,14 +37,14 @@ impl Chat {
             .aria_description(theme().label)
             .rounded(self.control_radius())
             .active(|d| d.bg(rgb(theme().hover)))
+            .when(narrow, |d| d.flex_col().items_start().gap_1().py_1())
             .child(shared::setting_title().flex_none().child("Тема"))
             .child(
                 row()
-                    .flex_1()
+                    .when_else(narrow, |d| d.w_full().justify_between(), |d| d.flex_1().justify_end())
                     .min_w_0()
-                    .justify_end()
                     .gap_2()
-                    .child(swatch(theme()))
+                    .when(!narrow, |d| d.child(swatch(theme())))
                     .child(
                         div()
                             .min_w_0()
@@ -60,7 +60,7 @@ impl Chat {
             }))
     }
 
-    pub(super) fn theme_options(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn theme_options(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let mut modes = self.card();
         for (index, (system, dark, title)) in [
             (true, false, "Как в системе"), (false, true, "Тёмная"), (false, false, "Светлая"),
@@ -95,7 +95,7 @@ impl Chat {
                     .rounded(self.control_radius())
                     .when(current, |r| r.bg(choice_fill()).aria_description("Выбрана"))
                     .active(|s| s.bg(rgb(theme().hover)))
-                    .child(swatch(colors))
+                    .when(!narrow, |r| r.child(swatch(colors)))
                     .child(div().min_w_0().flex_1().child(colors.label))
                     .when(current, |r| r.child(icon("check", 16., theme().ink)))
                     .on_click(cx.listener(move |chat, _, _, cx| {

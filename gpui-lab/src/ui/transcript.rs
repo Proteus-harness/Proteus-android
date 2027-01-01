@@ -645,11 +645,19 @@ mod reading_anchor_tests {
 impl Chat {
     // IDs only: never reuse a paging cursor or a virtual row from a retired watch.
     pub(super) fn remember_place(&mut self) {
-        self.bookmarks.retain(|(id, _)| id != &self.thread.tail.chat);
-        if self.show_jump && !self.list.is_following_tail() && let Some(at) = self.anchor() {
-            self.bookmarks.push_front((self.thread.tail.chat.clone(), at));
-            self.bookmarks.truncate(32);
-        }
+        if self.active.as_deref() != Some(self.thread.tail.chat.as_str()) { return; }
+        // While paging back to a saved place, the visible tail is temporary.
+        // Keep the original target unless a gesture already cancelled it.
+        let place = if let Some((anchor, _)) = self.returning.take() {
+            Some(anchor)
+        } else if !self.ready {
+            return;
+        } else if self.show_jump && !self.list.is_following_tail() {
+            self.anchor()
+        } else {
+            None
+        };
+        crate::session_catalog::save_bookmark(&mut self.bookmarks, &self.thread.tail.chat, place);
     }
 
     // Reuse the existing validated page stream. New gestures win over automatic

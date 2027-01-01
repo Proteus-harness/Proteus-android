@@ -169,6 +169,7 @@ fn slider_row(
             shared::setting_title()
                 .gap_1()
                 .max_w_full()
+                .flex_wrap()
                 .child(div().min_w_0().child(title))
                 .child(div().flex_none().size(height).children(reset)),
         )
@@ -496,6 +497,10 @@ impl Chat {
     }
 
     fn selector(&self, index: usize, field: &'static dyn choices::Choice, cx: &Context<Self>) -> Div {
+        self.selector_row(index, field, false, cx)
+    }
+
+    fn selector_row(&self, index: usize, field: &'static dyn choices::Choice, narrow: bool, cx: &Context<Self>) -> Div {
         let owner = self.settings_nav.page;
         let target = match owner {
             Page::Widget(widget, _) => Page::Widget(widget, Some(index)),
@@ -526,11 +531,18 @@ impl Chat {
                     cx.notify();
                 }
             }));
+        if narrow {
+            // In a magnified form the reset belongs beside its value, not on
+            // a row by itself between a wrapped caption and the selector.
+            return form_line(self.form_height()).flex_col().items_start().gap_1().py_1()
+                .child(div().w_full().min_w_0().text_sm().line_height(px(metrics::CAPTION_LINE)).child(title))
+                .child(row().w_full().min_w_0().flex_wrap().justify_end().gap_1().children(reset).child(trigger));
+        }
         // Preserve the full title and reset at phone widths. Move the
         // intrinsic face as a unit rather than squeezing both labels.
         form_line(self.form_height())
             .flex_wrap()
-            .child(shared::setting_title().gap_1().max_w_full()
+            .child(shared::setting_title().gap_1().max_w_full().flex_wrap()
                 .child(div().min_w_0().child(title)).children(reset))
             .child(trigger.ml_auto())
     }
@@ -691,13 +703,25 @@ impl Chat {
         let scrollable = wrapped || content_height + outer > height;
         let scroll = &self.settings_nav.menu;
         let viewport = (height - outer).max(px(0.));
-        // A new GPUI scroll handle has no previous bounds for scroll_to_item.
-        // Reveal the saved step once, not on subsequent swipes or live edits.
-        if !wrapped && scrollable && scroll.bounds().is_empty()
+        // Fixed-height pickers can jump immediately. Wrapped labels have
+        // variable heights: let GPUI reveal the actual row after the first
+        // layout. Never reapply the initial position on subsequent swipes.
+        if scrollable && scroll.bounds().is_empty()
             && let Some(i) = selected.filter(|&i| i < len)
         {
-            let bottom = (slot + gap) * i + slot;
-            scroll.set_offset(point(px(0.), (viewport - bottom).min(px(0.))));
+            if wrapped {
+                let scroll = scroll.clone();
+                let view = cx.weak_entity();
+                w.on_next_frame(move |_, cx| {
+                    if scroll.bounds_for_item(i).is_some() {
+                        scroll.scroll_to_item(i);
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    }
+                });
+            } else {
+                let bottom = (slot + gap) * i + slot;
+                scroll.set_offset(point(px(0.), (viewport - bottom).min(px(0.))));
+            }
         }
         // Keep the only outline and all four insets stationary. A fitting
         // menu has no scroll container (and no padding-induced overscroll).
@@ -780,11 +804,11 @@ impl Chat {
                 .child(small().child("Для внешней клавиатуры. Shift+Enter и клавиша ввода на экране переносят строку.")))
     }
 
-    fn appearance_options(&self, cx: &Context<Self>) -> Div {
+    fn appearance_options(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let appearance = self
             .card()
-            .child(self.theme_link(cx))
-            .child(cell(self.selector(1, choices::SCALE, cx), true))
+            .child(self.theme_link(narrow, cx))
+            .child(cell(self.selector_row(1, choices::SCALE, narrow, cx), true))
             .child(cell(self.numeric("Скругление углов", Control::Radius, cx), true))
             .child(cell(self.selector(0, choices::MOTION, cx), true))
             .child(cell(
@@ -837,7 +861,7 @@ impl Chat {
 
     // Desktop settings/nav.rs: the list contains sections only. The same
     // list fills a compact screen or stays mounted beside the current page.
-    fn settings_list(&self, sidebar: bool, cx: &Context<Self>) -> Div {
+    fn settings_list(&self, sidebar: bool, narrow: bool, cx: &Context<Self>) -> Div {
         let owner = self.settings_nav.page;
         let scroll = &self.settings_nav.index;
         let list = col()
@@ -862,7 +886,8 @@ impl Chat {
                     .when(selected, |d| d.bg(rgb(theme().selected)))
                     .when(!selected, |d| d.hover(|s| s.bg(rgb(theme().hover))))
                     .child(icon(tab.icon(), 14., theme().quiet))
-                    .child(div().flex_1().min_w_0().truncate().child(tab.title()))
+                    .when(narrow, |d| d.h_auto().py_1())
+                    .child(div().flex_1().min_w_0().when(!narrow, |d| d.truncate()).child(tab.title()))
                     .when(!sidebar, |d| {
                         d.child(icon("chevron-right", metrics::CARET, theme().dim))
                     })
@@ -925,7 +950,7 @@ impl Chat {
                     .flex_none()
                     .min_h_0()
                     .child(self.settings_header("Настройки", cx))
-                    .child(self.settings_list(true, cx)),
+                    .child(self.settings_list(true, false, cx)),
             )
         } else {
             shell
@@ -948,13 +973,13 @@ impl Chat {
             Page::Index => {
                 return shell
                     .child(self.settings_header("Настройки", cx))
-                    .child(self.settings_list(false, cx));
+                    .child(self.settings_list(false, width < px(224.), cx));
             }
             Page::Tab(tab) => {
                 let body = match tab {
                     Tab::Chat => self.chat_options(cx),
-                    Tab::Appearance => self.appearance_options(cx),
-                    Tab::Widgets => self.widget_options(width < rem * 22., cx),
+                    Tab::Appearance => self.appearance_options(width < rem * 16., cx),
+                    Tab::Widgets => self.widget_options(width, cx),
                     Tab::Providers => {
                         let title = tab.title();
                         return shell.when(sidebar.is_none(), |d| d.child(self.settings_header(title, cx)))
@@ -964,7 +989,7 @@ impl Chat {
                 };
                 (tab.title(), body)
             }
-            Page::Theme => ("Тема", self.theme_options(cx)),
+            Page::Theme => ("Тема", self.theme_options(width < rem * 16., cx)),
             Page::Widget(widget, _) => (widget.title(), self.widget_preferences(widget, cx)),
         };
         let scroll = self.settings_nav.scroll();
@@ -972,7 +997,8 @@ impl Chat {
             .w_full()
             .max_w(px(752.))
             .flex_none()
-            .p_4()
+            .py_4()
+            .when_else(width < rem * 16., |d| d.px_1(), |d| d.px_4())
             .when(sidebar.is_some(), |d| {
                 d.gap_5().child(
                     div().text_xl().font_weight(FontWeight::SEMIBOLD).child(title),
