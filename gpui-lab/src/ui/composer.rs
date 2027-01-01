@@ -795,7 +795,7 @@ impl Chat {
                         shared::retained_draft(rgb(t.surface).into(), self.control_radius())
                             .id(SharedString::from(id.to_string())).flex_none().min_h(px(bar.hit_height))
                             .child(div().flex_none().text_color(rgb(t.quiet)).child("Черновик"))
-                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .child(div().flex_1().min_w_0().child(faded(label)))
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.visit == visit && !chat.pending && !chat.picking {
                                     chat.submissions.restore(id, &mut chat.editor, &mut chat.attachment);
@@ -818,7 +818,7 @@ impl Chat {
                                     .rounded(self.control_radius()).aria_label(name))
                             } else {
                                 row.pl_2().child(icon("file", metrics::ACTION_ICON, t.quiet))
-                                    .child(small().max_w(px(140.)).truncate().child(name))
+                                    .child(small().max_w(px(140.)).min_w_0().child(faded(name)))
                             })
                             .child(self.icon_target(("discard-file", i),
                                 if image { "Убрать изображение" } else { "Убрать файл" }, "x", t.dim)

@@ -14,7 +14,7 @@ pub(in crate::ui) fn title(text: SharedString, running: bool) -> AnyElement {
     if running {
         BusyTitle(text).into_any_element()
     } else {
-        text.into_any_element()
+        faded(text).into_any_element()
     }
 }
 
@@ -121,7 +121,7 @@ impl ToolActivity<'_> {
         if let Some((last, caption)) = &self.inline && *last == id {
             return caption.clone().into_any_element();
         }
-        div().min_w_0().text_size(px(14.)).truncate().child(name).into_any_element()
+        div().min_w_0().text_size(px(14.)).child(faded(name)).into_any_element()
     }
 }
 

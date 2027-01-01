@@ -44,7 +44,7 @@ final class Platform {
         Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
         if (input==null) {
             if (!file.getBaseFile().exists() && key==null) return new byte[0];
-            if (key==null || file.getBaseFile().length()>4096) throw new IOException();
+            if (key==null || file.getBaseFile().length()>4608) throw new IOException();
             byte[] data=file.readFully();
             if (data.length<28) throw new IOException();
             cipher.init(Cipher.DECRYPT_MODE,key,new GCMParameterSpec(128,data,0,12));

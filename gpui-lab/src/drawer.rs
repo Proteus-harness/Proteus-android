@@ -1,5 +1,5 @@
 //! Session drawer geometry and direct manipulation, in logical pixels.
-use crate::primitives::motion::{BASE, Tween, destination, ease_enter};
+use crate::primitives::motion::{FAST, SLOW, Tween, destination};
 use std::time::{Duration, Instant};
 
 // Leave a visible strip of the chat as a dismissal target. On tablets the
@@ -11,19 +11,17 @@ pub fn width(available: f32) -> f32 {
         .min((available - 32.).max(0.))
 }
 
-// Android can reserve the very edge for system Back. Accept an adjacent band
-// as well, but never steal an ordinary horizontal pan in the middle of a chat.
-pub fn starts_here(open: bool, x: f32, width: f32, dx: f32, dy: f32) -> bool {
-    width > 0.
-        && x >= 0.
-        && dx.abs() > 1.5 * dy.abs()
-        && if open { dx < 0. } else { x <= 48. && dx > 0. }
+// The origin belongs to the transcript, not just the Android Back exclusion
+// strip. A horizontal viewport gets first refusal even at its scroll limits.
+pub fn eligible(open: bool, x: f32, in_chat: bool, horizontal: bool) -> bool {
+    x >= 0. && (open || (in_chat && !horizontal))
 }
 
 struct Drag {
     started_open: bool,
     width: f32,
     distance: f32,
+    painted: Option<Instant>,
     // Measure a recent flick, not the whole gesture. Reversing or waiting
     // at release must not commit a swipe in the old direction.
     recent: f32,
@@ -35,12 +33,16 @@ struct Settle {
     open: bool,
     from: f32,
     clock: Tween,
+    slope: f32,
 }
 
 #[derive(Default)]
 pub struct Drawer {
     position: f32,
+    // A contact catching GPUI momentum starts before it has an axis.
+    pending: Option<bool>,
     drag: Option<Drag>,
+    release_speed: f32,
     // Release can run before an already dispatched Android Back. Keep the
     // swipe as its owner until the closed frame, even at zero distance.
     closing_swipe: bool,
@@ -56,13 +58,41 @@ impl Drawer {
         self.dragging() || self.closing_swipe
     }
 
-    pub fn begin(&mut self, open: bool, width: f32, now: Instant) {
+    pub fn tracking(&self) -> bool {
+        self.pending.is_some() || self.dragging()
+    }
+
+    pub fn arm(&mut self, open: bool, eligible: bool) {
+        self.cancel();
+        self.pending = eligible.then_some(open);
+    }
+
+    // Only the first non-zero sample can claim the gesture. A vertical pan,
+    // wrong-way swipe or post-release momentum cannot turn into a drawer drag.
+    pub fn try_begin(&mut self, open: bool, width: f32, dx: f32, dy: f32, now: Instant) -> bool {
+        if dx == 0. && dy == 0. {
+            return false;
+        }
+        if self.pending.take() != Some(open)
+            || width <= 0.
+            || dx.abs() <= 1.5 * dy.abs()
+            || (dx < 0.) != open
+        {
+            return false;
+        }
+        self.begin(open, width, now);
+        true
+    }
+
+    fn begin(&mut self, open: bool, width: f32, now: Instant) {
         self.settle = None;
+        self.release_speed = 0.;
         self.closing_swipe = false;
         self.drag = Some(Drag {
             started_open: open,
             width,
             distance: self.position * width,
+            painted: None,
             recent: 0.,
             since: now,
             last: now,
@@ -72,7 +102,6 @@ impl Drawer {
     pub fn shift(&mut self, dx: f32, now: Instant) {
         let Some(drag) = &mut self.drag else { return };
         drag.distance = (drag.distance + dx).clamp(0., drag.width);
-        self.position = drag.distance / drag.width;
         if dx.abs() < 0.1 {
             return;
         }
@@ -85,21 +114,28 @@ impl Drawer {
     }
 
     pub fn cancel(&mut self) {
+        self.pending = None;
         if let Some(drag) = self.drag.take() {
             self.closing_swipe = !drag.started_open;
         }
     }
 
     pub fn release(&mut self, now: Instant) -> Option<bool> {
+        self.pending = None;
         let drag = self.drag.take()?;
+        let position = drag.distance / drag.width;
         let fraction = if drag.started_open {
-            1. - self.position
+            1. - position
         } else {
-            self.position
+            position
         };
-        let fast = drag.recent.abs() >= 16.
-            && now.duration_since(drag.last) < Duration::from_millis(80)
-            && drag.recent.abs() / now.duration_since(drag.since).as_secs_f32().max(0.035) >= 550.;
+        let speed = if now.duration_since(drag.last) < Duration::from_millis(80) {
+            drag.recent / now.duration_since(drag.since).as_secs_f32().max(0.035)
+        } else {
+            0.
+        };
+        self.release_speed = speed / drag.width;
+        let fast = drag.recent.abs() >= 16. && speed.abs() >= 550.;
         let open = if fast && fraction * drag.width >= 36. {
             drag.recent > 0.
         } else if fraction >= 0.38 {
@@ -112,9 +148,27 @@ impl Drawer {
     }
 
     pub fn frame(&mut self, open: bool, motion: bool, now: Instant) -> (f32, bool) {
-        if let Some(drag) = self.drag.as_ref() {
+        if self.pending.is_some_and(|initial| initial != open) {
+            self.pending = None;
+        }
+        if let Some(drag) = self.drag.as_mut() {
             if open == drag.started_open {
-                return (self.position, false);
+                // GPUI can deliver several samples between paints. Follow the
+                // latest one with a short, time-based filter, never a queue of
+                // tweens. Stop asking for frames within half a logical pixel.
+                let target = drag.distance / drag.width;
+                let dt = drag
+                    .painted
+                    .replace(now)
+                    .map_or(1. / 60., |t| now.duration_since(t).as_secs_f32());
+                if motion {
+                    self.position += (target - self.position) * (1. - (-dt / 0.012).exp());
+                    if (target - self.position).abs() * drag.width > 0.5 {
+                        return (self.position, true);
+                    }
+                }
+                self.position = target;
+                return (target, false);
             }
             self.cancel();
         }
@@ -124,14 +178,22 @@ impl Drawer {
         }
         if !motion || self.position == target {
             self.position = target;
+            self.release_speed = 0.;
             self.settle = None;
             return (target, false);
         }
         if self.settle.as_ref().is_none_or(|s| s.open != open) {
+            let travel = target - self.position;
+            let duration = SLOW.mul_f32(travel.abs().sqrt()).max(FAST);
+            // Cubic Hermite: take the finger's velocity into the settle, but
+            // never overshoot or start away from the chosen endpoint. A tap
+            // or a cancelled gesture accelerates from rest.
+            let speed = std::mem::take(&mut self.release_speed);
             self.settle = Some(Settle {
                 open,
                 from: self.position,
-                clock: Tween::start_at(BASE.mul_f32((target - self.position).abs().sqrt()), now),
+                slope: (speed * duration.as_secs_f32() / travel).clamp(0., 3.),
+                clock: Tween::start_at(duration, now),
             });
         }
         let step = self.settle.as_ref().unwrap();
@@ -141,7 +203,9 @@ impl Drawer {
             self.position = target;
             return (target, false);
         }
-        self.position = step.from + (target - step.from) * ease_enter(step.clock.linear(now));
+        let t = step.clock.linear(now);
+        let progress = t * t * (3. - 2. * t) + step.slope * t * (1. - t).powi(2);
+        self.position = step.from + (target - step.from) * progress;
         (self.position, true)
     }
 }
@@ -162,24 +226,115 @@ mod tests {
             assert_eq!(width(screen), rail);
             assert!(screen - rail >= 32.);
         }
-        assert!(starts_here(false, 40., 320., 10., 1.));
-        assert!(!starts_here(false, 90., 320., 10., 0.));
-        assert!(!starts_here(false, 2., 320., 10., 9.));
-        assert!(!starts_here(false, 2., 320., -10., 0.));
-        assert!(starts_here(true, 290., 320., -10., 0.));
-        assert!(!starts_here(true, 25., 320., 0., -1.));
     }
+
+    #[test]
+    fn middle_of_chat_opens_but_scrollers_and_chrome_keep_their_pans() {
+        let t = Instant::now();
+        let mut d = Drawer::default();
+        for x in [4., 48., 200., 290., 600.] {
+            assert!(eligible(false, x, true, false));
+            assert!(!eligible(false, x, true, true));
+            assert!(!eligible(false, x, false, false));
+            assert!(eligible(true, x, false, true));
+        }
+        for (open, dx, dy, expected) in [
+            (false, 10., 1., true),
+            (false, 10., 9., false),
+            (false, -10., 0., false),
+            (true, -10., 0., true),
+            (true, 0., -10., false),
+        ] {
+            d.arm(open, true);
+            assert_eq!(d.try_begin(open, 320., dx, dy, t), expected);
+            assert!(!d.try_begin(open, 320., 12., 0., t));
+        }
+    }
+
+    #[test]
+    fn catching_a_fling_defers_only_direction_not_ownership() {
+        let mut d = Drawer::default();
+        let t = Instant::now();
+        for allowed in [false, true] {
+            d.arm(false, allowed);
+            assert!(!d.try_begin(false, 320., 0., 0., t));
+            assert_eq!(d.tracking(), allowed);
+            assert!(!d.owns_back());
+            assert_eq!(d.try_begin(false, 320., 4., 0., t), allowed);
+        }
+        d.arm(false, true);
+        assert!(!d.try_begin(false, 320., 0., 2., t));
+        assert!(!d.try_begin(false, 320., 10., 0., t));
+        d.arm(false, true);
+        d.cancel();
+        assert!(!d.try_begin(false, 320., 10., 0., t));
+        assert!(!d.tracking());
+    }
+
+    #[test]
+    fn tap_settles_with_ease_in_and_out_and_reverses_at_the_painted_position() {
+        let t = Instant::now();
+        let mut d = Drawer::default();
+        assert_eq!(d.frame(true, true, t), (0., true));
+        let early = d.frame(true, true, t + SLOW / 4).0;
+        assert!(early > 0. && early < 0.25);
+        assert_eq!(d.frame(true, true, t + SLOW / 2), (0.5, true));
+        let late = d.frame(true, true, t + SLOW * 3 / 4).0;
+        assert!(late > 0.75 && late < 1.);
+        assert_eq!(d.frame(false, true, t + SLOW * 3 / 4), (late, true));
+        assert!(d.frame(false, true, t + SLOW).0 < late);
+        assert_eq!(d.frame(false, true, t + SLOW * 2), (0., false));
+    }
+
+    #[test]
+    fn batched_flick_commits_before_first_paint_but_never_teleports_or_overshoots() {
+        let t = Instant::now();
+        let mut d = Drawer::default();
+        d.begin(false, 320., t);
+        d.shift(320., t + MS * 20);
+        let released = t + MS * 25;
+        assert_eq!(d.release(released), Some(true));
+        assert_eq!(d.frame(true, true, released), (0., true));
+        let mut last = 0.;
+        for i in 1..=16 {
+            let (p, running) = d.frame(true, true, released + SLOW * i / 16);
+            assert!(last < p && p <= 1.);
+            assert_eq!(running, i < 16);
+            last = p;
+        }
+        assert_eq!(last, 1.);
+    }
+
+    #[test]
+    fn cancelled_pan_returns_to_original_panel_and_motion_off_never_replays() {
+        let t = Instant::now();
+        let mut d = Drawer::default();
+        d.begin(false, 320., t);
+        d.shift(200., t + MS * 20);
+        assert_eq!(d.frame(false, false, t + MS * 21), (0.625, false));
+        d.cancel();
+        assert_eq!(d.frame(false, true, t + MS * 30), (0.625, true));
+        assert!(d.frame(false, true, t + MS * 80).0 < 0.625);
+        assert_eq!(d.frame(false, false, t + MS * 81), (0., false));
+        assert_eq!(d.frame(false, true, t + MS * 82), (0., false));
+        assert!(!d.owns_back());
+    }
+
     #[test]
     fn follows_the_finger_then_settles_without_jumping_on_cancel_or_reversal() {
         let t = Instant::now();
         let mut d = Drawer::default();
         d.begin(false, 320., t);
         d.shift(240., t + MS * 100);
-        assert_eq!(d.frame(false, true, t + MS * 101), (0.75, false));
-        d.shift(-120., t + MS * 131);
-        assert_eq!(d.release(t + MS * 138), Some(false));
-        assert_eq!(d.frame(false, true, t + MS * 140), (0.375, true));
-        assert_eq!(d.frame(false, true, t + MS * 350), (0., false));
+        let (first, running) = d.frame(false, true, t + MS * 101);
+        assert!(running && first > 0.5 && first < 0.75);
+        assert_eq!(d.frame(false, true, t + MS * 190), (0.75, false));
+        d.shift(-120., t + MS * 201);
+        let (shown, _) = d.frame(false, true, t + MS * 206);
+        assert!(shown > 0.375 && shown < 0.75);
+        assert_eq!(d.release(t + MS * 209), Some(false));
+        assert_eq!(d.frame(false, true, t + MS * 210), (shown, true));
+        assert_eq!(d.frame(false, true, t + MS * 399), (0., false));
         assert_eq!(d.frame(true, false, t + MS * 400), (1., false));
         d.begin(true, 320., t + MS * 410);
         d.shift(-270., t + MS * 440);
@@ -200,7 +355,10 @@ mod tests {
             assert!(!d.dragging());
             d.shift(80., t + MS * 51);
             assert_eq!(d.release(t + MS * 52), None);
-            assert_eq!(d.frame(open, false, t + MS * 53), (destination(open), false));
+            assert_eq!(
+                d.frame(open, false, t + MS * 53),
+                (destination(open), false)
+            );
             assert!(!d.owns_back());
         }
     }

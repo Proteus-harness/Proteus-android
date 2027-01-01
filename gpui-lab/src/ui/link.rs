@@ -1,7 +1,9 @@
-//! One connection per device, one cancellable watch per selected chat. Ignore
+//! One active connection per device, one cancellable watch per selected chat. Ignore
 //! replies from a previous visit even if the user reopens the same chat.
 use super::*;
 use crate::completion::Completion;
+use super::peers::Change;
+use crate::remote::peers::Store;
 use crate::platform::{Pick, PICK_FILE, PICK_IMAGES};
 use crate::session_catalog::{prepare_catalog, refresh_session_cards};
 use crate::remote::{Action, Failure, Frames, Identity, Link, Query, Reply, Ticket};
@@ -144,14 +146,97 @@ impl Chat {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.connecting || self.link.is_some() || self.demo {
-            return;
+        if let Some(t) = ticket {
+            self.change_host(Change::Pair(t), w, cx);
+        } else if self.link.is_none() && !self.connecting {
+            self.change_host(Change::Resume, w, cx);
+        }
+    }
+
+    pub(super) fn change_host(&mut self, change: Change, w: &mut Window, cx: &mut Context<Self>) {
+        if self.peers.writing || self.pending || self.picking || self.demo { return; }
+        let hosts = self.peers.hosts;
+        if let Change::Pair(t) = &change {
+            if !hosts.can_add() || hosts.ids.contains(&Some(t.identity.peer_id())) {
+                self.show_action("Этот ПК уже добавлен или оба места заняты", cx);
+                return;
+            }
+        }
+        let restore = matches!(change, Change::Resume);
+        let forget = matches!(change, Change::Forget);
+        if !restore {
+            self.remember_place();
+            self.dismiss(w, cx);
+            self.stop_link();
+            self.stop_retry();
         }
         self.connecting = true;
+        self.peers.writing = !restore;
         self.notice = None;
         let os = self.os.clone();
         let generation = self.visit;
-        let restoring = ticket.is_none();
+        cx.spawn_in(w, async move |this, cx| {
+            let result: crate::remote::Result<_> = cx.background_executor().spawn(async move {
+                let mut store = match os.identity(None).and_then(|data| Store::decode(&data)) {
+                    Ok(store) => store,
+                    // Recovery from an unreadable pairing file is explicit, never an
+                    // implicit side effect of retrying or adding a second peer.
+                    Err(_) if forget && hosts.active().is_none() => {
+                        os.identity(Some(&[]))?;
+                        return Ok((Default::default(), None, None));
+                    }
+                    Err(e) => return Err(e),
+                };
+                if !restore && store.hosts() != hosts { return Err(Failure::Stale); }
+                let mut connected = None;
+                match change {
+                    Change::Resume => (),
+                    Change::Switch(peer) => store.select(peer)?,
+                    Change::Forget => store.remove(hosts.active().ok_or(Failure::Stale)?)?,
+                    Change::Pair(t) => {
+                        let link = Arc::new(Link::connect(&t.identity, Some(&t.code), 0)?);
+                        store.add(t.identity)?;
+                        connected = Some(link);
+                    }
+                }
+                if !restore && os.identity(Some(&store.encode())).is_err() {
+                    if let Some(link) = connected {
+                        let _ = link.query("", &Query::Do(Action::Forget));
+                    }
+                    return Err(Failure::Storage);
+                }
+                Ok((store.hosts(), store.take(), connected))
+            }).await;
+            let _ = this.update_in(cx, |chat, w, cx| {
+                if chat.visit != generation { return; }
+                chat.peers.writing = false;
+                match result {
+                    Ok((roster, identity, link)) => {
+                        chat.adopt_hosts(roster,w,cx);
+                        if let Some(identity) = identity {
+                            chat.dial(identity, link, restore, w, cx);
+                        } else {
+                            if forget { chat.os.set_background(false); }
+                            chat.connecting = false;
+                            chat.stop_retry();
+                        }
+                    }
+                    Err(error) => {
+                        chat.connecting = false;
+                        if restore || error == Failure::Storage { chat.paired = true; }
+                        chat.report_link_failure(error,w,cx);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn dial(&mut self, identity: Identity, link: Option<Arc<Link>>, restoring: bool,
+        w: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.visit;
+
         // A live visit already has a Desktop-issued address. Let the server
         // validate it in watch() instead of blocking on another full catalog.
         // Stale handles still take the ordinary watch_failed → List path.
@@ -162,27 +247,12 @@ impl Chat {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let (identity, code) = match ticket {
-                        Some(t) => (t.identity, Some(t.code)),
-                        None => {
-                            let bytes = os.identity(None)?;
-                            if bytes.is_empty() {
-                                return Ok(None);
-                            }
-                            (Identity::decode(&bytes)?, None)
-                        }
+                    let link = match link {
+                        Some(link) => link,
+                        None => Arc::new(Link::connect(&identity, None, 0)?),
                     };
-                    let link = Arc::new(Link::connect(
-                        &identity,
-                        code.as_ref().map(|s| s.as_str()),
-                        0,
-                    )?);
-                    if code.is_some() && os.identity(Some(&identity.encode())).is_err() {
-                        let _ = link.query("", &Query::Do(Action::Forget));
-                        return Err(Failure::Storage);
-                    }
                     let list = (!rewatch).then(|| link.query("", &Query::List));
-                    Ok(Some((link, list)))
+                    Ok((link, list))
                 })
                 .await;
             let _ = this.update_in(cx, |chat, w, cx| {
@@ -191,7 +261,7 @@ impl Chat {
                 }
                 chat.connecting = false;
                 match result {
-                    Ok(Some((link, list))) => {
+                    Ok((link, list)) => {
                         chat.paired = true;
                         if let Some(list) = list {
                             match list {
@@ -221,16 +291,7 @@ impl Chat {
                             chat.open(Panel::Sessions, w, cx);
                         }
                     }
-                    Ok(None) => {
-                        chat.paired = false;
-                        chat.stop_retry();
-                    }
                     Err(e) => {
-                        // A failed cold reconnect must not look like a fresh
-                        // installation. Keep the saved peer and offer retry.
-                        if restoring || matches!(e, Failure::Storage) {
-                            chat.paired = true;
-                        }
                         chat.report_link_failure(e, w, cx);
                     }
                 }
@@ -323,49 +384,7 @@ impl Chat {
         }));
     }
     pub(super) fn forget_local(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.pending || self.connecting {
-            return;
-        }
-        self.os.set_background(false);
-        self.stop_link();
-        self.session_summary_hint.clear();
-        self.sessions = Vec::new();
-        self.session_collapsed.clear();
-        *self.session_search.get_mut() = Default::default();
-        self.bookmarks.clear();
-        self.watch_summaries = false;
-        self.session_groups.take();
-        self.active = None;
-        self.reset_transcript();
-        self.request_draft = Draft::default();
-        self.question = 0;
-        self.saved = Default::default();
-        self.submissions = Submissions::default();
-        self.editor = Draft::default();
-        self.attachment = Attachments::default();
-        self.unconfirmed = false;
-        self.demo = false;
-        self.paired = false;
-        self.retry = 0;
-        self.connecting = true;
-        self.notice = None;
-        self.dismiss(w, cx);
-        let os = self.os.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { os.identity(Some(&[])) })
-                .await;
-            let _ = this.update(cx, |chat, cx| {
-                chat.connecting = false;
-                if res.is_err() {
-                    chat.paired = true;
-                    chat.notice = Some(Failure::Storage.label());
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.change_host(Change::Forget, w, cx);
     }
     pub(super) fn prefetch_history(&self) {
         let Some(link) = &self.link else { return };
@@ -458,21 +477,7 @@ impl Chat {
         self.copying = None;
         self.held_pan = None;
         let reopening = resume.then(|| self.thread.take_reopening_input()).flatten();
-        if let Some(old) = self.active.take()
-            && (self.unconfirmed || !self.editor.text.is_empty() || !self.attachment.0.is_empty()
-                || self.submissions.has_retained())
-        {
-            // Keep the delivery warning even if the user cleared the composer.
-            self.saved.insert(
-                old,
-                (
-                    std::mem::take(&mut self.editor),
-                    std::mem::take(&mut self.attachment),
-                    self.unconfirmed,
-                    std::mem::take(&mut self.submissions),
-                ),
-            );
-        }
+        self.save_editor();
         (self.editor, self.attachment, self.unconfirmed, self.submissions) =
             self.saved.remove(&id).unwrap_or_default();
         self.notice = None;

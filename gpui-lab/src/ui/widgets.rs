@@ -28,11 +28,6 @@ impl RenderOnce for ModelCaret {
     }
 }
 
-// GPUI Mobile has no with_text_edge_fade. Fade the last em of a clipped
-// line with shaped text runs so the surface behind it can still change.
-#[derive(IntoElement)]
-struct Faded(SharedString);
-
 // Measure the *current* neighbouring labels, not an assumed number of
 // characters. In particular the live speed and the session volume can both
 // change without a change to the widget layout.
@@ -78,50 +73,6 @@ impl RenderOnce for DockModel {
             label = SharedString::from(&label[..self.model_end]);
         }
         row().min_w_0().max_w(budget).child(Faded(label))
-    }
-}
-
-impl RenderOnce for Faded {
-    fn render(self, w: &mut Window, _: &mut App) -> impl IntoElement {
-        let text: SharedString = if self.0.contains(['\n', '\r']) {
-            self.0.replace(['\n', '\r'], " ").into()
-        } else {
-            self.0
-        };
-        let style = w.text_style();
-        let font = style.font_size.to_pixels(w.rem_size());
-        let height = w.line_height();
-        let line = w.text_system().shape_line(text.clone(), font, &[style.to_run(text.len())], None);
-        let width = line.width().ceil();
-        canvas(|_, _, _| (), move |bounds, _, w, cx| {
-            let room = bounds.size.width;
-            if room <= px(0.) { return; }
-            let fade = font.min(room * 0.25);
-            let faded;
-            let paint = if line.width() > room + px(1. / w.scale_factor()) && fade > px(0.) {
-                let mut runs = Vec::with_capacity(6);
-                let mut start = 0;
-                for step in 0..=5 {
-                    let alpha = 1. - step as f32 / 5.;
-                    let end = if step == 5 { text.len() } else {
-                        line.closest_index_for_x(room - fade * (alpha - 0.1))
-                    };
-                    if end > start {
-                        let mut run = style.to_run(end - start);
-                        run.color = run.color.opacity(alpha);
-                        runs.push(run);
-                        start = end;
-                    }
-                }
-                faded = w.text_system().shape_line(text.clone(), font, &runs, None);
-                &faded
-            } else {
-                &line
-            };
-            w.with_content_mask(Some(ContentMask { bounds }), |w| {
-                let _ = paint.paint(bounds.origin, height, TextAlign::Left, None, w, cx);
-            });
-        }).w(width).min_w_0().max_w_full().h(height)
     }
 }
 

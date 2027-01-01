@@ -17,6 +17,8 @@ mod contrast;
 use contrast::readable_on;
 include!("../../../branding/stepper.rs");
 
+impl Global for choices::LabelTruncation {}
+
 // Desktop steps.rs: composite the same Graphite tokens over the actual
 // popover rather than hardcoding a different thumb on the phone.
 fn effort_colors() -> Colors {
@@ -478,9 +480,23 @@ impl Chat {
 
     fn apply_selection(&mut self, field: &dyn choices::Choice, index: usize, cx: &mut Context<Self>) {
         self.motion_menu = None;
+        let truncation = self.look.label_truncation;
+        let system = self.look.system_theme;
         let motion = self.look.motion;
         let scale = self.look.ui_percent;
         if field.set(&mut self.look, index) {
+            if system != self.look.system_theme || self.look.theme != theme().name {
+                let dark = if self.look.system_theme {
+                    self.os.dark_mode()
+                } else {
+                    crate::palette::find(&self.look.theme).dark
+                };
+                return self.set_palette(dark, cx);
+            }
+            if truncation != self.look.label_truncation {
+                cx.set_global(self.look.label_truncation);
+                cx.refresh_windows();
+            }
             if self.look.ui_percent != scale {
                 crate::host::set_ui_scale_percent(self.look.ui_percent);
                 self.list.remeasure();
@@ -547,7 +563,7 @@ impl Chat {
             .child(trigger.ml_auto())
     }
 
-    fn selector_trigger(&self, id: impl Into<ElementId>, label: SharedString, title: &'static str, open: bool,
+    pub(super) fn selector_trigger(&self, id: impl Into<ElementId>, label: SharedString, title: &'static str, open: bool,
         measured: Rc<Cell<Bounds<Pixels>>>, cx: &Context<Self>) -> Stateful<Div> {
         let fill = Hsla::from(rgb(theme().input));
         let pressed = fill.blend(rgb(theme().ink).opacity(0.02).into());
@@ -573,7 +589,8 @@ impl Chat {
                     .bg(if open { pressed } else { fill })
                     .group_active("choice-trigger", move |d| d.bg(pressed))
                     .border_color(selector_border())
-                    .child(div().min_w_0().truncate().child(label))
+                    .text_color(rgb(theme().ink))
+                    .child(div().min_w_0().child(faded(label)))
                     .child(motion::selector_caret(open, cx)),
             )
     }
@@ -590,31 +607,34 @@ impl Chat {
         let (field, key) = match owner {
             Page::Tab(Tab::Providers) => return self.effort_options(frame, w, cx),
             Page::Tab(Tab::Chat) => (choices::SEND, 0),
-            Page::Tab(Tab::Appearance) if self.choice_index == 1 => (choices::SCALE, 1),
-            Page::Tab(Tab::Appearance) => (choices::MOTION, 0),
+            Page::Tab(Tab::Appearance) => (choices::APPEARANCE[self.choice_index], self.choice_index),
             Page::Widget(widget, Some(i)) => (choices::for_widget(widget)[i], i + 1),
             _ => return div(),
         };
         let selected = field.current(&self.look);
+        let opening = self.motion_anchor.clone();
         let widths: Vec<_> = (0..field.len())
             .map(|i| shared::menu_option_width(field.label(i).into(), w))
             .collect();
         let natural = widths.iter().copied().max().unwrap_or_default();
         let radius = self.control_radius();
         let menu = (key, field.title(), field.len(), natural);
-        self.settings_popup(frame, w, cx, menu, Some(selected), |i, picker_height| {
+        self.settings_popup(frame, w, cx, menu, Some(selected), |i, picker_height, wrapped| {
+            let opening = opening.clone();
             let checked = i == selected;
             let label = field.label(i);
-            let caption = div().min_w_0().child(label);
+            // Android has no hover tooltip. When constrained, show the full
+            // choice on as many lines as needed inside the same tap target.
+            let caption = div().min_w_0().when_else(wrapped,
+                |d| d.whitespace_normal().child(label), |d| d.child(faded(label)));
             let item = if let Some(height) = picker_height {
-                let fill = checked.then(|| picker::marked_background(radius, rgb(theme().marked).into()));
+                let fill = self.picker_background(checked, false);
                 picker::choice(
-                    i, height, label.into(), checked, fill, caption.truncate(),
+                    i, height, label.into(), checked, Some(fill), caption,
                     checked.then(|| icon("check", metrics::CHECK, theme().link)),
                 )
                 .flex_none()
-                .rounded(radius)
-                .when(!checked, |d| d.active(|d| d.bg(rgb(theme().hover))))
+                .when(wrapped, |d| d.h_auto().min_h(height).py_1())
             } else {
                 let content = shared::menu_option(
                     caption,
@@ -630,11 +650,30 @@ impl Chat {
             };
             item.on_click(cx.listener(move |chat, _, _, cx| {
                 cx.stop_propagation();
-                if chat.on_settings_page(owner) && chat.motion_menu == Some(frame.value) {
+                if chat.owns_settings_menu(owner, &opening) {
                     chat.apply_selection(field, i, cx);
                 }
             }))
         })
+    }
+
+    // Bounds alone cannot distinguish a rapid reopen of the same trigger.
+    fn owns_settings_menu(&self, page: Page, opening: &Rc<Cell<Bounds<Pixels>>>) -> bool {
+        self.on_settings_page(page) && self.motion_menu.is_some()
+            && Rc::ptr_eq(opening, &self.motion_anchor)
+    }
+
+    // A picker marks the saved value with an inset accent and a check. The
+    // transient cursor/press belongs underneath *unselected* rows only.
+    pub(super) fn picker_background(&self, selected: bool, cursor: bool) -> Div {
+        let radius = self.control_radius();
+        if selected {
+            return picker::marked_background(radius, rgb(theme().marked).into());
+        }
+        let hover = rgb(theme().hover).into();
+        picker::cursor_background(radius, if cursor { hover } else { transparent_black() })
+            .child(div().id("picker-press").absolute().inset_0().rounded(radius)
+                .group_active(picker::GROUP, move |d| d.bg(hover)))
     }
 
     // The native PopupMenu row supplies the horizontal padding exactly once.
@@ -662,7 +701,7 @@ impl Chat {
         cx: &Context<Self>,
         (key, title, len, natural): (usize, &'static str, usize, Pixels),
         selected: Option<usize>,
-        item: impl Fn(usize, Option<Pixels>) -> Stateful<Div>,
+        item: impl Fn(usize, Option<Pixels>, bool) -> Stateful<Div>,
     ) -> Div {
         let owner = self.settings_nav.page;
         let rem = w.rem_size();
@@ -689,16 +728,20 @@ impl Chat {
         let content_height = slot * len + gap * len.saturating_sub(1);
         let outer = (pad + w.pixel_snap(px(1.))) * 2.;
         // context.rs explicitly clears PopupMenu's default 8rem minimum.
-        let width = w.pixel_snap(natural) + scaled(metrics::OPTION_PAD_X) * 2.;
+        let ideal_width = w.pixel_snap(natural) + scaled(metrics::OPTION_PAD_X) * 2.;
         let max_width = scaled(metrics::MENU_MAX_WIDTH) - scaled(metrics::MENU_PAD) * 2.;
-        let preferred = size(width.min(max_width) + outer, content_height.min(limit) + outer);
-        let anchor = if frame.closing { frame.value } else { self.motion_anchor.get() };
+        let preferred = size(ideal_width.min(max_width) + outer, content_height.min(limit) + outer);
+        // The measured face follows layout while open. It is no longer
+        // written after dismissal: freeze the last position, not the one
+        // before a rotation or scroll at the start of the interaction.
+        let opening = self.motion_anchor.clone();
+        let anchor = opening.get();
         let (width, left, room, offset, up) = fit_menu(
             preferred, slot + outer, anchor, w.viewport_size(), safe_area(w),
         );
         // A constrained widget caption may need two lines. Let the native
         // row grow and scroll the actual content, not a fixed count of slots.
-        let wrapped = picker_height.is_none() && width < preferred.width;
+        let wrapped = selected.is_none() || width < ideal_width + outer;
         let height = preferred.height.min(room);
         let scrollable = wrapped || content_height + outer > height;
         let scroll = &self.settings_nav.menu;
@@ -706,7 +749,7 @@ impl Chat {
         // Fixed-height pickers can jump immediately. Wrapped labels have
         // variable heights: let GPUI reveal the actual row after the first
         // layout. Never reapply the initial position on subsequent swipes.
-        if scrollable && scroll.bounds().is_empty()
+        if !frame.closing && scrollable && scroll.bounds().is_empty()
             && let Some(i) = selected.filter(|&i| i < len)
         {
             if wrapped {
@@ -733,7 +776,7 @@ impl Chat {
             .min_w_0()
             .gap(gap)
             .when(scrollable, |d| d.overflow_y_scroll().track_scroll(scroll))
-            .children((0..len).map(|i| item(i, picker_height)));
+            .children((0..len).map(|i| item(i, picker_height, wrapped)));
         let menu = shared::popup(
             col(), shared::PopupKind::Selector, rgb(theme().popover).into(),
             rgb(theme().ink).into(), self.corners(),
@@ -747,7 +790,16 @@ impl Chat {
             .text_sm()
             .line_height(px(20.))
             .occlude()
-            .child(items);
+            .child(items)
+            .when(frame.closing, |d| d.child(
+                div().absolute().inset_0().occlude()
+                    .capture_any_mouse_down(|_, win, cx| {
+                        win.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .capture_any_mouse_up(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation()),
+            ));
         col()
             .absolute()
             .inset_0()
@@ -758,14 +810,16 @@ impl Chat {
                 d.child(div().absolute().inset_0().id("motion-dismiss").occlude()
                     .on_click(cx.listener(move |chat, _, _, cx| {
                         cx.stop_propagation();
-                        if chat.on_settings_page(owner) && chat.motion_menu == Some(frame.value) {
+                        if chat.owns_settings_menu(owner, &opening) {
                             chat.motion_menu = None;
                             cx.notify();
                         }
                     })))
             })
             .when(width > px(0.) && height > px(0.), |d| {
-                d.child(motion::popup(menu, frame))
+                // Fade the complete stationary outline and body, including
+                // the inert exit above. No expanding clip or moving edge.
+                d.child(shared::popup_fade(menu.relative(), frame.opacity))
             })
     }
     pub(super) fn on_settings_page(&self, page: Page) -> bool {
@@ -805,12 +859,16 @@ impl Chat {
     }
 
     fn appearance_options(&self, narrow: bool, cx: &Context<Self>) -> Div {
-        let appearance = self
-            .card()
-            .child(self.theme_link(narrow, cx))
-            .child(cell(self.selector_row(1, choices::SCALE, narrow, cx), true))
+        let choice = |i: usize| self.selector_row(i, choices::APPEARANCE[i], narrow, cx);
+        let themes = self.card()
+            .child(choice(0))
+            .child(cell(choice(1), true))
+            .child(cell(choice(2), true));
+        let appearance = self.card()
+            .child(choice(3))
             .child(cell(self.numeric("Скругление углов", Control::Radius, cx), true))
-            .child(cell(self.selector(0, choices::MOTION, cx), true))
+            .child(cell(choice(4), true))
+            .child(cell(choice(5), true))
             .child(cell(
                 self.switch_row(
                     switch_line("Крупные строки", false, self.form_height()).id("large-rows"),
@@ -825,7 +883,9 @@ impl Chat {
                 ),
                 true,
             ));
-        section("Интерфейс").child(appearance)
+        col().gap_5()
+            .child(section("Тема").child(themes))
+            .child(section("Интерфейс").child(appearance))
     }
 
     fn connection_options(&self, cx: &Context<Self>) -> Div {
@@ -887,7 +947,8 @@ impl Chat {
                     .when(!selected, |d| d.hover(|s| s.bg(rgb(theme().hover))))
                     .child(icon(tab.icon(), 14., theme().quiet))
                     .when(narrow, |d| d.h_auto().py_1())
-                    .child(div().flex_1().min_w_0().when(!narrow, |d| d.truncate()).child(tab.title()))
+                    .child(div().flex_1().min_w_0().when_else(narrow,
+                        |d| d.child(tab.title()), |d| d.child(faded(tab.title()))))
                     .when(!sidebar, |d| {
                         d.child(icon("chevron-right", metrics::CARET, theme().dim))
                     })
@@ -923,8 +984,7 @@ impl Chat {
                     .min_w_0()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .truncate()
-                    .child(title),
+                    .child(faded(title)),
             )
     }
 
@@ -989,7 +1049,6 @@ impl Chat {
                 };
                 (tab.title(), body)
             }
-            Page::Theme => ("Тема", self.theme_options(width < rem * 16., cx)),
             Page::Widget(widget, _) => (widget.title(), self.widget_preferences(widget, cx)),
         };
         let scroll = self.settings_nav.scroll();

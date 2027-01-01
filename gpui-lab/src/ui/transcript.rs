@@ -1363,11 +1363,11 @@ impl Chat {
                                     chat.copy_visible_answer(visit, end, &id, w, cx);
                                 })),
                         ))
-                        .child(small().text_xs().px_1().min_w_0().truncate().child(if self.copied == Some((k, true)) {
+                        .child(small().text_xs().px_1().min_w_0().child(faded(if self.copied == Some((k, true)) {
                             "Скопирована часть ответа".to_owned()
                         } else {
                             caption
-                        })),
+                        }))),
                 );
             }
         }
@@ -1449,7 +1449,7 @@ impl Chat {
                 )
             })
             .when(!caption.is_empty(), |footer| {
-                footer.child(small().text_xs().px_1().min_w_0().truncate().child(caption))
+                footer.child(small().text_xs().px_1().min_w_0().child(faded(caption)))
             }))
     }
 
@@ -1558,7 +1558,7 @@ impl Chat {
             let header = self.tool_line(("chain", group), SharedString::new_static("Вызовы инструментов"))
                 .child(status_glyph(glyph, color))
                 .children(activity.header.take())
-                .child(div().min_w_0().truncate().child(shared::tool_count(members.calls(), members.summaries)))
+                .child(div().min_w_0().child(faded(shared::tool_count(members.calls(), members.summaries))))
                 .when(!open && status.has_excluded(), |header| {
                     header.child(icon("archive", 13., theme().quiet))
                         .when(status.all_excluded(), |h| h.opacity(shared::OUTSIDE_CONTEXT_OPACITY))
@@ -1600,7 +1600,7 @@ impl Chat {
                 let entry = self.tool_line(("child", key(&m.id, 0)), label.clone())
                     .when(compact.is_some(), |d| d.pl_4())
                     .child(status_glyph(glyph, color))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label))
+                    .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(faded(label)))
                     .when(m.outside_context, |d| d.child(icon("archive", 13., theme().quiet)).opacity(shared::OUTSIDE_CONTEXT_OPACITY))
                     .child(icon("chevron-right", 14., theme().dim))
                     .on_click(cx.listener(move |chat, _, w, cx| {
@@ -1997,7 +1997,7 @@ impl Chat {
             let clipboard = rendered.clone();
             let suffix = place.copy_suffix(&m.text);
             card = card.child(shared::code_header()
-                .child(small().text_xs().flex_1().truncate().child(language.to_owned()))
+                .child(small().text_xs().flex_1().min_w_0().child(faded(language.to_owned())))
                 .child(self.copy_button(("copy-block", k), "Скопировать блок")
                     .child(if self.copied.is_some_and(|(id, _)| id == k) {
                         icon("check", 16., theme().success)

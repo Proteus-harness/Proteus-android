@@ -380,7 +380,6 @@ impl Chat {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .child(transcript::activity_title(doc.handle.title.clone().into(), doc.active)),
                 )
