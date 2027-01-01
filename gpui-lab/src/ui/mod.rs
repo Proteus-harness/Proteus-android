@@ -177,6 +177,7 @@ pub struct Chat {
     settings_nav: Navigation<ScrollHandle>,
     provider_view: settings::ProviderView,
     choice_index: usize,
+    choice_cursor: Option<usize>,
     motion_menu: Option<Bounds<Pixels>>,
     motion_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     effort_thumb: std::rc::Rc<std::cell::Cell<Option<f32>>>,
@@ -324,6 +325,7 @@ impl Chat {
             settings_nav: Navigation::default(),
             provider_view: Default::default(),
             choice_index: 0,
+            choice_cursor: None,
             motion_menu: None,
             motion_anchor: Default::default(),
             effort_thumb: Default::default(),
@@ -860,7 +862,7 @@ impl Chat {
         // hide only the keyboard. A later Back can close the sheet or search.
         if self.panel.is_some() && composer_overlay(self.panel) && !self.show_search {
             self.back(w, cx);
-        } else if self.motion_menu.is_none()
+        } else if (self.motion_menu.is_none() || self.show_search)
             && self.dragging.is_none()
             && self.focus.is_focused(w)
             && gpui_mobile::keyboard_height() > 0.
@@ -874,7 +876,15 @@ impl Chat {
     }
 
     fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.peers.menu) || self.motion_menu.take().is_some() || self.dragging.take().is_some()
+        if self.motion_menu.is_some() {
+            if self.show_search && !self.search.text.is_empty() {
+                self.clear_picker_query(w, cx);
+            } else {
+                self.close_choice(w, cx);
+            }
+            return;
+        }
+        if std::mem::take(&mut self.peers.menu) || self.dragging.take().is_some()
             || self.provider_view.cancel_drag() {
             cx.notify();
             return;
@@ -894,7 +904,7 @@ impl Chat {
         }
         if self.panel == Some(Panel::ModelList) {
             if self.show_search && !self.search.text.is_empty() {
-                self.clear_model_query(w, cx);
+                self.clear_picker_query(w, cx);
             } else if self.model_home() == Panel::Models {
                 self.open_model_page(Panel::Models, w, cx);
             } else {

@@ -337,13 +337,13 @@ impl Chat {
         };
         let pad = picker::popup_padding().to_pixels(w.rem_size());
         let edges = (pad + px(1.)) * 2.; // Panel retains a transparent 1px border.
-        let left_edge = (safe.left + px(8.)).min(size.width);
-        let right_edge = (size.width - safe.right - px(8.)).max(left_edge);
+        let left_edge = (safe.left + px(12.)).min(size.width);
+        let right_edge = (size.width - safe.right - px(12.)).max(left_edge);
         let width = px(preferred).min(right_edge - left_edge);
-        let left = anchor.left().min(right_edge - width).max(left_edge);
+        let left = (anchor.center().x - width / 2.).min(right_edge - width).max(left_edge);
         let minimum = if panel == Panel::ModelList {
-            // Keep a whole hit row below the search header, even in Large rows.
-            edges + picker::row_height(w, px(self.look.rows().picker)) * 2. + rems(0.25).to_pixels(w.rem_size())
+            // Results scroll independently under the search header.
+            edges + picker::row_height(w) * 2. + rems(0.25).to_pixels(w.rem_size())
         } else {
             px(76.)
         };
@@ -372,7 +372,7 @@ impl Chat {
             .text_size(px(14.))
             .line_height(px(20.))
             .occlude()
-            .when(!map && !quota, |d| d.overflow_y_scroll())
+            .when(!map && !quota && panel != Panel::ModelList, |d| d.overflow_y_scroll())
             .when(self.panel == Some(panel), |d| d.children(self.problem(cx)).children(self.receipt(cx)))
             .child(
                 motion::PageTransition::new(

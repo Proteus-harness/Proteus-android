@@ -251,58 +251,8 @@ impl Chat {
         body
     }
 
-    pub(in crate::ui) fn clear_model_query(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.editor_epoch = self.editor_epoch.wrapping_add(1);
-        self.search = Draft::default();
+    pub(in crate::ui) fn reset_model_page(&mut self) {
         self.model_viewport.get_mut().page = None;
-        self.changed(w, cx);
-    }
-
-    pub(in crate::ui) fn model_search_field(
-        &self, title: &'static str, w: &Window, cx: &Context<Self>,
-    ) -> Div {
-        let event = self.widget_event();
-        let editing = self.show_search && self.panel == Some(Panel::ModelList);
-        let hint = picker::hint(Some(title), "Поиск Model");
-        // The whole input is present at rest. Only a tap transfers the IME
-        // from the composer; opening the popup must not summon a keyboard.
-        let field = row().id("picker-search").role(Role::SearchInput).aria_label(hint)
-            .w_full().min_w_0().h(px(self.look.rows().picker)).relative()
-            .child(div().absolute().left_0().right_0().h(px(metrics::FACE_HEIGHT))
-                .rounded(self.control_radius()).bg(rgb(theme().input)))
-            .child(div().pl_2().flex_none().child(icon("search", 14., theme().ink)))
-            .child(if editing {
-                div().flex_1().min_w_0().child(self.field(w, cx))
-            } else {
-                div().flex_1().min_w_0().px_2().text_sm().text_color(rgb(theme().quiet)).child(faded(hint))
-            })
-            .when(editing && !self.search.text.is_empty(), |d| d.child(
-                self.sheet_control(button("clear-model-search", "Очистить поиск"))
-                    .child(icon("x", 14., theme().quiet))
-                    .on_click(cx.listener(move |chat, _, w, cx| {
-                        if chat.owns_widget(event, Panel::ModelList) {
-                            chat.clear_model_query(w, cx);
-                            chat.focus.focus(w, cx);
-                        }
-                        cx.stop_propagation();
-                    })),
-            ))
-            .on_click(cx.listener(move |chat, _, w, cx| {
-                if !chat.owns_widget(event, Panel::ModelList) { return; }
-                if !chat.show_search {
-                    chat.input_mut().marked = None;
-                    chat.show_search = true;
-                    chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
-                    w.notify_text_input_changed(&chat.focus);
-                }
-                if !chat.focus.is_focused(w) {
-                    chat.focus.focus(w, cx);
-                } else if gpui_mobile::keyboard_height() == 0. {
-                    gpui_mobile::show_keyboard();
-                }
-                cx.notify();
-            }));
-        picker::search_slot().child(field)
     }
 
     fn model_rows(&self, viewport: &mut ModelViewport, field: &wire::Setting, query: &str) -> Rows {
@@ -386,7 +336,7 @@ impl Chat {
         }
         let header = picker::header().flex_none()
             .when(viewport.child, |d| d.child(
-                self.sheet_control(button("picker-back", picker::BACK))
+                button("picker-back", picker::BACK).size(px(metrics::FACE_HEIGHT)).rounded(self.control_radius())
                     .child(icon("chevron-left", 14., theme().ink))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.owns_widget(event, Panel::ModelList) && chat.model_menu().summary() {
@@ -394,12 +344,12 @@ impl Chat {
                         }
                     })),
             ))
-            .child(self.model_search_field("Model", w, cx));
+            .child(self.picker_search_field(Panel::ModelList, "Model", w, cx));
         let surface = picker::body().min_h_0().child(header);
         if refreshing { return surface.child(loading()); }
         let Some(field) = menu.model else { return surface };
         let query = if searching { self.search.text.as_str() } else { "" };
-        let height = picker::row_height(w, px(self.look.rows().picker));
+        let height = picker::row_height(w);
         if viewport.page.as_ref().is_none_or(|p| p.view != event.view || p.query != event.query) {
             let rows = Rc::new(self.model_rows(&mut viewport, field, query));
             let previous = viewport.page.take().filter(|p| p.query == event.query && p.view.visit == event.view.visit);
@@ -442,7 +392,7 @@ impl Chat {
                         let fill = chat.picker_background(selected, cursor == Some(index));
                         picker::choice(index, height, label.clone(), selected, Some(fill),
                             faded(label),
-                            selected.then(|| icon("check", metrics::CHECK, theme().link)))
+                            selected.then(|| icon("check", metrics::CHECK, theme().ink)))
                             .aria_description(option.value.clone())
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.owns_widget(event, Panel::ModelList) {

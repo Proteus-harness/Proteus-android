@@ -144,7 +144,6 @@ impl Default for Appearance {
 #[derive(Clone, Copy)]
 pub(crate) struct Rows {
     pub setting: f32,
-    pub option: f32,
     pub session: f32,
     pub picker: f32,
     /// Only the caption. The transcript or expanded list supplies both edges.
@@ -157,7 +156,6 @@ impl Appearance {
         let minimum = if self.large_rows { 44. } else { 0. };
         Rows {
             setting: m::SETTING_HEIGHT.max(minimum),
-            option: m::OPTION_HEIGHT.max(minimum),
             // UniformList owns the separator; navigation uses the same gap outside its rows.
             session: (m::COMPACT_ROW_HEIGHT + m::COMPACT_ROW_GAP).max(minimum),
             picker: m::COMPACT_ROW_HEIGHT.max(minimum),
@@ -397,13 +395,13 @@ mod tests {
     #[test]
     fn desktop_row_spacing_and_large_touch_targets_survive_upgrade() {
         let mut look = Appearance::load(r#"{"corners":7,"compact_tools":false}"#);
-        let pitch = |r: Rows| (r.session, r.option, r.setting, r.picker, r.disclosure);
-        assert_eq!(pitch(look.rows()), (30., 26., 35., 28., 23.));
+        let pitch = |r: Rows| (r.session, r.setting, r.picker, r.disclosure);
+        assert_eq!(pitch(look.rows()), (30., 35., 28., 23.));
         look.large_rows = true;
         let saved = serde_json::to_string(&look).unwrap();
         assert!(serde_json::from_str::<SavedAppearance>(&saved).is_ok());
         let restored = Appearance::load(&saved);
-        assert_eq!(pitch(restored.rows()), (44., 44., 44., 44., 44.));
+        assert_eq!(pitch(restored.rows()), (44., 44., 44., 44.));
         assert_eq!((restored.corners, restored.compact_tools), (7., false));
         let bad = Appearance::load(r#"{"large_rows":"other","corners":3}"#);
         assert_eq!((bad.large_rows, bad.corners), (false, 3.));

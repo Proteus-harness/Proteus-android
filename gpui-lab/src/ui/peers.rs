@@ -15,6 +15,7 @@ pub(super) struct Peers {
     pub writing: bool,
     pub menu: bool,
     pub layer: Layer<()>,
+    anchor: Rc<Cell<Bounds<Pixels>>>,
 }
 #[derive(Default)]
 struct Parked {
@@ -126,7 +127,7 @@ impl Chat {
                 current.into(),
                 "Компьютер",
                 self.peers.menu,
-                Default::default(),
+                self.peers.anchor.clone(),
                 cx,
             )
             .on_click(cx.listener(move |chat, _, _, cx| {
@@ -147,14 +148,13 @@ impl Chat {
     pub(super) fn pc_options(
         &self,
         frame: Frame<()>,
-        top: Pixels,
+        top_edge: Pixels,
         left: Pixels,
         available: Pixels,
         room: Pixels,
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        use crate::control_metrics as m;
         let visit = self.visit;
         let hosts = self.peers.hosts;
         let choices = hosts
@@ -177,44 +177,31 @@ impl Chat {
             .can_add()
             .then(|| (2, None, "Подключить ПК".to_string()));
         let options: Vec<_> = choices.chain(add).collect();
-        let pad = w.pixel_snap(px(m::MENU_PAD + self.radii().menu_inset()));
         let content = options
             .iter()
             .map(|(_, _, label)| shared::menu_option_width(label.clone().into(), w))
             .max()
             .unwrap_or_default();
-        let width = w.pixel_snap(content)
-            + (pad + w.pixel_snap(px(m::OPTION_PAD_X)) + w.pixel_snap(px(1.))) * 2.;
+        let layout = self.menu_box(w, content, false);
+        let width = available.min(layout.width);
+        let bottom = top_edge + room;
+        let anchor = self.peers.anchor.get();
+        let top = (anchor.bottom() + px(8.)).min(bottom - layout.edges - layout.slot).max(top_edge);
+        let left = (anchor.right() - width).min(left + available - width).max(left);
+        let wrapped = width < layout.width;
+        let scroll = wrapped || layout.slot * options.len() + layout.gap * options.len().saturating_sub(1)
+            + layout.edges > bottom - top;
         let items = col()
             .id("computers")
             .role(Role::Menu)
             .aria_label("Компьютер")
             .min_h_0()
-            .overflow_y_scroll()
-            .gap(px(m::OPTION_GAP))
+            .when(scroll, |d| d.overflow_y_scroll())
+            .gap(layout.gap)
             .children(options.into_iter().map(|(i, id, label)| {
                 let selected = hosts.current == i;
-                let content = shared::menu_option(
-                    div().min_w_0().child(label.clone()),
-                    selected.then(|| icon("check", m::CHECK, theme().ink)),
-                    self.control_radius(),
-                    rgb(theme().selected).into(),
-                );
-                row()
-                    .id(("pc", i))
-                    .role(if i == 2 {
-                        Role::MenuItem
-                    } else {
-                        Role::MenuItemRadio
-                    })
-                    .aria_label(label)
-                    .aria_selected(selected)
-                    .px(px(m::OPTION_PAD_X))
-                    .min_h(px(self.look.rows().option))
-                    .rounded(self.control_radius())
-                    .flex_none()
-                    .active(|s| s.bg(rgb(theme().hover)))
-                    .child(content)
+                self.menu_choice(("pc", i), label.into(), selected, wrapped)
+                    .when(i == 2, |d| d.role(Role::MenuItem))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         cx.stop_propagation();
                         if chat.visit != visit
@@ -249,9 +236,9 @@ impl Chat {
         .occlude()
         .text_sm()
         .line_height(px(20.))
-        .w(available.min(width))
-        .max_h(room)
-        .p(pad)
+        .w(width)
+        .max_h(bottom - top)
+        .p(layout.pad)
         .child(items);
         div()
             .absolute()

@@ -1,5 +1,7 @@
 //! Android client tabs, with inline turn fields and per-widget detail pages.
 mod widgets;
+mod menu;
+mod search;
 mod themes;
 mod providers;
 pub(super) use providers::ProviderView;
@@ -540,6 +542,9 @@ impl Chat {
                 cx.stop_propagation();
                 if chat.settings_idle(owner) {
                     chat.choice_index = index;
+                    chat.search = Draft::default();
+                    chat.choice_cursor = None;
+                    chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
                     chat.settings_nav.page = target;
                     chat.settings_nav.menu = ScrollHandle::new();
                     chat.motion_anchor = anchor.clone();
@@ -595,68 +600,6 @@ impl Chat {
             )
     }
 
-    // The animated layer and Back handling serve both menu and picker rows.
-    // Identity is the page + trigger, never a translated label.
-    pub(super) fn motion_options(
-        &self,
-        frame: Frame<Bounds<Pixels>>,
-        w: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
-        let owner = self.settings_nav.page;
-        let (field, key) = match owner {
-            Page::Tab(Tab::Providers) => return self.effort_options(frame, w, cx),
-            Page::Tab(Tab::Chat) => (choices::SEND, 0),
-            Page::Tab(Tab::Appearance) => (choices::APPEARANCE[self.choice_index], self.choice_index),
-            Page::Widget(widget, Some(i)) => (choices::for_widget(widget)[i], i + 1),
-            _ => return div(),
-        };
-        let selected = field.current(&self.look);
-        let opening = self.motion_anchor.clone();
-        let widths: Vec<_> = (0..field.len())
-            .map(|i| shared::menu_option_width(field.label(i).into(), w))
-            .collect();
-        let natural = widths.iter().copied().max().unwrap_or_default();
-        let radius = self.control_radius();
-        let menu = (key, field.title(), field.len(), natural);
-        self.settings_popup(frame, w, cx, menu, Some(selected), |i, picker_height, wrapped| {
-            let opening = opening.clone();
-            let checked = i == selected;
-            let label = field.label(i);
-            // Android has no hover tooltip. When constrained, show the full
-            // choice on as many lines as needed inside the same tap target.
-            let caption = div().min_w_0().when_else(wrapped,
-                |d| d.whitespace_normal().child(label), |d| d.child(faded(label)));
-            let item = if let Some(height) = picker_height {
-                let fill = self.picker_background(checked, false);
-                picker::choice(
-                    i, height, label.into(), checked, Some(fill), caption,
-                    checked.then(|| icon("check", metrics::CHECK, theme().link)),
-                )
-                .flex_none()
-                .when(wrapped, |d| d.h_auto().min_h(height).py_1())
-            } else {
-                let content = shared::menu_option(
-                    caption,
-                    checked.then(|| icon("check", metrics::CHECK, theme().ink)),
-                    radius,
-                    rgb(theme().selected).into(),
-                ).w(widths[i]);
-                self.settings_option(("choice", i), content)
-                    .role(Role::MenuItemRadio)
-                    .aria_label(label)
-                    .aria_selected(checked)
-                    .aria_toggled(checked.into())
-            };
-            item.on_click(cx.listener(move |chat, _, _, cx| {
-                cx.stop_propagation();
-                if chat.owns_settings_menu(owner, &opening) {
-                    chat.apply_selection(field, i, cx);
-                }
-            }))
-        })
-    }
-
     // Bounds alone cannot distinguish a rapid reopen of the same trigger.
     fn owns_settings_menu(&self, page: Page, opening: &Rc<Cell<Bounds<Pixels>>>) -> bool {
         self.on_settings_page(page) && self.motion_menu.is_some()
@@ -670,158 +613,12 @@ impl Chat {
         if selected {
             return picker::marked_background(radius, rgb(theme().marked).into());
         }
-        let hover = rgb(theme().hover).into();
+        let hover = rgb(theme().menu_hover).into();
         picker::cursor_background(radius, if cursor { hover } else { transparent_black() })
             .child(div().id("picker-press").absolute().inset_0().rounded(radius)
                 .group_active(picker::GROUP, move |d| d.bg(hover)))
     }
 
-    // The native PopupMenu row supplies the horizontal padding exactly once.
-    // Both menu_option and providers::effort_row own their 26px face; only
-    // the transparent hit slot grows with the large-rows preference.
-    fn settings_option(&self, id: impl Into<ElementId>, content: Div) -> Stateful<Div> {
-        row().id(id)
-            .group("settings-option")
-            .flex_none()
-            .min_w_0()
-            .min_h(rems(self.look.rows().option / 16.))
-            .child(
-                row().id("option-paint").flex_1().min_w_0()
-                    .px(rems(metrics::OPTION_PAD_X / 16.))
-                    .rounded(px(self.radii().menu_hover()))
-                    .group_active("settings-option", |d| d.bg(rgb(theme().hover)))
-                    .child(content),
-            )
-    }
-
-    fn settings_popup(
-        &self,
-        frame: Frame<Bounds<Pixels>>,
-        w: &Window,
-        cx: &Context<Self>,
-        (key, title, len, natural): (usize, &'static str, usize, Pixels),
-        selected: Option<usize>,
-        item: impl Fn(usize, Option<Pixels>, bool) -> Stateful<Div>,
-    ) -> Div {
-        let owner = self.settings_nav.page;
-        let rem = w.rem_size();
-        // Like gpui-pre's Taffy adapter, snap each length before adding it.
-        // Rounding only the total makes the final inset drift at 125%.
-        let scaled = |n: f32| w.pixel_snap(rem * (n / 16.));
-        // Desktop switches to Picker above VISIBLE (the nine scale steps).
-        // On touch there is no search editor, so size to the values rather
-        // than reserving the Desktop search field's 300px column.
-        let picker_height = (selected.is_some() && len > picker::VISIBLE)
-            .then(|| picker::row_height(w, px(self.look.rows().picker)));
-        let (pad, gap, slot, limit) = if let Some(row) = picker_height {
-            let pad = w.pixel_snap(picker::popup_padding().to_pixels(rem));
-            (pad, px(0.), row, picker::list_height(row, len))
-        } else {
-            // PopupMenu's own limits include p_1, not the extra corner inset.
-            (
-                scaled(metrics::MENU_PAD + self.radii().menu_inset()),
-                scaled(metrics::OPTION_GAP),
-                scaled(self.look.rows().option),
-                scaled(metrics::MENU_MAX_HEIGHT) - scaled(metrics::MENU_PAD) * 2.,
-            )
-        };
-        let content_height = slot * len + gap * len.saturating_sub(1);
-        let outer = (pad + w.pixel_snap(px(1.))) * 2.;
-        // context.rs explicitly clears PopupMenu's default 8rem minimum.
-        let ideal_width = w.pixel_snap(natural) + scaled(metrics::OPTION_PAD_X) * 2.;
-        let max_width = scaled(metrics::MENU_MAX_WIDTH) - scaled(metrics::MENU_PAD) * 2.;
-        let preferred = size(ideal_width.min(max_width) + outer, content_height.min(limit) + outer);
-        // The measured face follows layout while open. It is no longer
-        // written after dismissal: freeze the last position, not the one
-        // before a rotation or scroll at the start of the interaction.
-        let opening = self.motion_anchor.clone();
-        let anchor = opening.get();
-        let (width, left, room, offset, up) = fit_menu(
-            preferred, slot + outer, anchor, w.viewport_size(), safe_area(w),
-        );
-        // A constrained widget caption may need two lines. Let the native
-        // row grow and scroll the actual content, not a fixed count of slots.
-        let wrapped = selected.is_none() || width < ideal_width + outer;
-        let height = preferred.height.min(room);
-        let scrollable = wrapped || content_height + outer > height;
-        let scroll = &self.settings_nav.menu;
-        let viewport = (height - outer).max(px(0.));
-        // Fixed-height pickers can jump immediately. Wrapped labels have
-        // variable heights: let GPUI reveal the actual row after the first
-        // layout. Never reapply the initial position on subsequent swipes.
-        if !frame.closing && scrollable && scroll.bounds().is_empty()
-            && let Some(i) = selected.filter(|&i| i < len)
-        {
-            if wrapped {
-                let scroll = scroll.clone();
-                let view = cx.weak_entity();
-                w.on_next_frame(move |_, cx| {
-                    if scroll.bounds_for_item(i).is_some() {
-                        scroll.scroll_to_item(i);
-                        let _ = view.update(cx, |_, cx| cx.notify());
-                    }
-                });
-            } else {
-                let bottom = (slot + gap) * i + slot;
-                scroll.set_offset(point(px(0.), (viewport - bottom).min(px(0.))));
-            }
-        }
-        // Keep the only outline and all four insets stationary. A fitting
-        // menu has no scroll container (and no padding-induced overscroll).
-        let items = col()
-            .id(("settings-options", key))
-            .role(if picker_height.is_some() { Role::ListBox } else { Role::Menu })
-            .aria_label(title)
-            .min_h_0()
-            .min_w_0()
-            .gap(gap)
-            .when(scrollable, |d| d.overflow_y_scroll().track_scroll(scroll))
-            .children((0..len).map(|i| item(i, picker_height, wrapped)));
-        let menu = shared::popup(
-            col(), shared::PopupKind::Selector, rgb(theme().popover).into(),
-            rgb(theme().ink).into(), self.corners(),
-        )
-            .flex_none()
-            .w(width)
-            .max_h(room.min(limit + outer))
-            .when(!wrapped, |d| d.h(height))
-            .overflow_hidden()
-            .p(pad)
-            .text_sm()
-            .line_height(px(20.))
-            .occlude()
-            .child(items)
-            .when(frame.closing, |d| d.child(
-                div().absolute().inset_0().occlude()
-                    .capture_any_mouse_down(|_, win, cx| {
-                        win.prevent_default();
-                        cx.stop_propagation();
-                    })
-                    .capture_any_mouse_up(|_, _, cx| cx.stop_propagation())
-                    .on_scroll(|_, _, cx| cx.stop_propagation()),
-            ));
-        col()
-            .absolute()
-            .inset_0()
-            .pl(left)
-            .when(up, |d| d.justify_end().pb(offset))
-            .when(!up, |d| d.pt(offset))
-            .when(!frame.closing, |d| {
-                d.child(div().absolute().inset_0().id("motion-dismiss").occlude()
-                    .on_click(cx.listener(move |chat, _, _, cx| {
-                        cx.stop_propagation();
-                        if chat.owns_settings_menu(owner, &opening) {
-                            chat.motion_menu = None;
-                            cx.notify();
-                        }
-                    })))
-            })
-            .when(width > px(0.) && height > px(0.), |d| {
-                // Fade the complete stationary outline and body, including
-                // the inert exit above. No expanding clip or moving edge.
-                d.child(shared::popup_fade(menu.relative(), frame.opacity))
-            })
-    }
     pub(super) fn on_settings_page(&self, page: Page) -> bool {
         self.panel == Some(Panel::Appearance) && self.settings_nav.page == page
     }

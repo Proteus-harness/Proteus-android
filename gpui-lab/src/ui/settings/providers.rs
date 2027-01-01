@@ -389,6 +389,7 @@ impl Chat {
             cx,
             (m, "Effort", model.efforts.len(), natural),
             None,
+            false,
             |index, _, _| {
                 let opening = opening.clone();
                 let level = &model.efforts[index];

@@ -86,6 +86,8 @@ impl Chat {
             {
                 if self.panel == Some(Panel::Sessions) && key == "enter" {
                     self.first_search_hit(w, cx);
+                } else if self.panel == Some(Panel::Appearance) {
+                    self.setting_keys(key, w, cx);
                 } else {
                     self.model_keys(key, w, cx);
                 }
@@ -387,6 +389,9 @@ impl Chat {
         w.notify_text_input_changed(&self.focus);
         if self.panel == Some(Panel::Sessions) && self.show_search {
             self.sessions_scroll.set_offset(Point::default());
+        } else if self.panel == Some(Panel::Appearance) && self.show_search {
+            self.choice_cursor = None;
+            self.settings_nav.menu = ScrollHandle::new();
         }
         let input = self.input();
         // Follow typing at the tail without moving an in-place edit offscreen.
@@ -447,6 +452,7 @@ impl Chat {
             InputTarget::Chat => CHAT_HINT,
             InputTarget::Request => "Свой ответ",
             InputTarget::Search if self.panel == Some(Panel::Sessions) => "Поиск по сессиям",
+            InputTarget::Search if self.panel == Some(Panel::Appearance) => crate::control_metrics::SEARCH,
             InputTarget::Search => "Model",
         };
         let mut styled = StyledText::new(draft_display(&input.text, label));
@@ -507,7 +513,11 @@ impl Chat {
             .map(|d| match target {
                 InputTarget::Chat => chat_field(d, self.chat_size()),
                 InputTarget::Search => {
-                    let height = self.look.rows().picker;
+                    let height = if self.panel == Some(Panel::Sessions) {
+                        self.look.rows().picker
+                    } else {
+                        crate::control_metrics::FACE_HEIGHT
+                    };
                     d.h(px(height)).px_2().py(px((height - 20.) * 0.5)).line_height(px(20.))
                 }
                 InputTarget::Request => d.px_2().py_2().min_h(px(self.look.rows().setting)),
@@ -604,6 +614,8 @@ impl Chat {
                     "enter" if this.show_search => {
                         if this.panel == Some(Panel::Sessions) {
                             this.first_search_hit(w, cx);
+                        } else if this.panel == Some(Panel::Appearance) {
+                            this.setting_keys("enter", w, cx);
                         } else {
                             this.model_keys("enter", w, cx);
                         }

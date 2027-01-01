@@ -276,3 +276,40 @@ fn long_labels_default_to_fade_and_keep_the_desktop_choice() {
     assert!(TRUNCATION.set(&mut saved, 0));
     assert_eq!(saved.label_truncation, LabelTruncation::Fade);
 }
+
+// Keep the stored value, filtered position and keyboard cursor distinct. An
+// IME confirmation selects the same source row as a tap, even after a rematch.
+pub(crate) fn matching(field: &dyn Choice, query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    let terms: Vec<_> = query.split_whitespace().collect();
+    let mut scratch = String::new();
+    (0..field.len())
+        .filter(|&i| crate::primitives::model::matches_terms(
+            &terms, field.label(i), None, &mut scratch, &mut None,
+        ))
+        .collect()
+}
+
+pub(crate) fn cursor(rows: &[usize], current: usize, query: &str, moved: Option<usize>) -> Option<usize> {
+    moved.or_else(|| query.trim().is_empty().then_some(current))
+        .and_then(|source| rows.iter().position(|&i| i == source))
+        .or_else(|| (!rows.is_empty()).then_some(0))
+}
+
+#[test]
+fn both_palettes_offer_search_and_keep_source_indices_after_filtering() {
+    for field in [DARK, LIGHT, SCALE] {
+        assert!(crate::control_metrics::searchable(field.len()));
+        let rows = matching(field, " ");
+        let last = field.len() - 1;
+        assert_eq!(cursor(&rows, last, " ", None), Some(last));
+        assert_eq!(cursor(&rows, field.len(), "", None), Some(0));
+    }
+    let rows = matching(LIGHT, "LIGHT   Solar");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(LIGHT.label(rows[cursor(&rows, 0, "solar", None).unwrap()]), "Solarized Light");
+    let rows = matching(DARK, "тЁмНая-несуществующая");
+    assert_eq!(cursor(&rows, 0, "no", Some(1)), None);
+    assert_eq!(matching(DARK, "ГРАФИТ"), [0]);
+    assert!(!crate::control_metrics::searchable(THEME.len()));
+}

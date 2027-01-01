@@ -13,6 +13,8 @@ pub(crate) struct Palette {
     pub selected: u32,
     pub tab_active: u32,
     pub tab_ink: u32,
+    pub menu_selected: u32,
+    pub menu_hover: u32,
     pub marked: u32,
     pub group: u32,
     pub track: u32,
