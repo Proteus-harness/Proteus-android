@@ -12,7 +12,7 @@ fn width(w: &Window) -> Pixels {
 
 impl Chat {
     pub(in crate::ui) fn can_browse(&self) -> bool {
-        (self.link.is_some() || self.demo)
+        (self.link.is_some() || self.paired || self.demo)
             && self.document.is_none()
             && self.child.is_none()
             && !self.picking
@@ -26,7 +26,10 @@ impl Chat {
             self.rail = Default::default();
             return None;
         }
-        let (p, animating) = self.rail.frame(open, motion::moves(cx), Instant::now());
+        if self.rail.tracking() && !self.can_browse() {
+            self.rail.cancel();
+        }
+        let (p, animating) = self.rail.frame(open, motion::plays(cx), Instant::now());
         if animating {
             w.request_animation_frame();
         }
@@ -36,13 +39,20 @@ impl Chat {
     // These viewports own both directions even when scrolled to their ends.
     // Listeners are installed in paint order, before the root gesture arbiter.
     pub(in crate::ui) fn horizontal_owner(&self) -> impl IntoElement + use<> {
+        let enabled = self.panel.is_none() && self.can_browse();
         let claimed = self.horizontal_pan.clone();
         canvas(
             |_, _, _| (),
             move |bounds, _, w, _| {
+                if !enabled {
+                    return;
+                }
+                // The child canvas moves sideways with the content; the
+                // overflow mask stays fixed at the actual viewport.
                 let clip = w.content_mask().bounds;
                 w.on_mouse_event(move |e: &ScrollEvent, phase, _, _| {
                     if phase.capture()
+                        && e.source == ScrollSource::Touch
                         && e.touch_phase == TouchPhase::Started
                         && clip.contains(&e.position)
                         && e.position.y >= bounds.top()
@@ -65,64 +75,75 @@ impl Chat {
             |_, _, _| (),
             move |_, _, w, _| {
                 w.on_mouse_event(move |event: &ScrollEvent, phase, w, cx| {
-                    if !phase.capture() {
-                        return;
-                    }
-                    let horizontal = reserved.take();
-                    if event.source != ScrollSource::Touch {
+                    if !phase.capture() || event.source != ScrollSource::Touch {
                         return;
                     }
                     let delta = event.delta.pixel_delta(px(20.));
-                    if event.touch_phase == TouchPhase::Started {
+                    let start = event.touch_phase == TouchPhase::Started;
+                    let horizontal = reserved.take();
+                    if start {
                         consumed.set(false);
-                        if delta.x == px(0.) {
-                            return;
-                        }
                     } else if consumed.get() {
-                        // GPUI sends the rest of a fling as Moved/Ended AFTER
-                        // release. Don't let a vertical list translate that
-                        // horizontal momentum into scrolling the new screen.
+                        // GPUI appends Moved/Ended fling ticks after release.
+                        // Don't let a vertical list turn them into scrolling.
                         if delta.x != px(0.) {
                             cx.stop_propagation();
                         }
                         return;
-                    }
-                    if event.touch_phase != TouchPhase::Started && !entity.read(cx).rail.dragging()
-                    {
+                    } else if !entity.read(cx).rail.tracking() {
                         return;
                     }
                     let handled = entity.update(cx, |chat, cx| {
                         let now = Instant::now();
                         let open = chat.panel == Some(Panel::Sessions);
-                        if !chat.can_browse() || (!open && chat.panel.is_some()) {
+                        let dragging = chat.rail.dragging();
+                        if !chat.can_browse()
+                            || (!open && chat.panel.is_some())
+                            || event.touch_phase == TouchPhase::Cancelled
+                        {
                             chat.rail.cancel();
-                            return false;
+                            if dragging {
+                                consumed.set(true);
+                                cx.notify();
+                            }
+                            return dragging;
                         }
-                        if event.touch_phase == TouchPhase::Started {
-                            // GPUI sends Started only after resolving slop & axis;
-                            // synthesized momentum never starts another gesture.
-                            // A centred tablet transcript doesn't fill its side gutters.
-                            // Permit the edge there, but leave header and input strips alone.
-                            let list = chat.list.viewport_bounds();
-                            let outside =
-                                event.position.y < list.top() || event.position.y >= list.bottom();
-                            if !open
-                                && (horizontal || (outside && (chat.active.is_some() || chat.demo)))
-                            {
+                        if start {
+                            // GPUI's ScrollEvent.position is the contact origin.
+                            // Include tablet gutters but not header or composer.
+                            let safe = safe_area(w);
+                            let y = event.position.y;
+                            let in_chat = if chat.active.is_some() || chat.demo {
+                                let list = chat.list.viewport_bounds();
+                                y >= list.top() && y < list.bottom()
+                            } else {
+                                // Welcome has no list, but still has a widget header.
+                                y >= safe.top + px(chat.look.rows().picker.max(44.))
+                            };
+                            let x = event.position.x - safe.left;
+                            let eligible = drawer::eligible(open, x.into(), in_chat, horizontal);
+                            chat.rail.arm(open, eligible);
+                            if dragging {
+                                cx.notify(); // a missing Ended mustn't leave a partially open rail
+                            }
+                        }
+                        if !chat.rail.dragging() {
+                            // Usually Started includes the full axis-locked pan.
+                            // Catching a fling instead sends a zero Started and
+                            // picks the new axis on the first movement.
+                            if event.touch_phase == TouchPhase::Ended {
+                                chat.rail.cancel();
                                 return false;
                             }
-                            let x = event.position.x - safe_area(w).left;
-                            let size = width(w).into();
-                            if !drawer::starts_here(
+                            if !chat.rail.try_begin(
                                 open,
-                                x.into(),
-                                size,
+                                width(w).into(),
                                 delta.x.into(),
                                 delta.y.into(),
+                                now,
                             ) {
                                 return false;
                             }
-                            chat.rail.begin(open, size, now);
                             chat.held_pan = None;
                             chat.glide = None;
                             chat.pan.take();
@@ -130,17 +151,14 @@ impl Chat {
                         chat.rail.shift(delta.x.into(), now);
                         if event.touch_phase == TouchPhase::Ended {
                             consumed.set(true);
-                        }
-                        if event.touch_phase == TouchPhase::Cancelled {
-                            chat.rail.cancel();
-                        } else if event.touch_phase == TouchPhase::Ended
-                            && let Some(target) = chat.rail.release(now)
-                            && target != open
-                        {
-                            if target {
-                                chat.show_sessions(w, cx);
-                            } else {
-                                chat.dismiss(w, cx);
+                            if let Some(target) = chat.rail.release(now)
+                                && target != open
+                            {
+                                if target {
+                                    chat.show_sessions(w, cx);
+                                } else {
+                                    chat.dismiss(w, cx);
+                                }
                             }
                         }
                         cx.notify();
@@ -162,10 +180,8 @@ impl Chat {
         label: &'static str,
         glyph: &'static str,
     ) -> Stateful<Div> {
-        self.button(id, label)
-            .size(px(44.))
-            .bg(rgb(theme().field))
-            .child(icon(glyph, 18., theme().ink))
+        self.icon_target(id, label, glyph, theme().quiet)
+            .size(px(40.))
     }
 
     fn rail_title(&self, w: &Window, cx: &Context<Self>) -> Div {
@@ -192,57 +208,43 @@ impl Chat {
                         })),
                 );
         }
-        head.child(
-            div()
-                .pl_2()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Чаты"),
-        )
-        .when(busy, |d| {
-            d.child(motion::spinner(16., theme().dim))
-        })
-        .child(
-            self.rail_button("filter", "Поиск по сессиям", "search")
-                .on_click(cx.listener(move |chat, _, w, cx| {
-                    if chat.visit != visit
-                        || chat.panel != Some(Panel::Sessions)
-                        || chat.show_search
-                    {
-                        return;
-                    }
-                    chat.input_mut().marked = None;
-                    chat.show_search = true;
-                    chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
-                    chat.sessions_scroll.set_offset(Point::default());
-                    chat.focus.focus(w, cx);
-                    cx.notify();
-                })),
-        )
+        head.child(self.pc_selector(cx))
+            .when(busy, |d| d.child(motion::spinner(16., theme().dim)))
+            .child(
+                self.rail_button("filter", "Поиск по сессиям", "search")
+                    .on_click(cx.listener(move |chat, _, w, cx| {
+                        if chat.visit != visit
+                            || chat.panel != Some(Panel::Sessions)
+                            || chat.show_search
+                        {
+                            return;
+                        }
+                        chat.input_mut().marked = None;
+                        chat.show_search = true;
+                        chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
+                        chat.sessions_scroll.set_offset(Point::default());
+                        chat.focus.focus(w, cx);
+                        cx.notify();
+                    })),
+            )
     }
 
     fn rail_footer(&self, room: Pixels, cx: &Context<Self>) -> Div {
-        let label = if self.demo {
-            "Подключить ПК"
-        } else {
-            "Новая сессия"
-        };
         let visit = self.visit;
+        let (label, glyph) = if self.demo {
+            ("Подключить ПК", "monitor")
+        } else if self.link.is_none() {
+            ("Подключиться", "monitor")
+        } else {
+            ("Новый чат", "plus")
+        };
         let create = self
-            .button("new-session", label)
-            .h(px(44.))
-            .gap_2()
-            .bg(rgb(theme().field))
-            .font_weight(FontWeight::MEDIUM)
-            .child(icon(
-                if self.demo { "monitor" } else { "pencil" },
-                16.,
-                theme().ink,
-            ))
-            .when(room >= px(222.), |r| r.px_3().child(label))
+            .line("new-session", label)
+            .h(px(40.))
+            .text_sm()
+            .text_color(rgb(theme().quiet))
+            .child(icon(glyph, 16., theme().quiet))
+            .when(room >= px(202.), |r| r.child(faded(label)))
             .on_click(cx.listener(move |chat, _, w, cx| {
                 if chat.panel != Some(Panel::Sessions) || chat.visit != visit {
                     return;
@@ -250,8 +252,10 @@ impl Chat {
                 if chat.demo {
                     chat.dismiss(w, cx);
                     chat.back(w, cx);
-                } else {
+                } else if chat.link.is_some() {
                     chat.new_panel(w, cx);
+                } else {
+                    chat.connect(None, w, cx);
                 }
             }));
         row()
@@ -269,7 +273,13 @@ impl Chat {
             )
     }
 
-    pub(in crate::ui) fn session_rail(&self, progress: f32, w: &Window, cx: &Context<Self>) -> Div {
+    pub(in crate::ui) fn session_rail(
+        &self,
+        progress: f32,
+        pc_menu: Option<Frame<()>>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let safe = safe_area(w);
         let inset = px(gpui_mobile::keyboard_height() / w.scale_factor()).max(safe.bottom);
         let room = w.viewport_size().height - safe.top - inset;
@@ -277,11 +287,19 @@ impl Chat {
         let total = body_width + safe.left;
         let live = self.panel == Some(Panel::Sessions) && !self.rail.dragging();
         let pad = if room < px(145.) { px(0.) } else { px(8.) };
+        // Reduced motion keeps the fade but never translates the surface.
+        // Off/system-disabled still supports direct finger manipulation.
+        let fade_only = motion::plays(cx) && !motion::moves(cx);
         let rail = col()
             .absolute()
             .top_0()
             .bottom_0()
-            .left(total * (progress - 1.))
+            .left(if fade_only {
+                px(0.)
+            } else {
+                total * (progress - 1.)
+            })
+            .when(fade_only, |d| d.opacity(progress))
             .w(total)
             .pt(safe.top + pad)
             .pb(inset + pad)
@@ -301,6 +319,18 @@ impl Chat {
             .child(self.sessions(cx).flex_1())
             .when(room >= px(145.) && !self.show_search, |d| {
                 d.child(self.rail_footer(body_width, cx))
+            })
+            .when_some(pc_menu, |d, frame| {
+                let dy = (pad + px(42.)).min((room - px(66.)).max(px(0.)));
+                d.child(self.pc_options(
+                    frame,
+                    safe.top + dy,
+                    safe.left + px(8.),
+                    (body_width - px(16.)).max(px(0.)),
+                    (room - dy).max(px(0.)),
+                    w,
+                    cx,
+                ))
             })
             .when(!live, |d| d.child(div().absolute().inset_0().occlude()));
         div()

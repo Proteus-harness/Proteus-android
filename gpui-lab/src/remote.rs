@@ -12,6 +12,7 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+pub(crate) mod peers;
 mod prefetch;
 mod watch_state;
 
@@ -64,7 +65,7 @@ impl Failure {
             Self::Link => "Нет связи с компьютером",
             Self::CoreUnavailable => "Нет подтверждения от ядра Proteus",
             Self::Protocol => "Некорректный ответ Desktop",
-            Self::Pairing => "Нужна ссылка из настроек Proteus Desktop → Телефон",
+            Self::Pairing => "Нужна ссылка из настроек Proteus Desktop → Телефон и ПК",
             Self::Denied => "Нет доступа. Проверьте привязку на компьютере",
             Self::Expired => "Код истёк. Создайте новый на компьютере",
             Self::Busy => "Компьютер занят. Повторите позже",
@@ -111,6 +112,7 @@ fn valid_relay(s: &str) -> bool {
         })
 }
 impl Identity {
+    pub fn peer_id(&self) -> EndpointId { self.peer }
     fn new(key: Zeroizing<[u8; 32]>, peer: &str, relay: String) -> Result<Self> {
         if !hex(peer) || relay.len() > MAX_LINK || !(relay.is_empty() || valid_relay(&relay)) {
             return Err(Failure::Pairing);

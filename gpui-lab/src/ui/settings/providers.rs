@@ -174,9 +174,8 @@ impl Chat {
                     .child(
                         div()
                             .min_w_0()
-                            .truncate()
                             .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-                            .child(name.clone()),
+                            .child(faded(name.clone())),
                     );
                 ticket.button(tab, cx, move |_, chat, _, cx| {
                     if !active {
@@ -281,7 +280,7 @@ impl Chat {
         div()
             .min_w_0()
             .when_some(self.mono.clone(), |d, f| d.font_family(f))
-            .child(div().truncate().child(SharedString::from(id)))
+            .child(faded(SharedString::from(id)))
     }
 
     fn provider_row(
@@ -383,23 +382,23 @@ impl Chat {
         let model = &catalog.providers[p].models[m];
         let natural = w.rem_size() * (paint::EFFORT_WIDTH / 16.);
         let tight = ProviderLayout::new(w, self.form_height()).tight;
+        let opening = self.motion_anchor.clone();
         self.settings_popup(
             frame,
             w,
             cx,
             (m, "Effort", model.efforts.len(), natural),
             None,
-            |index, _| {
+            |index, _, _| {
+                let opening = opening.clone();
                 let level = &model.efforts[index];
                 let visible = level.visible;
                 let ticket = ticket.clone();
-                // Fixed-width ID labels truncate in the catalog. In a very
-                // narrow menu the row can grow, so keep the whole level name.
-                let label = if tight {
-                    div().min_w_0().child(level.name.clone())
-                } else {
-                    self.model_label(&level.name)
-                };
+                // Keep the switch pinned, but let every line of a long
+                // level name toggle the same source index.
+                let label = div().min_w_0().whitespace_normal()
+                    .when_some(self.mono.clone(), |d, f| d.font_family(f))
+                    .child(level.name.clone());
                 let slot = paint::effort_row(label, toggle(visible, self.radii(), cx))
                     .when(tight, |d| d.gap_1());
                 self.settings_option(("effort-visible", index), slot)
@@ -409,7 +408,7 @@ impl Chat {
                     .aria_selected(visible)
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         cx.stop_propagation();
-                        if chat.motion_menu == Some(frame.value)
+                        if chat.owns_settings_menu(PAGE, &opening)
                             && ticket.current(chat)
                             && !chat.picker_busy()
                             && chat.providers.as_ref().is_some_and(|c| {

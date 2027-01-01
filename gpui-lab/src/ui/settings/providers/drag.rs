@@ -306,7 +306,7 @@ impl Chat {
                 .when_else(
                     layout.stacked,
                     |d| d.px_2().py_1().child(self.model_label(id)),
-                    |d| d.child(div().truncate().child(SharedString::from(id.as_str()))),
+                    |d| d.child(self.model_label(id)),
                 );
             host = host.child(
                 lifted(

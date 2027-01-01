@@ -9,6 +9,7 @@ mod feedback;
 mod link;
 pub(crate) mod motion;
 mod panels;
+mod peers;
 mod providers;
 mod settings;
 mod transcript;
@@ -47,6 +48,7 @@ enum Panel {
     Request,
     Metrics,
     Forget,
+    Pair,
 }
 // These overlays leave the original field mounted. Search is a separate
 // editor even though it uses the same FocusHandle as the composer.
@@ -123,6 +125,7 @@ pub struct Chat {
     items: Vec<Row>,
     markdown: std::cell::RefCell<crate::markup::Cache<SharedString>>,
     ready: bool,
+    peers: peers::Peers,
     paired: bool,
     background: bool,
     connecting: bool,
@@ -203,6 +206,7 @@ impl Chat {
         crate::palette::select(&look.theme);
         os.bar_icons(!theme().dark);
         cx.set_global(look.motion);
+        cx.set_global(look.label_truncation);
         let mut chat = Self::view(os, look, window, cx);
         let scheme = crate::platform::night_changes();
         cx.spawn(async move |this, cx| {
@@ -263,6 +267,7 @@ impl Chat {
             items: vec![],
             markdown: Default::default(),
             ready: false,
+            peers: Default::default(),
             paired: false,
             background: false,
             connecting: false,
@@ -397,6 +402,7 @@ impl Chat {
             self.providers = None;
         }
         self.pending_choice = None;
+        self.peers.menu = false;
         self.panel = None;
         self.context_cell = None;
         self.folders = None;
@@ -484,7 +490,7 @@ impl Chat {
     fn show_sessions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.can_browse() { return; }
         self.open(Panel::Sessions, w, cx);
-        if self.demo { return; }
+        if self.demo || self.link.is_none() { return; }
         self.queued_catalog = Some(CatalogRefresh::Sessions);
         self.apply_catalog_refresh(w, cx, true);
     }
@@ -559,7 +565,6 @@ impl Chat {
             .child(
                 div()
                     .min_w_0()
-                    .truncate()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .child(transcript::activity_title(
@@ -571,7 +576,7 @@ impl Chat {
             }));
         header
             .relative()
-            .when_else(connected || self.demo, |d| d.child(top), |d| d.pl_4())
+            .when_else(connected || self.paired || self.demo, |d| d.child(top), |d| d.pl_4())
             .children(self.badge_strip(Lane::Header, false, turn, cx))
             .child(heading)
             .children(self.badge_strip(Lane::Header, true, turn, cx))
@@ -581,10 +586,10 @@ impl Chat {
                         .on_click(cx.listener(|chat, _, w, cx| chat.new_panel(w, cx))),
                 )
             })
-            .child(
+            .when(!connected && !self.paired && !self.demo, |d| d.child(
                 self.header_icon("appearance", "Настройки", "settings", theme().quiet)
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Appearance, w, cx))),
-            )
+            ))
             .into_any_element()
     }
     // Use the same radii/typography as the other actions, but keep the
@@ -628,7 +633,7 @@ impl Chat {
                 .child(div().when_else(width < px(240.), |d| d.text_lg(), |d| d.text_xl())
                     .font_weight(FontWeight::SEMIBOLD).child("Подключить компьютер"))
                 .child(div().text_color(rgb(theme().quiet))
-                    .child("В Proteus Desktop включите доступ в «Настройки → Телефон»."))
+                    .child("В Proteus Desktop включите доступ в «Настройки → Телефон и ПК»."))
                 .child(self.welcome_button("paste-link", true, "Вставить код")
                     .on_click(cx.listener(|chat, _, w, cx| {
                         let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
@@ -644,7 +649,7 @@ impl Chat {
     }
 
     fn preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.picking || self.connecting {
+        if self.picking || self.connecting || self.paired {
             return;
         }
         self.receipts.reset();
@@ -709,6 +714,7 @@ impl Render for Chat {
         self.advance_glide(w, cx);
         self.receipts.sample(w, cx);
         let drawer = self.rail_frame(w, cx);
+        let pc_menu = motion::frame(&mut self.peers.layer, self.peers.menu.then_some(()), w, cx);
         let target = self.panel.filter(|p| *p != Panel::Sessions);
         let panel = motion::frame(&mut self.panel_layer, target, w, cx);
         if panel.is_none_or(|frame| frame.value != Panel::ModelList) {
@@ -834,7 +840,7 @@ impl Render for Chat {
                     root.child(self.options(w, frame, turn, cx))
                 }
             })
-            .when_some(drawer, |root, progress| root.child(self.session_rail(progress, w, cx)))
+            .when_some(drawer, |root, progress| root.child(self.session_rail(progress, pc_menu, w, cx)))
             .when(self.can_browse() && (edge || self.panel == Some(Panel::Sessions)), |root| {
                 root.child(self.rail_gestures(cx))
             })
@@ -868,7 +874,7 @@ impl Chat {
     }
 
     fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.motion_menu.take().is_some() || self.dragging.take().is_some()
+        if std::mem::take(&mut self.peers.menu) || self.motion_menu.take().is_some() || self.dragging.take().is_some()
             || self.provider_view.cancel_drag() {
             cx.notify();
             return;
@@ -894,6 +900,10 @@ impl Chat {
             } else {
                 self.dismiss_popup(w, cx);
             }
+            return;
+        }
+        if self.panel == Some(Panel::Pair) {
+            self.show_sessions(w, cx);
             return;
         }
         if self.panel == Some(Panel::Forget) {

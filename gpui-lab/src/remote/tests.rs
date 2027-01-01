@@ -462,6 +462,38 @@ fn desktop_interop() {
         .parse()
         .unwrap();
     let client = Arc::new(Link::connect(&ticket.identity, Some(&ticket.code), port).unwrap());
+    // Pair the second PC, relaunch from the protected record, forget just
+    // that PC and reconnect to the first without a new invitation.
+    let client = if let Some(path) = std::env::var_os("PROTEUS_TEST_SECOND_FILE") {
+        use crate::remote::peers::Store;
+        let path = std::path::PathBuf::from(path);
+        let second = Ticket::parse(&Zeroizing::new(std::fs::read_to_string(&path).unwrap())).unwrap();
+        let other_port = std::fs::read_to_string(path.with_extension("addr")).unwrap().trim()
+            .strip_prefix("127.0.0.1:").unwrap().parse::<u16>().unwrap();
+        let mut store = Store::decode(&ticket.identity.encode()).unwrap();
+        let a = ticket.identity.peer_id();
+        let b = second.identity.peer_id();
+        assert_ne!(a, b);
+        assert!(matches!(client.query("", &Query::List), Ok(Reply::Chats { .. })));
+        drop(client);
+        let other = Link::connect(&second.identity, Some(&second.code), other_port).unwrap();
+        store.add(second.identity).unwrap();
+        assert!(matches!(other.query("", &Query::List), Ok(Reply::Chats { .. })));
+        drop(other);
+        let saved = store.encode();
+        for (peer, target) in [(a, port), (b, other_port)] {
+            let mut copy = Store::decode(&saved).unwrap();
+            copy.select(peer).unwrap();
+            let id = Store::decode(&copy.encode()).unwrap().take().unwrap();
+            let client = Link::connect(&id, None, target).unwrap();
+            assert!(matches!(client.query("", &Query::List), Ok(Reply::Chats { .. })));
+            if peer == b { client.query("", &Query::Do(Action::Forget)).unwrap(); }
+        }
+        store.remove(b).unwrap();
+        let remaining = Store::decode(&store.encode()).unwrap().take().unwrap();
+        assert_eq!(remaining.peer_id(), a);
+        Arc::new(Link::connect(&remaining, None, port).unwrap())
+    } else { client };
     let Reply::Chats { chats, folders, summaries } = client.query("", &Query::List).unwrap() else {
         panic!()
     };

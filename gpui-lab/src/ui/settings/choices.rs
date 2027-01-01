@@ -3,6 +3,7 @@
 use crate::appearance::{Appearance, Motion};
 use crate::indicators::{Ring, Usage};
 use crate::layout::Widget;
+use crate::palette;
 
 pub(crate) trait Choice {
     fn title(&self) -> &'static str;
@@ -35,6 +36,55 @@ impl<T: Copy + Eq> Choice for Field<T> {
     }
 }
 
+// None means follow Android, not the palette that happened to be active
+// when the user selected the system setting.
+pub(crate) const THEME: &dyn Choice = &Field {
+    title: "Тема",
+    options: &[(None, "Как в системе"), (Some(true), "Тёмная"), (Some(false), "Светлая")],
+    read: |a| (!a.system_theme).then(|| palette::find(&a.theme).dark),
+    write: |a, dark| {
+        a.system_theme = dark.is_none();
+        if let Some(dark) = dark {
+            a.resolve_theme(dark);
+        }
+    },
+};
+
+struct PaletteChoice {
+    dark: bool,
+}
+
+impl PaletteChoice {
+    // The snapshot already has Desktop's ordering and translated captions.
+    fn options(&self) -> impl Iterator<Item = &'static palette::Palette> {
+        palette::THEMES.iter().filter(|p| p.dark == self.dark)
+    }
+}
+
+impl Choice for PaletteChoice {
+    fn title(&self) -> &'static str {
+        if self.dark { "Тёмная палитра" } else { "Светлая палитра" }
+    }
+    fn len(&self) -> usize { self.options().count() }
+    fn label(&self, index: usize) -> &'static str { self.options().nth(index).unwrap().label }
+    fn current(&self, look: &Appearance) -> usize {
+        let name = if self.dark { &look.dark_palette } else { &look.light_palette };
+        self.options().position(|p| p.name == name).unwrap_or(0)
+    }
+    fn set(&self, look: &mut Appearance, index: usize) -> bool {
+        let Some(palette) = self.options().nth(index) else { return false };
+        if index == self.current(look) { return false; }
+        look.prefer_palette(palette.name);
+        if palette::find(&look.theme).dark == self.dark {
+            look.resolve_theme(self.dark);
+        }
+        true
+    }
+}
+
+pub(crate) const DARK: &dyn Choice = &PaletteChoice { dark: true };
+pub(crate) const LIGHT: &dyn Choice = &PaletteChoice { dark: false };
+
 // Keep an old slider value (e.g. 115%) until the user chooses a Desktop step.
 pub(crate) const SCALE: &dyn Choice = &Field {
     title: "Масштаб интерфейса",
@@ -61,6 +111,28 @@ pub(crate) const MOTION: &dyn Choice = &Field {
     read: |a| a.motion,
     write: |a, v| a.motion = v,
 };
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LabelTruncation {
+    #[default]
+    Fade,
+    Ellipsis,
+}
+
+pub(crate) const TRUNCATION: &dyn Choice = &Field {
+    title: "Длинные подписи",
+    options: &[
+        (LabelTruncation::Fade, "Плавное затемнение"),
+        (LabelTruncation::Ellipsis, "Многоточие"),
+    ],
+    read: |a| a.label_truncation,
+    write: |a, value| a.label_truncation = value,
+};
+
+// In appearance-page order. A trigger and its retained exit use the same
+// field identity even when two controls have identical captions.
+pub(crate) const APPEARANCE: &[&dyn Choice] = &[THEME, DARK, LIGHT, SCALE, MOTION, TRUNCATION];
+
 const EMPTY: &[(bool, &str)] = &[(true, "Скрывать"), (false, "Показывать")];
 const RING: &[(Ring, &str)] = &[
     (Ring::RingNumber, "Кольцо с числом"),
@@ -158,4 +230,49 @@ fn scale_steps_keep_the_saved_value_distinct_from_widget_size() {
         assert_eq!(look.ui_percent, percent);
         assert_eq!(look.scale, 1.25);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inline_palettes_round_trip_by_name_without_changing_mode() {
+    let mut look = Appearance::default();
+    assert_eq!(THEME.current(&look), 1);
+    for (dark, field) in [(false, LIGHT), (true, DARK)] {
+        assert_eq!(THEME.current(&look), if dark { 2 } else { 1 });
+        let active = look.theme.clone();
+        for (i, palette) in palette::THEMES.iter().filter(|p| p.dark == dark).enumerate() {
+            assert_eq!(field.label(i), palette.label);
+            field.set(&mut look, i);
+            assert_eq!(field.current(&look), i);
+            assert_eq!(look.theme, active);
+            assert!(!field.set(&mut look, i));
+        }
+        assert!(!field.set(&mut look, field.len()));
+        assert!(THEME.set(&mut look, if dark { 1 } else { 2 }));
+        let last = field.len() - 1;
+        assert_eq!(palette::find(&look.theme).label, field.label(last));
+        look = Appearance::load(&serde_json::to_string(&look).unwrap());
+        assert_eq!(field.current(&look), last);
+        assert!(field.set(&mut look, 0));
+        assert_eq!(palette::find(&look.theme).label, field.label(0));
+    }
+    assert!(THEME.set(&mut look, 0));
+    look.resolve_theme(false);
+    assert!(DARK.set(&mut look, 1));
+    assert_eq!(THEME.current(&look), 0);
+    assert!(!palette::find(&look.theme).dark);
+    look.resolve_theme(true);
+    assert_eq!(palette::find(&look.theme).label, DARK.label(1));
+}
+
+#[cfg(test)]
+#[test]
+fn long_labels_default_to_fade_and_keep_the_desktop_choice() {
+    let mut look = Appearance::load("{}");
+    assert_eq!(TRUNCATION.current(&look), 0);
+    assert!(TRUNCATION.set(&mut look, 1));
+    let mut saved = Appearance::load(&serde_json::to_string(&look).unwrap());
+    assert_eq!(TRUNCATION.current(&saved), 1);
+    assert!(TRUNCATION.set(&mut saved, 0));
+    assert_eq!(saved.label_truncation, LabelTruncation::Fade);
 }

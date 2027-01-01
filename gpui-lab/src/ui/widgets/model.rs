@@ -184,7 +184,7 @@ impl Chat {
                 entry.px_0().max_w_full().flex_shrink(1.)
                     .child(row().min_w_0().h(px(metrics::FACE_HEIGHT))
                         .px(px(metrics::FACE_PAD_X)).gap(px(metrics::CARET_GAP))
-                        .child(Faded(title))
+                        .child(faded(title))
                         .child(icon("chevron-right", 14., theme().quiet)))
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.owns_widget(event, Panel::Models) && chat.model_menu().model.is_some() {
@@ -215,7 +215,7 @@ impl Chat {
             if let [only] = field.options.as_slice() {
                 let name = format!("Effort · {}", only.name);
                 let (button, label) = self.labeled_line("only-effort", &name);
-                return body.child(button.text_sm().child(div().truncate().child(label))
+                return body.child(button.text_sm().child(div().min_w_0().child(faded(label)))
                     .when(selected.is_some(), |d| d.opacity(0.5))
                     .when(selected.is_none(), |d| d.on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.owns_widget(event, Panel::Models) {
@@ -226,7 +226,8 @@ impl Chat {
             let label = selected.and_then(|n| field.options.get(n))
                 .map_or("Effort не выбран", |v| v.name.as_str());
             body = body.child(picker::steps(
-                Faded(SharedString::from(label)),
+                div().id("effort-caption").min_w_0().aria_label(SharedString::from(label))
+                    .child(faded(SharedString::from(label))),
                 row().w_full().child(self.track(Control::Effort, selected, field.options.len(), cx)),
             ).flex_none());
             let count = field.options.len();
@@ -273,7 +274,7 @@ impl Chat {
             .child(if editing {
                 div().flex_1().min_w_0().child(self.field(w, cx))
             } else {
-                div().flex_1().min_w_0().px_2().truncate().text_sm().text_color(rgb(theme().quiet)).child(hint)
+                div().flex_1().min_w_0().px_2().text_sm().text_color(rgb(theme().quiet)).child(faded(hint))
             })
             .when(editing && !self.search.text.is_empty(), |d| d.child(
                 self.sheet_control(button("clear-model-search", "Очистить поиск"))
@@ -431,23 +432,18 @@ impl Chat {
                 match rows.get(index) {
                     Line::Heading(i) => {
                         let label = SharedString::from(field.options[i].group.as_deref().unwrap_or_default());
-                        picker::heading(index, height, label.clone(), Faded(label),
+                        picker::heading(index, height, label.clone(), faded(label),
                             rgb(theme().quiet).into(), rgb(theme().edge).into()).into_any_element()
                     }
                     Line::Choice(i) => {
                         let option = &field.options[i];
                         let label = SharedString::from(option.name.as_str());
                         let selected = option.value == chat.thread.selected(field);
-                        let fill = if selected {
-                            Some(picker::marked_background(chat.control_radius(), rgb(theme().marked).into()))
-                        } else if cursor == Some(index) {
-                            Some(picker::cursor_background(chat.control_radius(), rgb(theme().hover).into()))
-                        } else { None };
-                        picker::choice(index, height, label.clone(), selected, fill,
-                            Faded(label),
+                        let fill = chat.picker_background(selected, cursor == Some(index));
+                        picker::choice(index, height, label.clone(), selected, Some(fill),
+                            faded(label),
                             selected.then(|| icon("check", metrics::CHECK, theme().link)))
-                            .rounded(chat.control_radius())
-                            .active(|d| d.bg(rgb(theme().ink).opacity(0.08)))
+                            .aria_description(option.value.clone())
                             .on_click(cx.listener(move |chat, _, w, cx| {
                                 if chat.owns_widget(event, Panel::ModelList) {
                                     chat.choose_option(event.view, "model", i, w, cx);

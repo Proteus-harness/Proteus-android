@@ -104,6 +104,7 @@ appearance_fields! {
     show_cache: bool,
     order: [TurnField; 6],
     widgets: Layout,
+    label_truncation: choices::LabelTruncation,
     indicators: crate::indicators::Preferences,
     motion: Motion,
 }
@@ -132,6 +133,7 @@ impl Default for Appearance {
             order: TurnField::DEFAULT,
             widgets: Layout::default(),
             indicators: Default::default(),
+            label_truncation: Default::default(),
             motion: Motion::Full,
         }
     }
@@ -219,6 +221,9 @@ impl Appearance {
             // Ignore just the unsupported presentation field, not the
             // user's entire appearance. Legacy animation migration below
             // can still supply the mode if the stored name is unknown.
+            if o.get("label_truncation").is_some_and(|v| choices::LabelTruncation::deserialize(v).is_err()) {
+                o.remove("label_truncation");
+            }
             if o.get("motion").is_some_and(|v| Motion::deserialize(v).is_err()) {
                 o.remove("motion");
             }

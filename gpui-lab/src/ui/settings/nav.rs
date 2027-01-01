@@ -56,7 +56,6 @@ pub(crate) enum Page {
     #[default]
     Index,
     Tab(Tab),
-    Theme,
     // Retain the last selector for its inert closing frame. Back dismisses
     // the menu first; changing selector doesn't start a new detail visit.
     Widget(Widget, Option<usize>),
@@ -67,7 +66,6 @@ impl Page {
         match self {
             Self::Index => None,
             Self::Tab(tab) => Some(tab),
-            Self::Theme => Some(Tab::Appearance),
             Self::Widget(..) => Some(Tab::Widgets),
         }
     }
@@ -76,7 +74,7 @@ impl Page {
         match self {
             Self::Index => None,
             Self::Tab(_) => Some(Self::Index),
-            Self::Theme | Self::Widget(..) => self.tab().map(Self::Tab),
+            Self::Widget(..) => self.tab().map(Self::Tab),
         }
     }
 
@@ -160,7 +158,7 @@ impl<S: Default> Navigation<S> {
         if self.page == page || !page.available(paired) {
             return false;
         }
-        if let Page::Theme | Page::Widget(..) = page {
+        if let Page::Widget(..) = page {
             self.detail = S::default();
         }
         if page.tab() != Some(Tab::Providers) {
@@ -182,7 +180,7 @@ impl<S: Default> Navigation<S> {
         match self.page {
             Page::Index => &self.index,
             Page::Tab(tab) => &self.tabs[tab as usize],
-            Page::Theme | Page::Widget(..) => &self.detail,
+            Page::Widget(..) => &self.detail,
         }
     }
 }
@@ -248,7 +246,7 @@ mod tests {
         nav.scroll().set(20);
         for (tab, detail) in [
             (Tab::Widgets, Page::Widget(Widget::Context, Some(1))),
-            (Tab::Appearance, Page::Theme),
+            (Tab::Widgets, Page::Widget(Widget::Usage, None)),
         ] {
             assert!(nav.select(Page::Tab(tab), false));
             nav.scroll().set(40);
@@ -361,7 +359,6 @@ mod tests {
                 Control::Effort => assert!(owners.is_empty()),
             }
             assert!(!Page::Index.owns_slider(key));
-            assert!(!Page::Theme.owns_slider(key));
             assert!(!Page::Widget(Widget::Quota, None).owns_slider(key));
         }
     }

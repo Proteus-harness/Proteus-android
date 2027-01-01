@@ -13,7 +13,7 @@ impl Chat {
     }
 
     fn can_select_session(&self) -> bool {
-        self.panel == Some(Panel::Sessions) && self.can_browse()
+        self.panel == Some(Panel::Sessions) && self.can_browse() && (self.demo || self.link.is_some())
             && !self.rail.dragging() && self.session_activity().selectable
     }
 
@@ -145,7 +145,7 @@ impl Chat {
                     .px_2()
                     .text_color(rgb(ink))
                     .child(icon(if open { "folder-open" } else { "folder" }, 14., ink))
-                    .child(div().flex_1().min_w_0().truncate().child(transcript::activity_title(name, busy)))
+                    .child(div().flex_1().min_w_0().child(transcript::activity_title(name, busy)))
                     .when(!open, |d| d.child(small().flex_none().child(count.to_string()))),
             )
             .on_click(cx.listener(move |chat, _, _, cx| {
@@ -181,10 +181,10 @@ impl Chat {
             .child(self.session_face().px_2().text_color(rgb(theme().quiet))
                 .when(project.is_some(), |r| r.pl_7())
                 .when(project.is_none(), |r| r.child(icon("archive", 14., theme().quiet))
-                    .child(div().flex_1().truncate().child("Архив"))
+                    .child(div().flex_1().child(faded("Архив")))
                     .child(small().flex_none().child(count.to_string()))
                     .child(motion::chevron("archive-arrow", open, 13., cx)))
-                .when(project.is_some(), |r| r.child(small().truncate().child(title))))
+                .when(project.is_some(), |r| r.child(small().min_w_0().child(faded(title)))))
             .on_click(cx.listener(move |chat, _, _, cx| {
                 if chat.visit == visit && chat.panel == Some(Panel::Sessions)
                     && chat.dragging.is_none() && chat.session_search.get_mut().current(&layout) {
@@ -210,7 +210,7 @@ impl Chat {
             .pl_7()
             .pr_2()
             .when(selected, |s| s.bg(rgb(theme().selected)))
-            .child(div().flex_1().min_w_0().truncate().child(
+            .child(div().flex_1().min_w_0().child(
                 transcript::activity_title(title.clone(), card.running),
             ))
             .when(!draft && card.pending == 0 && !narrow, |s| {

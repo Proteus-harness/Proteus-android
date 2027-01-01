@@ -151,9 +151,9 @@ impl Chat {
                         col()
                             .min_w_0()
                             .flex_1()
-                            .child(div().truncate().child(name))
+                            .child(div().min_w_0().child(faded(name)))
                             .when_some(f.subtitle.as_deref(), |d, s| {
-                                d.child(small().truncate().child(SharedString::from(s)))
+                                d.child(small().min_w_0().child(faded(SharedString::from(s))))
                             }),
                     )
                     .child(icon("chevron-right", 15., theme().dim))
@@ -531,8 +531,26 @@ impl Chat {
                 .child(self.line("paste", "Вставить")
                     .child(icon("clipboard-paste", 17., theme().ink)).child("Вставить из буфера")
                     .on_click(cx.listener(move |chat, _, w, cx| chat.paste_from_clipboard(visit, w, cx))))),
-            Panel::Forget => ("Отвязать устройство?", col().gap_3()
-                .child("Черновики и ключ этого устройства будут удалены с телефона. Переписка останется на компьютере.")
+            Panel::Pair => ("Подключить второй ПК", col().gap_2()
+                .child(small().child("На другом ПК откройте «Настройки → Телефон и ПК» и создайте приглашение. Первая привязка сохранится."))
+                .child(self.primary("paste-link", "Вставить код")
+                    .on_click(cx.listener(move |chat,_,w,cx| {
+                        if chat.visit == visit && chat.panel == Some(Panel::Pair) {
+                            let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+                            chat.pair(zeroize::Zeroizing::new(text),w,cx);
+                        }
+                    })))
+                .child(self.action("qr", "QR из файла").on_click(cx.listener(move |chat,_,w,cx| {
+                    if chat.visit == visit && chat.panel == Some(Panel::Pair) { chat.pick(52,w,cx); }
+                })))
+                .child(self.action("scan", "Сканировать QR").on_click(cx.listener(move |chat,_,w,cx| {
+                    if chat.visit == visit && chat.panel == Some(Panel::Pair) { chat.pick(53,w,cx); }
+                })))),
+            Panel::Forget => ("Отвязать компьютер?", col().gap_3()
+                .when_else(self.peers.hosts.active().is_some(), |d| d
+                    .child(self.peers.hosts.label(self.peers.hosts.current))
+                    .child("С телефона будут удалены черновики и ключ только этого ПК. Переписка останется на компьютере."),
+                    |d| d.child("Не удалось прочитать привязки. С телефона будут удалены все сохранённые подключения. На ПК их понадобится отозвать отдельно."))
                 .when(self.link.is_some(), |d| d.child(
                     self.primary("revoke", "Отозвать доступ и отвязать")
                         .min_h(px(CONFIRM_TARGET))
