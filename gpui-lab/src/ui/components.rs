@@ -65,6 +65,16 @@ impl Chat {
         px(self.radii().control())
     }
 
+    pub(super) fn menu_mark(&self) -> shared::ChoiceMark {
+        let theme = theme();
+        shared::ChoiceMark::new(
+            self.control_radius(),
+            rgb(theme.popover).into(),
+            rgb(theme.marked).into(),
+            icon("check", metrics::CHECK, theme.ink),
+        )
+    }
+
     pub(super) fn button(&self, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
         button(id, label).rounded(self.control_radius()).min_h(px(44.)).min_w(px(44.))
     }

@@ -59,12 +59,7 @@ impl Chat {
             |d| d.whitespace_normal().child(label.clone()),
             |d| d.child(faded(label.clone())),
         );
-        let content = shared::menu_option(
-            caption,
-            checked.then(|| icon("check", metrics::CHECK, theme().ink)),
-            self.control_radius(),
-            rgb(theme().menu_selected).into(),
-        );
+        let content = shared::menu_option(caption, checked.then(|| self.menu_mark()));
         self.settings_option(id, content)
             .role(Role::MenuItemRadio)
             .aria_label(label)
@@ -203,7 +198,6 @@ impl Chat {
                 let item = if let Some(height) = height {
                     let highlighted =
                         cursor == Some(row) && self.show_search && self.focus.is_focused(w);
-                    let fill = self.picker_background(checked, highlighted);
                     let caption = div().min_w_0().when_else(
                         wrapped,
                         |d| d.whitespace_normal().child(label),
@@ -213,10 +207,9 @@ impl Chat {
                         i,
                         height,
                         label.into(),
-                        checked,
-                        Some(fill),
                         caption,
-                        checked.then(|| icon("check", metrics::CHECK, theme().ink)),
+                        checked.then(|| self.menu_mark()),
+                        || self.picker_cursor(highlighted),
                     )
                     .flex_none()
                     .when(wrapped, |d| d.h_auto().min_h(height).py_1())

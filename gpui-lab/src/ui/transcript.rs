@@ -14,6 +14,10 @@ use std::cell::OnceCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 use wire::{Message, Role};
+fn turn_caption(text: String) -> Div {
+    shared::turn_caption().line_height(px(18.)).text_color(rgb(theme().dim)).child(faded(text))
+}
+
 fn key(id: &str, block: usize) -> usize {
     let mut h = DefaultHasher::new();
     (id, block).hash(&mut h);
@@ -1350,44 +1354,49 @@ impl Chat {
             };
             if copyable || !caption.is_empty() {
                 body = body.child(
-                    self.turn_line()
+                    shared::turn_line()
                         .mt_1()
                         .when(copyable, |d| d.child(
-                            self.turn_copy_button(("copy", k), "Скопировать текст ответа")
-                                .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                                    icon("check", 16., theme().success)
-                                } else {
-                                    icon("copy", 16., theme().dim)
-                                })
-                                .on_click(cx.listener(move |chat, _, w, cx| {
+                            self.clipboard_cell(("copy", k), "Скопировать текст ответа", k,
+                                move |chat, _, w, cx| {
                                     chat.copy_visible_answer(visit, end, &id, w, cx);
-                                })),
+                                }, cx),
                         ))
-                        .child(small().text_xs().px_1().min_w_0().child(faded(if self.copied == Some((k, true)) {
-                            "Скопирована часть ответа".to_owned()
-                        } else {
-                            caption
-                        }))),
+                        .when(!caption.is_empty() || self.copied == Some((k, true)), |d| {
+                            d.child(turn_caption(if self.copied == Some((k, true)) {
+                                "Скопирована часть ответа".to_owned()
+                            } else {
+                                caption
+                            }))
+                        }),
                 );
             }
         }
         body.into_any_element()
     }
-    fn turn_line(&self) -> Div {
-        shared::turn_line().when(self.look.large_rows, |d| d.h(px(self.look.rows().picker)))
-    }
-
-    // A 20px icon cell with a wider clipboard hit target. Do not collapse
-    // neighbouring queue actions or the controls inside code blocks.
-    fn turn_copy_button(&self, id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
-        self.copy_button(id, label).when(!self.look.large_rows, |d| d.mx(px(-11.)))
-    }
-
-    // Keep the clipboard hitbox wide without forcing the whole footer
-    // to the height of a toolbar button.
-    fn copy_button(&self, id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
-        button(id, label).min_h(px(self.look.rows().picker))
-            .rounded(self.control_radius())
+    // The touch target extends beyond the XSmall face; it must not push the
+    // caption, baseline or code header away when Large rows is enabled.
+    fn clipboard_cell(&self, id: impl Into<ElementId>, label: &'static str, key: usize,
+        copy: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        use crate::control_metrics::{COPY_CELL, COPY_ICON};
+        let hit = px(self.look.rows().picker);
+        let glyph = if self.copied.is_some_and(|(id, _)| id == key) {
+            icon("check", COPY_ICON, theme().success)
+        } else {
+            icon("copy", COPY_ICON, theme().dim)
+        };
+        shared::copy_cell(
+            row().id(id).role(gpui::Role::Button).aria_label(label)
+                .group("copy-target").flex_none().justify_center()
+                .w(hit.max(px(42.))).h(hit)
+                .child(row().id("copy-face").size(px(COPY_CELL)).justify_center()
+                    .rounded(self.control_radius())
+                    .group_active("copy-target", |s| s.bg(rgb(theme().ink).opacity(0.09)))
+                    .child(glyph))
+                .on_click(cx.listener(copy)),
+        )
     }
 
     fn queue_footer(&self, index: usize, k: usize, label: &'static str, cx: &Context<Self>) -> Div {
@@ -1397,7 +1406,8 @@ impl Chat {
         let visit = self.visit;
         let enabled = !self.pending && !self.picking && self.ready && self.link.is_some();
         let action = |key: &'static str, name: &'static str, glyph: &'static str, op: QueueOp, available: bool| {
-            self.copy_button((key, k), name).min_w(px(self.look.rows().picker))
+            button((key, k), name).rounded(self.control_radius())
+                .min_h(px(self.look.rows().picker)).min_w(px(self.look.rows().picker))
                 .child(icon(glyph, 15., theme().dim))
                 .when(!enabled || !available, |b| b.opacity(0.42))
                 .when(enabled && available, |b| b.on_click(cx.listener(move |chat, _, w, cx| {
@@ -1429,27 +1439,22 @@ impl Chat {
             return None;
         }
         let visit = self.visit;
-        Some(self.turn_line().w_full().min_w_0().justify_end()
+        Some(shared::turn_line().w_full().min_w_0().justify_end()
             .when(copyable, |footer| {
                 let id = m.id.clone();
                 footer.child(
-                    self.turn_copy_button(("copy-user", k), "Копировать сообщение")
-                        .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                            icon("check", 16., theme().success)
-                        } else {
-                            icon("copy", 16., theme().dim)
-                        })
-                        .on_click(cx.listener(move |chat, _, _, cx| {
+                    self.clipboard_cell(("copy-user", k), "Копировать сообщение", k,
+                        move |chat, _, _, cx| {
                             if chat.visit == visit && chat.panel.is_none()
                                 && let Some((text, partial)) = user_copy(&chat.thread, index, &id)
                             {
                                 chat.copy(text, k, partial, cx);
                             }
-                        })),
+                        }, cx),
                 )
             })
             .when(!caption.is_empty(), |footer| {
-                footer.child(small().text_xs().px_1().min_w_0().child(faded(caption)))
+                footer.child(turn_caption(caption))
             }))
     }
 
@@ -1830,17 +1835,12 @@ impl Chat {
                             })),
                     )
                     .child(
-                        self.copy_button(("copy-block", k), "Скопировать весь полученный блок")
-                            .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                                icon("check", 16., theme().success)
-                            } else {
-                                icon("copy", 15., theme().dim)
-                            })
-                            .on_click(cx.listener(move |chat, _, _, cx| {
+                        self.clipboard_cell(("copy-block", k), "Скопировать весь полученный блок", k,
+                            move |chat, _, _, cx| {
                                 if chat.visit == visit {
                                     chat.copy(clipboard.as_ref().to_owned(), k, false, cx);
                                 }
-                            })),
+                            }, cx),
                     ),
             )
     }
@@ -1998,17 +1998,14 @@ impl Chat {
             let suffix = place.copy_suffix(&m.text);
             card = card.child(shared::code_header()
                 .child(small().text_xs().flex_1().min_w_0().child(faded(language.to_owned())))
-                .child(self.copy_button(("copy-block", k), "Скопировать блок")
-                    .child(if self.copied.is_some_and(|(id, _)| id == k) {
-                        icon("check", 16., theme().success)
-                    } else { icon("copy", 15., theme().dim) })
-                    .on_click(cx.listener(move |chat, _, _, cx| {
+                .child(self.clipboard_cell(("copy-block", k), "Скопировать блок", k,
+                    move |chat, _, _, cx| {
                         if chat.visit == visit {
                             let mut text = clipboard.as_str().to_owned();
                             text.push_str(suffix);
                             chat.copy(text, k, false, cx);
                         }
-                    }))));
+                    }, cx)));
         } else { card = card.pt(px(6.)); }
         let mut body = shared::code_body().text_size(px(size)).line_height(px(size * 1.5))
             .when_some(self.mono.clone(), |d, f| d.font_family(f));
