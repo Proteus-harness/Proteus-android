@@ -679,6 +679,11 @@ impl Chat {
         let busy = self.thread.busy();
         let ready = self.can_send();
         let bar = self.bar_metrics();
+        let safe = safe_area(w);
+        let bottom = safe.bottom.max(px(gpui_mobile::keyboard_height() / w.scale_factor()));
+        let room = w.viewport_size().height - safe.top - bottom;
+        let width = w.viewport_size().width - safe.left - safe.right;
+        let short = room < px(230.);
         let question = self.thread.tail.requests.first();
         let action = if let Some(question) = question {
             let caption = match question {
@@ -703,7 +708,9 @@ impl Chat {
         let blocked = self.model_blocked();
         let has_dock = blocked || self.dragging.is_some() || action.is_some()
             || dock_start.is_some() || dock_end.is_some();
+        let flat = short && !blocked && action.is_none();
         let dock = shared::activity_strip()
+            .when(flat, |d| d.flex_nowrap().gap_0().p_0())
             .relative()
             .children(dock_start)
             .children(dock_end.map(|d| d.ml_auto()))
@@ -773,13 +780,14 @@ impl Chat {
                         .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx))),
                 ))
             });
-        let controls = shared::input_controls(
-            Some(attach),
-            self.badge_strip(Lane::Controls, false, turn, cx).map(IntoElement::into_any_element),
-            self.badge_strip(Lane::Controls, true, turn, cx).map(IntoElement::into_any_element),
-            actions,
-        ).mb(-reach);
+        let start = self.badge_strip(Lane::Controls, false, turn, cx);
+        let end = self.badge_strip(Lane::Controls, true, turn, cx);
+        // Landscape at 200% (or above a tall IME) can leave less than
+        // 100px below the header. Keep the same two actions, handlers and
+        // hit areas; reclaim the second editor row when it is unoccupied.
+        let inline = short && width >= px(212.) && start.is_none() && end.is_none();
         let input = shared::input_body()
+            .when(inline, |d| d.py(px(2.)))
             .when(self.submissions.has_retained(), |el| {
                 el.child(col().id("unsent").max_h(px(96.)).overflow_y_scroll().gap_1()
                     .children(self.submissions.drafts().map(|(id, caption)| {
@@ -821,25 +829,35 @@ impl Chat {
                     })))
             })
             .map(|body| {
-                if self.demo || self.panel == Some(Panel::Request) || self.show_search {
+                let editor = if self.demo || self.panel == Some(Panel::Request) || self.show_search {
                     // Another field owns the keyboard. Keep the same line breaks,
                     // placeholder and scroll offset behind it, but no input handler.
                     let text = if self.demo { "" } else { self.editor.text.as_str() };
-                    body.child(
-                        chat_field(div(), self.chat_size())
-                            .when(text.is_empty(), |d| {
-                                d.text_color(Hsla::from(rgb(theme().quiet)).opacity(0.65))
-                            })
-                            .child(div().id("passive-draft")
-                                .track_scroll(&self.field_scroll[InputTarget::Chat as usize])
-                                .overflow_y_scroll().max_h(px(self.chat_draft_height(w)))
-                                .child(StyledText::new(draft_display(text, CHAT_HINT)))),
-                    )
+                    chat_field(div(), self.chat_size())
+                        .when(text.is_empty(), |d| {
+                            d.text_color(Hsla::from(rgb(theme().quiet)).opacity(0.65))
+                        })
+                        .child(div().id("passive-draft")
+                            .track_scroll(&self.field_scroll[InputTarget::Chat as usize])
+                            .overflow_y_scroll().max_h(px(self.chat_draft_height(w)))
+                            .child(StyledText::new(draft_display(text, CHAT_HINT))))
+                        .into_any_element()
                 } else {
-                    body.child(self.field(w, cx))
+                    self.field(w, cx)
+                };
+                if inline {
+                    body.child(row().w_full().min_w_0()
+                        .child(attach)
+                        .child(col().flex_1().min_w_0().child(editor))
+                        .child(actions))
+                } else {
+                    let controls = shared::input_controls(
+                        Some(attach), start.map(IntoElement::into_any_element),
+                        end.map(IntoElement::into_any_element), actions,
+                    ).mb(-reach);
+                    body.child(editor).child(controls)
                 }
-            })
-            .child(controls);
+            });
         let bg: Hsla = rgb(theme().bg).into();
         let field: Hsla = rgb(theme().field).into();
         let column = col()
@@ -848,10 +866,26 @@ impl Chat {
             .text_size(px(self.chat_size()))
             .line_height(px(self.chat_size() * 1.5))
             .when(has_dock, |el| {
-                el.child(shared::dock(shared::dock_color(bg, field), self.corners()).child(dock))
+                el.child(shared::dock(shared::dock_color(bg, field), self.corners())
+                    .when(flat, |d| d.mx_0().rounded_t(self.control_radius()))
+                    .child(dock))
             })
             .child(shared::writing_surface(field, self.corners()).child(input));
-        shared::composer_frame(w).flex_none().child(column)
+        let frame = shared::composer_frame(w).flex_none();
+        if short {
+            // Attachments, recoverable drafts, approvals and user-placed
+            // widgets cannot be discarded to fit. Keep them in a scrollable
+            // stack, initially revealing Send/Stop and the active field.
+            let limit = (room - px(shared::BAR_HEIGHT.max(self.look.rows().picker))).max(px(0.));
+            let old = self.input_stack.bounds();
+            if old.is_empty() || old.size.height > limit || old.size.width > width {
+                self.input_stack.scroll_to_bottom();
+            }
+            frame.pb_0().child(col().id("short-input").w_full().min_h_0().max_h(limit)
+                .overflow_y_scroll().track_scroll(&self.input_stack).child(column.flex_none()))
+        } else {
+            frame.child(column)
+        }
     }
 }
 impl EntityInputHandler for Chat {

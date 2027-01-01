@@ -164,6 +164,7 @@ pub struct Chat {
     copying: Option<(String, u8, std::time::Instant)>,
     tool_pages: HashMap<String, usize>,
     field_scroll: [ScrollHandle; 3],
+    input_stack: ScrollHandle,
     selected: Option<Selection>,
     panel: Option<Panel>,
     panel_layer: Layer<Panel>,
@@ -303,6 +304,7 @@ impl Chat {
             copying: None,
             tool_pages: Default::default(),
             field_scroll: Default::default(),
+            input_stack: ScrollHandle::new(),
             selected: None,
             panel: None,
             panel_layer: Layer::default(),
@@ -569,7 +571,7 @@ impl Chat {
             }));
         header
             .relative()
-            .when(connected || self.demo, |d| d.child(top))
+            .when_else(connected || self.demo, |d| d.child(top), |d| d.pl_4())
             .children(self.badge_strip(Lane::Header, false, turn, cx))
             .child(heading)
             .children(self.badge_strip(Lane::Header, true, turn, cx))
@@ -585,13 +587,20 @@ impl Chat {
             )
             .into_any_element()
     }
-    fn welcome(&self, cx: &Context<Self>) -> AnyElement {
+    // Use the same radii/typography as the other actions, but keep the
+    // entry screen's larger touch targets even with compact lists.
+    fn welcome_button(&self, id: &'static str, main: bool, label: &'static str) -> Stateful<Div> {
+        let button = if main { self.primary(id, label) } else { self.action(id, label) };
+        button.text_sm().min_h(px(44.))
+    }
+
+    fn welcome(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
         let screen = col()
             .flex_1()
             .min_h_0()
             .justify_center()
             .items_center()
-            .px_6();
+            .when_else(width < px(300.), |d| d.px_3(), |d| d.px_6());
         if self.connecting {
             return screen
                 .child(small().child("Подключение к компьютеру…"))
@@ -600,7 +609,7 @@ impl Chat {
         if self.link.is_some() {
             return screen
                 .child(
-                    action("show-list", "Открыть сессии")
+                    self.welcome_button("show-list", false, "Открыть сессии")
                         .bg(rgb(theme().field))
                         .on_click(cx.listener(|chat, _, w, cx| chat.show_sessions(w, cx))),
                 )
@@ -609,21 +618,31 @@ impl Chat {
         if self.paired {
             return screen
                 .child(
-                    primary("retry", "Подключиться снова")
+                    self.welcome_button("retry", true, "Подключиться снова")
                         .on_click(cx.listener(|chat, _, w, cx| chat.connect(None, w, cx))),
                 )
                 .into_any_element();
         }
-        screen.id("connect-scroll").overflow_y_scroll().justify_start().child(col().flex_none().my_auto().py_3().w_full().max_w(px(430.)).gap_3()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Подключить компьютер"))
-            .child(div().text_color(rgb(theme().quiet)).child("В Proteus Desktop включите доступ в «Настройки → Телефон»."))
-            .child(primary("paste-link","Вставить код").on_click(cx.listener(|chat,_,w,cx|{
-                let text=cx.read_from_clipboard().and_then(|item|item.text()).unwrap_or_default();chat.pair(zeroize::Zeroizing::new(text),w,cx);
-            })))
-            .child(action("qr","QR из файла").bg(rgb(theme().field)).on_click(cx.listener(|chat,_,w,cx|chat.pick(52,w,cx))))
-            .child(action("scan","Сканировать QR").bg(rgb(theme().field)).on_click(cx.listener(|chat,_,w,cx|chat.pick(53,w,cx))))
-            .child(action("example","Пример чата").text_color(rgb(theme().quiet)).on_click(cx.listener(|chat,_,w,cx|chat.preview(w,cx))))).into_any_element()
+        screen.id("connect-scroll").overflow_y_scroll().justify_start()
+            .child(col().flex_none().my_auto().py_3().w_full().max_w(px(430.)).gap_3()
+                .child(div().when_else(width < px(240.), |d| d.text_lg(), |d| d.text_xl())
+                    .font_weight(FontWeight::SEMIBOLD).child("Подключить компьютер"))
+                .child(div().text_color(rgb(theme().quiet))
+                    .child("В Proteus Desktop включите доступ в «Настройки → Телефон»."))
+                .child(self.welcome_button("paste-link", true, "Вставить код")
+                    .on_click(cx.listener(|chat, _, w, cx| {
+                        let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+                        chat.pair(zeroize::Zeroizing::new(text), w, cx);
+                    })))
+                .child(self.welcome_button("qr", false, "QR из файла").bg(rgb(theme().field))
+                    .on_click(cx.listener(|chat, _, w, cx| chat.pick(52, w, cx))))
+                .child(self.welcome_button("scan", false, "Сканировать QR").bg(rgb(theme().field))
+                    .on_click(cx.listener(|chat, _, w, cx| chat.pick(53, w, cx))))
+                .child(self.welcome_button("example", false, "Пример чата").text_color(rgb(theme().quiet))
+                    .on_click(cx.listener(|chat, _, w, cx| chat.preview(w, cx)))))
+            .into_any_element()
     }
+
     fn preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.picking || self.connecting {
             return;
@@ -718,6 +737,7 @@ impl Render for Chat {
             .map(|drag| self.widget_overlay(drag, w, turn));
         self.geometry.clear();
         let can_dismiss = self.document.is_some() || self.dragging.is_some()
+            || self.rail.owns_back()
             || focused
             || self.panel.is_some()
             || self.selected.is_some()
@@ -786,7 +806,7 @@ impl Render for Chat {
                                             d.child(shared::chat_status(w).child(self.delivery_status(cx)))
                                         })
                                         .when(chat, |d| d.child(self.composer(w, turn, cx)))
-                                        .when(!chat, |d| d.child(self.welcome(cx))
+                                        .when(!chat, |d| d.child(self.welcome(w.viewport_size().width - safe.left - safe.right, cx))
                                             .when(self.panel.is_none(), |d| d.children(self.receipt(cx))))
                                 }),
                         )
@@ -822,6 +842,14 @@ impl Render for Chat {
 }
 impl Chat {
     fn system_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // Only system Back competes with a swipe. Explicit buttons (including
+        // Connect PC in the demo) still call back() directly.
+        if self.rail.owns_back() {
+            self.rail.cancel();
+            self.rail_momentum.set(true);
+            cx.notify();
+            return;
+        }
         // If Android delivered Back to GPUI while the IME is still visible,
         // hide only the keyboard. A later Back can close the sheet or search.
         if self.panel.is_some() && composer_overlay(self.panel) && !self.show_search {

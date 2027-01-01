@@ -171,6 +171,7 @@ impl Chat {
     fn rail_title(&self, w: &Window, cx: &Context<Self>) -> Div {
         let visit = self.visit;
         let head = row().flex_none().gap_2().min_w_0().h(px(44.));
+        let busy = self.session_activity().busy;
         if self.panel == Some(Panel::Sessions) && self.show_search {
             return head
                 .child(
@@ -181,6 +182,7 @@ impl Chat {
                         .bg(rgb(theme().input))
                         .child(self.field(w, cx)),
                 )
+                .when(busy, |d| d.child(motion::spinner(16., theme().dim)))
                 .child(
                     self.rail_button("end-search", "Закрыть поиск", "x")
                         .on_click(cx.listener(move |chat, _, w, cx| {
@@ -200,7 +202,7 @@ impl Chat {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Чаты"),
         )
-        .when(self.loading || self.pending, |d| {
+        .when(busy, |d| {
             d.child(motion::spinner(16., theme().dim))
         })
         .child(

@@ -196,6 +196,19 @@ impl BarMetrics {
     }
 }
 
+/// Byte boundary of the selected model, including the optional pending
+/// marker. The provider's own label may itself contain the separator.
+pub(crate) fn model_prefix(caption: &str, model: &str) -> usize {
+    for prefix in ["", "→ "] {
+        if let Some(tail) = caption.strip_prefix(prefix).and_then(|s| s.strip_prefix(model))
+            && tail.starts_with(" · ")
+        {
+            return caption.len() - tail.len();
+        }
+    }
+    caption.len()
+}
+
 /// Only offer a parent page if it has something besides the model link.
 /// `model` is the catalog supplied by the session, in its original order.
 #[derive(Clone, Copy)]
@@ -384,4 +397,16 @@ mod tests {
         assert_eq!(layout.entry(Speed).lane, Controls);
         assert!(layout.valid());
     }
+}
+
+#[test]
+fn compact_model_never_splits_an_id_or_loses_a_pending_marker() {
+    let model = "Луна · β";
+    for prefix in ["", "→ "] {
+        for suffix in ["", " · high", " · очень · долго"] {
+            let full = format!("{prefix}{model}{suffix}");
+            assert_eq!(&full[..model_prefix(&full, model)], format!("{prefix}{model}"));
+        }
+    }
+    assert_eq!(model_prefix("Луна", "Другой"), "Луна".len());
 }
