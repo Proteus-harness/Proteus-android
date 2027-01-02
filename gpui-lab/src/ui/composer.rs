@@ -4,6 +4,22 @@ use crate::control_metrics as metrics;
 use crate::remote::validate_send_size;
 use std::sync::Weak;
 
+fn take_paste_text(item: ClipboardItem) -> Option<String> {
+    // Android's clipboard adapter already hands us a single owned String.
+    // Move large exact-size text instead of allocating a second copy. Keep
+    // GPUI's join/path fallback (and its tight result for oversized backing).
+    if let [ClipboardEntry::String(entry)] = item.entries()
+        && entry.text.len() >= 256
+        && entry.text.capacity() == entry.text.len()
+    {
+        return item.into_entries().find_map(|entry| match entry {
+            ClipboardEntry::String(text) => Some(text.into_text()),
+            _ => None,
+        });
+    }
+    item.text()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputTarget {
     Chat,
@@ -643,6 +659,11 @@ impl Chat {
                     }
                     // A free-form answer has an explicit Next/Send button.
                     "enter" => this.input_mut().edit(None, "\n", false, None),
+                    "v" if key.modifiers.control && !key.modifiers.alt && !key.modifiers.shift => {
+                        let Some(text) = cx.read_from_clipboard().and_then(take_paste_text)
+                            .filter(|text| !text.is_empty()) else { return; };
+                        this.input_mut().paste(text);
+                    }
                     _ if let Some(s) = &key.key_char
                         && !key.modifiers.control =>
                     {
@@ -706,7 +727,7 @@ impl Chat {
     pub(super) fn composer(
         &self,
         w: &Window,
-        turn: Option<&wire::TurnInfo>,
+        badges: &widgets::Badges,
         cx: &Context<Self>,
     ) -> Div {
         let visit = self.visit;
@@ -738,13 +759,14 @@ impl Chat {
         } else {
             None
         };
-        let dock_start = self.badge_strip(Lane::Dock, false, turn, cx);
-        let dock_end = self.badge_strip(Lane::Dock, true, turn, cx);
+        let dock_start = self.badge_strip(Lane::Dock, false, badges, cx);
+        let dock_end = self.badge_strip(Lane::Dock, true, badges, cx);
         let blocked = self.model_blocked();
         let has_dock = blocked || self.dragging.is_some() || action.is_some()
             || dock_start.is_some() || dock_end.is_some();
         let flat = short && !blocked && action.is_none();
         let dock = shared::activity_strip()
+            .px(px(badges.dock.pad_x)).py(px(badges.dock.pad_y))
             .when(flat, |d| d.flex_nowrap().gap_0().p_0())
             .relative()
             .children(dock_start)
@@ -776,7 +798,7 @@ impl Chat {
         };
         let t = theme();
         let attach = slot().child(
-            hit("attach", if self.picking { "Загружаю вложения" } else { "Вложения и буфер обмена" })
+            hit("attach", if self.picking { "Загружаю вложения" } else { "Вложения" })
                 .ml(-extra).pl(extra)
                 .child(face(if self.picking { "loader-circle" } else { "plus" }, t.ink,
                     (!self.picking).then_some(t.attach_pressed)))
@@ -822,8 +844,8 @@ impl Chat {
                         .on_click(cx.listener(move |chat, _, w, cx| chat.send(visit, w, cx))),
                 ))
             });
-        let start = self.badge_strip(Lane::Controls, false, turn, cx);
-        let end = self.badge_strip(Lane::Controls, true, turn, cx);
+        let start = self.badge_strip(Lane::Controls, false, badges, cx);
+        let end = self.badge_strip(Lane::Controls, true, badges, cx);
         // Landscape at 200% (or above a tall IME) can leave less than
         // 100px below the header. Keep the same two actions, handlers and
         // hit areas; reclaim the second editor row when it is unoccupied.

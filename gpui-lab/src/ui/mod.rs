@@ -106,6 +106,7 @@ pub struct Chat {
     session_groups: OnceCell<Vec<crate::catalog::SessionGroup>>,
     session_search: std::cell::RefCell<crate::session_catalog::SessionDrawer>,
     session_collapsed: std::collections::HashSet<uuid::Uuid>,
+    session_menu: Option<crate::session_catalog::SessionMenu<Bounds<Pixels>>>,
     rail: crate::drawer::Drawer,
     rail_edge: Option<(u64, bool)>,
     horizontal_pan: Rc<Cell<bool>>,
@@ -251,6 +252,7 @@ impl Chat {
             session_groups: OnceCell::new(),
             session_search: Default::default(),
             session_collapsed: Default::default(),
+            session_menu: None,
             rail: Default::default(),
             rail_edge: None,
             horizontal_pan: Default::default(),
@@ -409,6 +411,7 @@ impl Chat {
         }
         self.pending_choice = None;
         self.peers.menu = false;
+        self.session_menu = None;
         self.panel = None;
         self.context_cell = None;
         self.folders = None;
@@ -508,7 +511,7 @@ impl Chat {
             .text_sm()
     }
 
-    fn header(&self, turn: Option<&wire::TurnInfo>, cx: &Context<Self>) -> AnyElement {
+    fn header(&self, badges: &widgets::Badges, cx: &Context<Self>) -> AnyElement {
         let header = self.header_bar();
         if self.selected.is_some() {
             return header
@@ -582,15 +585,9 @@ impl Chat {
         header
             .relative()
             .when_else(connected || self.paired || self.demo, |d| d.child(top), |d| d.pl_4())
-            .children(self.badge_strip(Lane::Header, false, turn, cx))
+            .children(self.badge_strip(Lane::Header, false, badges, cx))
             .child(heading)
-            .children(self.badge_strip(Lane::Header, true, turn, cx))
-            .when(connected, |r| {
-                r.child(
-                    self.header_icon("new", "Новый чат", "plus", theme().ink)
-                        .on_click(cx.listener(|chat, _, w, cx| chat.new_panel(w, cx))),
-                )
-            })
+            .children(self.badge_strip(Lane::Header, true, badges, cx))
             .when(!connected && !self.paired && !self.demo, |d| d.child(
                 self.header_icon("appearance", "Настройки", "settings", theme().quiet)
                     .on_click(cx.listener(|chat, _, w, cx| chat.open(Panel::Appearance, w, cx))),
@@ -678,6 +675,7 @@ impl Chat {
 }
 impl Render for Chat {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        w.set_interface_text(px(self.interface_text()));
         let edge = self.can_browse() && self.panel.is_none() && self.selected.is_none();
         let edge_key = (crate::host::activity_id(), edge);
         if self.document.is_none() && self.rail_edge != Some(edge_key) {
@@ -750,10 +748,11 @@ impl Render for Chat {
         );
         self.advance_widgets(w, cx);
         let turn = self.badge_turn();
+        let badges = self.badges(w, turn);
         let overlay = self
             .dragging
             .as_ref()
-            .map(|drag| self.widget_overlay(drag, w, turn));
+            .and_then(|drag| self.widget_overlay(drag, w, &badges));
         self.geometry.clear();
         let can_dismiss = self.document.is_some() || self.dragging.is_some()
             || self.rail.owns_back()
@@ -768,7 +767,7 @@ impl Render for Chat {
             .size_full()
             .bg(rgb(theme().rail))
             .text_color(rgb(theme().ink))
-            .text_size(px(16.))
+            .text_base()
             .line_height(px(24.))
             .pl(safe.left)
             .pr(safe.right)
@@ -798,7 +797,7 @@ impl Render for Chat {
             // Keep the underlying chat visible through the settings fade,
             // but don't lay it out behind an opaque full-screen page.
             .when(settings.is_none_or(|f| f.running), |root| {
-                    root.child(self.header(turn, cx))
+                    root.child(self.header(&badges, cx))
                         .child(
                             col()
                                 .flex_1()
@@ -830,7 +829,7 @@ impl Render for Chat {
                                         .when(self.unconfirmed, |d| {
                                             d.child(shared::chat_status(w).child(self.delivery_status(cx)))
                                         })
-                                        .when(chat, |d| d.child(self.composer(w, turn, cx)))
+                                        .when(chat, |d| d.child(self.composer(w, &badges, cx)))
                                         .when(!chat, |d| d.child(self.welcome(w.viewport_size().width - safe.left - safe.right, cx))
                                             .when(self.panel.is_none(), |d| d.children(self.receipt(cx))))
                                 }),
@@ -867,6 +866,10 @@ impl Render for Chat {
 }
 impl Chat {
     fn system_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.close_session_menu() {
+            cx.notify();
+            return;
+        }
         // Only system Back competes with a swipe. Explicit buttons (including
         // Connect PC in the demo) still call back() directly.
         if self.rail.owns_back() {

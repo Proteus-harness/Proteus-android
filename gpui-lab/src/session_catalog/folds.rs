@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 struct Folds {
     archive: bool,
     projects: Vec<Project>,
+    // Session addresses are opaque (including the offline preview ID).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned_chats: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -15,6 +18,8 @@ struct Project {
     closed: bool,
     all: bool,
     anchors: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
 }
 
 impl SessionDrawer {
@@ -25,9 +30,20 @@ impl SessionDrawer {
         groups: &[SessionGroup],
         closed: &HashSet<Uuid>,
     ) -> Option<String> {
-        if !self.query.is_empty() {
+        if self.search_preview.is_some() || !self.query.is_empty() {
             return None;
         }
+        self.save_preferences(cards, groups, closed)
+    }
+
+    /// A pin made from search is durable, but must save only the normal
+    /// disclosures, never the current search's collapsed projects/archive.
+    pub fn save_preferences<T: AsRef<str>>(
+        &self,
+        cards: &[SessionEntry<T>],
+        groups: &[SessionGroup],
+        closed: &HashSet<Uuid>,
+    ) -> Option<String> {
         let mut projects = Vec::new();
         for group in groups {
             let Some(first) = group.index(0) else {
@@ -35,7 +51,8 @@ impl SessionDrawer {
             };
             let id = cards[first].project;
             let (closed, all) = (closed.contains(&id), self.expanded.contains(&id));
-            if closed || all {
+            let pinned = self.project_pinned(id);
+            if closed || all || pinned {
                 // Keep a bounded sample, not a copy of the catalog. No captions,
                 // paths or previews. The offline example has only a local ID.
                 let anchors = group
@@ -49,15 +66,19 @@ impl SessionDrawer {
                     closed,
                     all,
                     anchors,
+                    pinned,
                 });
             }
         }
-        if !self.archived && projects.is_empty() {
+        if !self.archived && projects.is_empty() && self.pinned_chats.is_empty() {
             return Some(String::new());
         }
+        let mut pinned_chats: Vec<_> = self.pinned_chats.iter().cloned().collect();
+        pinned_chats.sort_unstable();
         serde_json::to_string(&Folds {
             archive: self.archived,
             projects,
+            pinned_chats,
         })
         .ok()
     }
@@ -69,13 +90,25 @@ impl SessionDrawer {
         cards: &[SessionEntry<T>],
         closed: &mut HashSet<Uuid>,
     ) {
+        self.invalidate();
         closed.clear();
+        self.pinned_chats.clear();
+        self.pinned_projects.clear();
         self.expanded.clear();
         self.archived = false;
         let Ok(folds) = serde_json::from_str::<Folds>(saved) else {
             return;
         };
         self.archived = folds.archive;
+        if !folds.pinned_chats.is_empty() {
+            let mut wanted: HashSet<_> = folds.pinned_chats.into_iter().collect();
+            for card in cards {
+                if let Some(id) = wanted.take(card.id.as_ref()) {
+                    self.pinned_chats.insert(id);
+                    if wanted.is_empty() { break; }
+                }
+            }
+        }
         if folds.projects.is_empty() {
             return;
         }
@@ -121,6 +154,9 @@ impl SessionDrawer {
                 }
                 first
             };
+            if p.pinned {
+                self.pinned_projects.insert(id);
+            }
             if p.closed {
                 closed.insert(id);
             }
@@ -134,7 +170,7 @@ impl SessionDrawer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{catalog::session_groups, session_catalog::SessionLine};
+    use crate::{catalog::session_groups, session_catalog::{DrawerTarget, SessionLine}};
 
     fn card(project: u128, chat: u128) -> SessionEntry<String> {
         SessionEntry {
@@ -147,6 +183,65 @@ mod tests {
             updated_at_ms: 0,
             pending: 0,
         }
+    }
+
+    #[test]
+    fn old_folds_accept_pins_and_migrate_them_by_membership_not_label() {
+        let cards = [card(1, 10), card(2, 20), card(1, 11)];
+        let project = cards[0].project;
+        let legacy = format!(r#"{{"archive":true,"projects":[{{"id":"{project}","closed":true,"all":true,"anchors":[]}}]}}"#);
+        let mut drawer = SessionDrawer::default();
+        let mut closed = HashSet::new();
+        drawer.restore_folds(&legacy, &cards, &mut closed);
+        assert!(closed.contains(&project) && drawer.archived && drawer.expanded.contains(&project));
+        assert!(!drawer.project_pinned(project));
+        let groups = session_groups(&cards);
+        drawer.begin_search(&closed);
+        drawer.rows(&cards, &groups, "  ", &closed);
+        drawer.toggle(project, &mut closed);
+        drawer.more(Some(project));
+        drawer.more(None);
+        assert!(drawer.save_folds(&cards, &groups, &closed).is_none());
+        assert!(closed.contains(&project) && drawer.expanded.contains(&project) && drawer.archived);
+        drawer.rows(&cards, &groups, "private", &closed);
+        drawer.toggle(cards[1].project, &mut closed);
+        drawer.more(None);
+        drawer.toggle_pin(&DrawerTarget::Project(project));
+        drawer.toggle_pin(&DrawerTarget::Chat(cards[2].id.clone()));
+        let saved = drawer.save_preferences(&cards, &groups, &closed).unwrap();
+        assert!(!saved.contains("private"));
+        let next = [card(9, 20), card(8, 11), card(8, 10)];
+        drawer.restore_folds(&saved, &next, &mut closed);
+        assert_eq!(closed, HashSet::from([next[1].project]));
+        assert_eq!(drawer.expanded, closed);
+        assert!(drawer.archived && drawer.project_pinned(next[1].project));
+        assert!(!drawer.project_pinned(project) && drawer.chat_pinned(&next[1].id));
+        drawer.restore_folds(&saved, &[card(8, 10), card(9, 11)], &mut closed);
+        assert!(drawer.pinned_projects.is_empty()); // ambiguous split, chat still known
+        assert!(drawer.chat_pinned(&next[1].id));
+        drawer.restore_folds("", &cards, &mut closed);
+        assert!(drawer.pinned_chats.is_empty() && drawer.pinned_projects.is_empty());
+    }
+
+    #[test]
+    fn offline_pins_survive_and_unpin_clears_the_last_preference() {
+        let mut preview = card(0, 0);
+        preview.id = "local-example".into();
+        let cards = [preview];
+        let groups = session_groups(&cards);
+        let mut closed = HashSet::new();
+        let mut drawer = SessionDrawer::default();
+        let project = DrawerTarget::Project(Uuid::nil());
+        let chat = DrawerTarget::Chat(cards[0].id.clone());
+        drawer.toggle_pin(&project);
+        drawer.toggle_pin(&chat);
+        let saved = drawer.save_folds(&cards, &groups, &closed).unwrap();
+        let mut fresh = SessionDrawer::default();
+        fresh.restore_folds(&saved, &cards, &mut closed);
+        assert!(fresh.project_pinned(Uuid::nil()) && fresh.chat_pinned("local-example"));
+        fresh.toggle_pin(&project);
+        fresh.toggle_pin(&chat);
+        assert_eq!(fresh.save_folds(&cards, &groups, &closed).as_deref(), Some(""));
     }
 
     #[test]

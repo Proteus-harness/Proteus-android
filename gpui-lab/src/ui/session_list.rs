@@ -1,6 +1,8 @@
 //! The side rail owns the header, footer and IME. Only the rows scroll.
 use super::*;
-use crate::session_catalog::{DrawerFrame, SessionActivity, SessionLayout, SessionLine, project_caption};
+#[path = "drawer_menu.rs"]
+mod drawer_menu;
+use crate::session_catalog::{DrawerTarget, DrawerFrame, SessionActivity, SessionLayout, SessionLine, project_caption};
 
 // Include the same separator as the vertical stacks in Settings and sheets.
 const PITCH: f32 = metrics::COMPACT_ROW_HEIGHT + metrics::COMPACT_ROW_GAP;
@@ -10,7 +12,6 @@ const PITCH: f32 = metrics::COMPACT_ROW_HEIGHT + metrics::COMPACT_ROW_GAP;
 struct SessionRows {
     layout: Rc<SessionLayout>,
     visit: u64,
-    searching: bool,
     narrow: bool,
     today: OnceCell<chrono::NaiveDate>,
 }
@@ -26,11 +27,10 @@ impl SessionRows {
         }) else {
             return chat.session_slot().into_any_element();
         };
-        let row = layout.drawer_row(index, self.searching);
-        match layout.line(row, groups) {
+        match layout.line(index, groups) {
             Some(SessionLine::Project { first, count, open }) => {
                 let busy = !open && chat.session_summary_hint.folder_busy(
-                    layout, row, groups, &chat.sessions,
+                    layout, index, groups, &chat.sessions,
                 );
                 chat.session_project(index, first, count, open, busy, layout, cx).into_any_element()
             }
@@ -38,7 +38,7 @@ impl SessionRows {
                 .session_more(index, None, count, open, layout, cx).into_any_element(),
             Some(SessionLine::More { first, hidden, all }) => chat
                 .session_more(index, Some(first), hidden, all, layout, cx).into_any_element(),
-            Some(SessionLine::Chat(i)) => chat.session_item(i, self, cx).into_any_element(),
+            Some(SessionLine::Chat(i)) => chat.session_item(i, self, layout, cx).into_any_element(),
             None => chat.session_slot().into_any_element(),
         }
     }
@@ -60,7 +60,7 @@ impl Chat {
     }
 
     pub(in crate::ui) fn first_search_hit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_select_session() || !self.show_search
+        if self.session_menu_open() || !self.can_select_session() || !self.show_search
             || self.search.text.trim().is_empty() || self.search.marked.is_some() {
             return;
         }
@@ -74,11 +74,14 @@ impl Chat {
         }
     }
 
-    fn persist_folds(&self) {
+    fn persist_folds(&self, pin: bool) {
+        let drawer = self.session_search.borrow();
         if let Some(groups) = self.session_groups.get()
-            && let Some(value) = self.session_search.borrow().save_folds(
-                &self.sessions, groups, &self.session_collapsed,
-            )
+            && let Some(value) = (if pin {
+                drawer.save_preferences(&self.sessions, groups, &self.session_collapsed)
+            } else {
+                drawer.save_folds(&self.sessions, groups, &self.session_collapsed)
+            })
             && let Some(key) = self.peers.hosts.drawer_key(self.demo)
         {
             self.os.set_sidebar_state(&key, &value);
@@ -148,7 +151,6 @@ impl Chat {
         let rows = Rc::new(SessionRows {
             layout,
             visit: self.visit,
-            searching: !query.trim().is_empty(),
             narrow: width < px(238.),
             today: OnceCell::new(),
         });
@@ -223,32 +225,31 @@ impl Chat {
         let layout = layout.clone();
         let epoch = self.session_search.borrow().controls_epoch;
         let ink = if open { theme().ink } else { theme().quiet };
+        let pinned = self.session_search.borrow().project_pinned(project);
         self.session_slot()
             .id(ElementId::Uuid(project))
             .role(Role::Button)
             .aria_expanded(open)
             .aria_label(&name)
-            .aria_description(format!("Чатов: {count}"))
+            .aria_description(if pinned { format!("Закреплён, чатов: {count}") } else { format!("Чатов: {count}") })
             .group("row-target")
             .child(
                 self.session_face(false)
                     .px_2()
                     .text_color(rgb(ink))
                     .child(icon(if open { "folder-open" } else { "folder" }, 14., ink))
+                    .when(pinned, |d| d.child(icon("pin", 12., theme().link)))
                     .child(div().flex_1().min_w_0().child(transcript::activity_title(name, busy)))
                     .when(!open, |d| d.child(small().flex_none().child(count.to_string()))),
             )
+            .relative()
+            .child(self.session_hold(&layout, move || DrawerTarget::Project(project), cx))
             .on_click(cx.listener(move |chat, _, _, cx| {
-                if chat.visit == visit
-                    && chat.panel == Some(Panel::Sessions)
-                    && chat.dragging.is_none()
-                    && chat.session_search.get_mut().controls_epoch == epoch
-                    && chat.session_search.get_mut().current(&layout)
-                {
+                if chat.session_row_live(visit, epoch, &layout) {
                     chat.session_search
                         .get_mut()
                         .toggle(project, &mut chat.session_collapsed);
-                    chat.persist_folds();
+                    chat.persist_folds(false);
                     chat.animate_sessions(&layout, index, false, cx);
                     cx.notify();
                 }
@@ -280,22 +281,24 @@ impl Chat {
                     .child(motion::chevron("archive-arrow", open, 13., cx)))
                 .when(project.is_some(), |r| r.child(small().min_w_0().child(faded(title)))))
             .on_click(cx.listener(move |chat, _, _, cx| {
-                if chat.visit == visit && chat.panel == Some(Panel::Sessions)
-                    && chat.dragging.is_none()
-                    && chat.session_search.get_mut().controls_epoch == epoch
-                    && chat.session_search.get_mut().current(&layout) {
+                if chat.session_row_live(visit, epoch, &layout) {
                     chat.session_search.get_mut().more(project);
-                    chat.persist_folds();
+                    chat.persist_folds(false);
                     chat.animate_sessions(&layout, index, project.is_some(), cx);
                     cx.notify();
                 }
             }))
     }
 
-    fn session_item(&self, i: usize, rows: &SessionRows, cx: &Context<Self>) -> Stateful<Div> {
+    fn session_item(&self, i: usize, rows: &SessionRows, layout: &Rc<SessionLayout>,
+        cx: &Context<Self>) -> Stateful<Div> {
         let narrow = rows.narrow;
         let card = &self.sessions[i];
         let id = card.id.clone();
+        let held_id = id.clone();
+        let layout = layout.clone();
+        let epoch = self.session_search.borrow().controls_epoch;
+        let pinned = self.session_search.borrow().chat_pinned(id.as_str());
         let selected = self.demo || self.active.as_deref() == Some(id.as_str());
         let draft = self.saved.contains_key(id.as_str());
         let visit = self.visit;
@@ -308,6 +311,7 @@ impl Chat {
             .session_face(selected)
             .pl_7()
             .pr_1()
+            .when(pinned, |s| s.child(icon("pin", 12., theme().link)))
             .child(div().flex_1().min_w_0().child(
                 transcript::activity_title(title.clone(), card.running),
             ))
@@ -338,7 +342,7 @@ impl Chat {
         self.session_slot()
             .id(id.clone())
             .role(Role::Button)
-            .aria_label(title)
+            .aria_label(if pinned { SharedString::from(format!("{title}, закреплён")) } else { title })
             .aria_selected(selected)
             .when(draft || card.running || card.pending > 0, |s| {
                 let activity = match (draft, card.running) {
@@ -356,8 +360,10 @@ impl Chat {
             })
             .group("row-target")
             .child(face)
+            .relative()
+            .child(self.session_hold(&layout, move || DrawerTarget::Chat(held_id.to_string()), cx))
             .on_click(cx.listener(move |chat, _, w, cx| {
-                if chat.can_select_session() {
+                if chat.session_row_live(visit, epoch, &layout) && chat.can_select_session() {
                     chat.select_from_sessions(id.as_str(), i, visit, w, cx);
                 }
             }))

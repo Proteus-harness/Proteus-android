@@ -1266,7 +1266,7 @@ impl Chat {
                             action("older", label)
                                 .bg(rgb(theme().surface))
                                 .rounded(self.corners() * 0.5)
-                                .text_size(px(14.))
+                                .text_sm()
                                 .when(!loading, |d| {
                                     d.on_click(cx.listener(move |chat, _, w, cx| {
                                         chat.load_earlier(cursor, HistoryLoad::Tap, w, cx);

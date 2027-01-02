@@ -70,7 +70,7 @@ impl Activity {
 impl Render for Activity {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         surfaces::feedback::activity().flex_initial().min_w_0().max_w_full()
-            .text_size(px(14.)).line_height(px(20.))
+            .text_sm().line_height(px(20.))
             .child(sweep(&self.text, w, cx))
     }
 }
@@ -81,7 +81,7 @@ impl Render for Elapsed {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (text, next) = self.0.sample(motion::frame_time(cx));
         let timer = surfaces::feedback::timer(rgb(theme().dim).into())
-            .text_size(px(14.)).line_height(px(20.));
+            .text_sm().line_height(px(20.));
         // The paint-only subscription needs a nonzero, visible anchor even
         // before the first delayed tick. Offscreen timers never keep it alive.
         let child = match text {
@@ -120,7 +120,7 @@ impl ToolActivity<'_> {
         if let Some((last, caption)) = &self.inline && *last == id {
             return caption.clone().into_any_element();
         }
-        div().min_w_0().text_size(px(14.)).child(faded(name)).into_any_element()
+        div().min_w_0().text_sm().child(faded(name)).into_any_element()
     }
 }
 

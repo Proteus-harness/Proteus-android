@@ -331,6 +331,32 @@ def pressed_paint(text):
 
 def window_layout_engine(text):
     text = touch_feedback(text)
+    # Size rem-based type independently of the layout grid. Resolve once,
+    # after inheritance. Chat messages and code use explicit px sizes.
+    text = replace_once(text, '    rem_size_override_stack: SmallVec<[Pixels; 8]>,',
+                        '    rem_size_override_stack: SmallVec<[Pixels; 8]>,\n    interface_text: Pixels,')
+    text = replace_once(text, '            rem_size: px(16.),',
+                        '            rem_size: px(16.),\n            interface_text: px(16.),')
+    text = replace_once(text, """            style.refine(refinement);
+        }
+        style
+    }""", """            style.refine(refinement);
+        }
+        if let crate::AbsoluteLength::Rems(size) = style.font_size {
+            style.font_size = size.to_pixels(self.interface_text).into();
+        }
+        style
+    }
+
+    /// Text scale for rem-sized UI labels. Fixed geometry uses rem_size.
+    pub fn interface_text(&self) -> Pixels {
+        self.interface_text
+    }
+
+    /// Change interface typography without resizing rem-based controls.
+    pub fn set_interface_text(&mut self, size: Pixels) {
+        self.interface_text = size;
+    }""")
     # Use the exact Desktop sprite mask. Glyphs are shaped and rasterized
     # once. Only glyphs crossing the final em need extra clipped spans.
     source = Path('../branding/text_edge_fade.rs').read_text()

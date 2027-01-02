@@ -17,7 +17,8 @@ impl Tray {
         self.height = if self.from_keyboard {
             keyboard
         } else {
-            bar + 228.
+            // Header, two actions, the file limit and room for the optional queue action.
+            bar + 168.
         };
         self.returning = None;
     }
@@ -115,6 +116,6 @@ mod tests {
         }
         tray.open(0., 24., 776.);
         assert!(!tray.replaces_keyboard());
-        assert_eq!(tray.sample(now, true, false, 0., 24., 776., 0.5), 138.);
+        assert_eq!(tray.sample(now, true, false, 0., 24., 776., 0.5), 108.);
     }
 }

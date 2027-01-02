@@ -12,6 +12,17 @@ pub(in crate::ui) struct MenuBox {
 }
 
 impl Chat {
+    /// The shared measurement uses a single rem. On Android only the text
+    /// scales; marker, gap and the rest of the layout grid stay unchanged.
+    pub(in crate::ui) fn option_width(label: SharedString, w: &Window) -> Pixels {
+        if w.interface_text() == w.rem_size() {
+            return shared::menu_option_width(label, w);
+        }
+        let run = w.text_style().to_run(label.len());
+        w.text_system().shape_line(label, w.interface_text() * (14. / 16.), &[run], None)
+            .width().ceil() + w.rem_size() * ((metrics::CHECK + metrics::CHECK_GAP) / 16.)
+    }
+
     pub(in crate::ui) fn menu_box(&self, w: &Window, label: Pixels, searchable: bool) -> MenuBox {
         let snap = |n: f32| w.pixel_snap(w.rem_size() * (n / 16.));
         let (pad, gap, slot, width, limit) = if searchable {
@@ -180,7 +191,7 @@ impl Chat {
         let opening = self.motion_anchor.clone();
         let revision = self.search.text_revision();
         let natural = (0..field.len())
-            .map(|i| shared::menu_option_width(field.label(i).into(), w))
+            .map(|i| Self::option_width(field.label(i).into(), w))
             .max()
             .unwrap_or_default();
         self.settings_popup(

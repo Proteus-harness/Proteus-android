@@ -65,14 +65,17 @@ impl Chat {
         // the current labels at those positions, not IDs or activity flags.
         if projects_changed {
             self.session_groups.take();
-            if !self.sessions.is_empty() && let Some(key) = self.peers.hosts.drawer_key(self.demo) {
-                self.session_search.get_mut().restore_folds(
-                    &self.os.sidebar_state(&key), &self.sessions, &mut self.session_collapsed,
-                );
-            }
         }
         if projects_changed || labels_changed {
-            self.session_search.get_mut().invalidate();
+            // Same-length replacements can swap IDs within one project.
+            // Reconcile pins as well as folds, even when group runs survive.
+            let saved = self.peers.hosts.drawer_key(self.demo)
+                .filter(|_| !self.sessions.is_empty())
+                .map(|key| self.os.sidebar_state(&key)).unwrap_or_default();
+            self.session_search.get_mut().restore_folds(
+                &saved, &self.sessions, &mut self.session_collapsed,
+            );
+            self.session_menu = None;
         } else {
             // A fresh catalog can change running badges without moving rows
             // or altering labels. It also supersedes any older watch memo.

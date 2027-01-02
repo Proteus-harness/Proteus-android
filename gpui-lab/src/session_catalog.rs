@@ -11,6 +11,10 @@ use std::{
 use uuid::Uuid;
 
 mod folds;
+mod menu;
+pub(crate) use menu::{DrawerAction, DrawerTarget};
+#[cfg(target_os = "android")]
+pub(crate) use menu::SessionMenu;
 mod reveal;
 pub(crate) use reveal::DrawerFrame;
 
@@ -184,13 +188,22 @@ impl SessionLayout {
             .or_else(|| self.archive.first().copied().filter(|_| self.len > self.archive_start + 1))
     }
 
-    // Place Archive above the projects without moving the cached project
-    // ranges. In search, rank live hits first (including the Enter key).
-    pub fn drawer_row(&self, row: usize, searching: bool) -> usize {
-        let archive_lines = self.len - self.archive_start;
-        if searching || row >= self.len { row }
-        else if row < archive_lines { self.archive_start + row }
-        else { row - archive_lines }
+    /// After a local reorder keep the affected row on screen. An unpinned
+    /// chat may now be in the hidden tail; reveal the header, not the tail.
+    pub fn position<T>(&self, cards: &[SessionEntry<T>], groups: &[SessionGroup],
+        project: Uuid, chat: Option<usize>) -> Option<usize> {
+        if let Some(i) = chat && cards.get(i)?.archived {
+            return self.archive.iter().position(|&j| j == i)
+                .map(|rank| (self.archive_start + 1 + rank).min(self.len - 1));
+        }
+        let section = self.sections.iter().find(|s| cards[s.first].project == project)?;
+        if section.open && let Some(i) = chat {
+            let end = section.more.map_or(section.row + 1 + section.count, |m| m.0);
+            if let Some(row) = (section.row + 1..end).find(|&r| self.line(r, groups) == Some(SessionLine::Chat(i))) {
+                return Some(row);
+            }
+        }
+        Some(section.row)
     }
 
     // Inspect the visible folder only; activity changes do not rebuild the
@@ -298,10 +311,13 @@ impl SessionActivity {
 pub(crate) struct SessionDrawer {
     transition: Option<reveal::Transition>,
     expanded: HashSet<Uuid>,
+    pinned_projects: HashSet<Uuid>,
+    pinned_chats: HashSet<String>,
     selected: Option<String>,
     archived: bool,
     search: SessionSearch,
     query: String,
+    search_preview: Option<SearchPreview>,
     search_collapsed: HashSet<Uuid>,
     search_archive_collapsed: bool,
     layout: Option<Rc<SessionLayout>>,
@@ -312,9 +328,41 @@ pub(crate) struct SessionDrawer {
     pub(crate) controls_epoch: u64,
 }
 
+// Blank search still shows the normal five-row preview, but disclosure
+// changes there are as temporary as those made with a non-empty query.
+struct SearchPreview {
+    collapsed: HashSet<Uuid>,
+    expanded: HashSet<Uuid>,
+    archive: bool,
+}
+
 const PROJECT_ROWS: usize = 5;
 
 impl SessionDrawer {
+    pub fn project_pinned(&self, id: Uuid) -> bool {
+        self.pinned_projects.contains(&id)
+    }
+
+    pub fn chat_pinned(&self, id: &str) -> bool {
+        self.pinned_chats.contains(id)
+    }
+
+    pub fn toggle_pin(&mut self, target: &DrawerTarget) {
+        match target {
+            DrawerTarget::Project(id) => {
+                if !self.pinned_projects.remove(id) { self.pinned_projects.insert(*id); }
+            }
+            DrawerTarget::Chat(id) => {
+                if !self.pinned_chats.remove(id) { self.pinned_chats.insert(id.clone()); }
+            }
+        }
+        // Only the display order changes. Search bits still address the
+        // original catalog and transient search disclosures stay transient.
+        self.transition = None;
+        self.refold = None;
+        self.layout = None;
+    }
+
     pub fn select(&mut self, id: Option<&str>) {
         if self.selected.as_deref() != id {
             self.transition = None;
@@ -324,13 +372,23 @@ impl SessionDrawer {
         }
     }
 
+    pub fn begin_search(&mut self, collapsed: &HashSet<Uuid>) {
+        self.controls_epoch = self.controls_epoch.wrapping_add(1);
+        self.search_preview = Some(SearchPreview {
+            collapsed: collapsed.clone(), expanded: self.expanded.clone(), archive: self.archived,
+        });
+    }
+
     pub fn more(&mut self, project: Option<Uuid>) {
         if let Some(project) = project {
-            if !self.expanded.remove(&project) {
-                self.expanded.insert(project);
+            if !self.query.is_empty() { return; }
+            let expanded = self.search_preview.as_mut().map_or(&mut self.expanded, |p| &mut p.expanded);
+            if !expanded.remove(&project) {
+                expanded.insert(project);
             }
         } else if self.query.is_empty() {
-            self.archived = !self.archived;
+            let archive = self.search_preview.as_mut().map_or(&mut self.archived, |p| &mut p.archive);
+            *archive = !*archive;
         } else {
             self.search_archive_collapsed = !self.search_archive_collapsed;
         }
@@ -344,7 +402,7 @@ impl SessionDrawer {
         // reset_panel also runs when a preview commits and on dismissal.
         // The ordinary tree already has the requested empty filter. Keep
         // its ranges (and its archive/selection indexes) across those frames.
-        if self.query.is_empty() {
+        if self.search_preview.take().is_none() && self.query.is_empty() {
             return;
         }
         self.query.clear();
@@ -372,7 +430,7 @@ impl SessionDrawer {
 
     pub fn toggle(&mut self, project: Uuid, collapsed: &mut HashSet<Uuid>) {
         let folds = if self.query.is_empty() {
-            collapsed
+            self.search_preview.as_mut().map_or(collapsed, |p| &mut p.collapsed)
         } else {
             &mut self.search_collapsed
         };
@@ -429,7 +487,7 @@ impl SessionDrawer {
             return layout.clone();
         }
         let folds = if query.is_empty() {
-            collapsed
+            self.search_preview.as_ref().map_or(collapsed, |p| &p.collapsed)
         } else {
             &self.search_collapsed
         };
@@ -443,13 +501,30 @@ impl SessionDrawer {
         // Keep original catalog positions for stale-tap validation. In the
         // common unfiltered case without an archive, retain the ranges only.
         let mixed = cards.iter().any(|card| card.archived);
+        let mapped = mixed || !query.is_empty() || !self.pinned_chats.is_empty();
+        // Stable partitions: preserve PC order within each tier. Never sort
+        // cards or groups in place: the watch and search both use source IDs.
+        let rank_chats = |indices: &mut [usize]| {
+            if !self.pinned_chats.is_empty() {
+                indices.sort_by_key(|&i| !self.pinned_chats.contains(cards[i].id.as_ref()));
+            }
+        };
         if mixed {
             layout.archive.extend((0..cards.len()).filter(|&i| cards[i].archived
                 && (query.is_empty() || filter.includes(i, &cards[i]))));
+            rank_chats(&mut layout.archive);
         }
-        for (group, entries) in groups.iter().enumerate() {
+        let mut order = Vec::new();
+        if !self.pinned_projects.is_empty() {
+            order.extend(0..groups.len());
+            order.sort_by_key(|&g| !groups[g].index(0)
+                .is_some_and(|i| self.pinned_projects.contains(&cards[i].project)));
+        }
+        for pos in 0..groups.len() {
+            let group = order.get(pos).copied().unwrap_or(pos);
+            let entries = &groups[group];
             let hits_start = layout.hits.len();
-            let (first, count) = if !mixed && query.is_empty() {
+            let (first, count) = if !mapped {
                 match entries {
                     SessionGroup::Contiguous(range) => (range.start, range.len()),
                     SessionGroup::Scattered(indices) => (indices[0], indices.len()),
@@ -458,6 +533,7 @@ impl SessionDrawer {
                 layout
                     .hits
                     .extend(entries.indexes().filter(|&i| !cards[i].archived && (query.is_empty() || filter.includes(i, &cards[i]))));
+                rank_chats(&mut layout.hits[hits_start..]);
                 let Some(&first) = layout.hits.get(hits_start) else {
                     continue;
                 };
@@ -465,10 +541,11 @@ impl SessionDrawer {
             };
             let open = !folds.contains(&cards[first].project);
             let limited = query.is_empty() && count > PROJECT_ROWS;
-            let all = self.expanded.contains(&cards[first].project);
+            let expanded = self.search_preview.as_ref().map_or(&self.expanded, |p| &p.expanded);
+            let all = expanded.contains(&cards[first].project);
             let extra = if limited && !all && let Some(active) = self.selected.as_deref() {
                 let matches = |(rank, i): (usize, usize)| (cards[i].id.as_ref() == active).then_some((i, rank));
-                if mixed {
+                if mapped {
                     layout.hits[hits_start + PROJECT_ROWS..].iter().copied().enumerate().find_map(matches)
                 } else {
                     entries.indexes().skip(PROJECT_ROWS).enumerate().find_map(matches)
@@ -494,7 +571,9 @@ impl SessionDrawer {
         layout.archive_start = layout.len;
         if !layout.archive.is_empty() {
             layout.len += 1;
-            let open = if query.is_empty() { self.archived } else { !self.search_archive_collapsed };
+            let open = if query.is_empty() {
+                self.search_preview.as_ref().map_or(self.archived, |p| p.archive)
+            } else { !self.search_archive_collapsed };
             if open {
                 layout.len += layout.archive.len();
             }
@@ -827,6 +906,72 @@ mod drawer_tests {
     }
 
     #[test]
+    fn pins_precede_preview_limit_keep_selection_and_leave_archive_last() {
+        let mut cards: Vec<_> = (0..12).map(|i| entry(i, 2, "hit")).collect();
+        cards[0].project = Uuid::from_u128(1);
+        cards[3].archived = true;
+        cards[9].archived = true;
+        let project = cards[1].project;
+        let groups = session_groups(&cards);
+        let closed = HashSet::new();
+        let mut drawer = SessionDrawer::default();
+        drawer.select(Some("opaque-10"));
+        let original = drawer.rows(&cards, &groups, "", &closed);
+        assert!(drawer.matches_query("  ") && !drawer.matches_query("hit"));
+        assert_eq!(original.first_visible_hit(), Some(0));
+        drawer.toggle_pin(&DrawerTarget::Project(project));
+        assert!(!drawer.current(&original));
+        let chat = DrawerTarget::Chat(cards[11].id.clone());
+        drawer.toggle_pin(&chat);
+        drawer.toggle_pin(&DrawerTarget::Chat(cards[9].id.clone()));
+        drawer.more(None);
+        for query in ["", "hit"] {
+            let rows = drawer.rows(&cards, &groups, query, &closed);
+            assert_eq!(rows.first_visible_hit(), Some(11));
+            assert_eq!(rows.position(&cards, &groups, project, None), Some(0));
+            assert_eq!(rows.position(&cards, &groups, project, Some(11)), Some(1));
+            let visible: Vec<_> = (0..rows.len).filter_map(|r| match rows.line(r, &groups) {
+                Some(Item(i)) => Some(i), _ => None,
+            }).collect();
+            if query.is_empty() {
+                assert_eq!(visible, [11, 1, 2, 4, 5, 10, 0, 9, 3]);
+                assert!(matches!(rows.line(7, &groups), Some(SessionLine::More { hidden: 3, .. })));
+            } else {
+                assert_eq!(visible, [11, 1, 2, 4, 5, 6, 7, 8, 10, 0, 9, 3]);
+            }
+            assert_eq!(rows.line(rows.len - 3, &groups), Some(SessionLine::Archive { count: 2, open: true }));
+        }
+        drawer.toggle_pin(&chat);
+        let rows = drawer.rows(&cards, &groups, "", &closed);
+        assert_eq!(rows.first_visible_hit(), Some(1));
+        assert_eq!(rows.position(&cards, &groups, project, Some(11)), Some(0));
+        drawer.toggle_pin(&DrawerTarget::Project(project));
+        assert_eq!(drawer.rows(&cards, &groups, "", &closed).first_visible_hit(), Some(0));
+    }
+
+    #[test]
+    fn menu_actions_follow_live_ids_after_relist_and_skip_archived_for_last() {
+        use DrawerAction::*;
+        let mut cards = [entry(0, 1, "same"), entry(1, 1, "same"), entry(2, 1, "same")];
+        cards[1].updated_at_ms = 5;
+        cards[2].updated_at_ms = 9;
+        cards[2].archived = true;
+        let folder = DrawerTarget::Project(cards[0].project);
+        let chat = DrawerTarget::Chat(cards[0].id.clone());
+        assert_eq!(folder.actions(false, true), [(Last, "Открыть последний чат"),
+            (Pin, "Закрепить проект"), (New, "Новый чат")]);
+        assert_eq!(folder.actions(true, false), [(Last, "Открыть последний чат"), (Pin, "Открепить проект")]);
+        assert_eq!(chat.actions(false, false), [(Pin, "Закрепить сверху"), (Copy, "Копировать название")]);
+        assert_eq!(chat.actions(true, true)[0], (Pin, "Открепить"));
+        assert_eq!(folder.resolve(&cards), Some(1));
+        cards.swap(0, 1);
+        assert_eq!(chat.resolve(&cards), Some(1));
+        assert_eq!(folder.resolve(&cards), Some(0));
+        assert_eq!(chat.resolve(&cards[..1]), None);
+        assert_eq!(folder.resolve(&cards[2..]), None);
+    }
+
+    #[test]
     fn archive_and_active_outside_preview_preserve_catalog_ids_and_search() {
         let mut cards: Vec<_> = (0..9).map(|i| entry(i, 1, "chat")).collect();
         cards[2].archived = true;
@@ -851,11 +996,11 @@ mod drawer_tests {
         drawer.more(None);
         let rows = drawer.rows(&cards, &groups, "", &folds);
         assert_eq!(rows.line(9, &groups), Some(Item(2)));
-        assert_eq!(rows.drawer_row(0, false), 8);
-        assert_eq!(rows.drawer_row(1, false), 9);
-        assert_eq!(rows.drawer_row(2, false), 0);
-        assert_eq!(rows.drawer_row(0, true), 0);
+        assert!(matches!(rows.line(0, &groups), Some(Project { .. })));
+        assert_eq!(rows.line(8, &groups), Some(SessionLine::Archive { count: 1, open: true }));
         let rows = drawer.rows(&cards, &groups, "chat", &folds);
+        assert!(matches!(rows.line(0, &groups), Some(Project { .. })));
+        assert_eq!(rows.line(9, &groups), Some(SessionLine::Archive { count: 1, open: true }));
         assert_eq!(rows.line(10, &groups), Some(Item(2)));
     }
 
@@ -983,7 +1128,7 @@ mod drawer_tests {
             drawer.select(active);
             for opening in [true, false] {
                 let old = drawer.rows(&cards, &groups, "", &folds);
-                let trigger = (0..old.len).find(|&i| matches!(old.line(old.drawer_row(i, false), &groups),
+                let trigger = (0..old.len).find(|&i| matches!(old.line(i, &groups),
                     Some(SessionLine::More { .. }))).unwrap();
                 drawer.more(Some(cards[0].project));
                 let new = drawer.rows(&cards, &groups, "", &folds);
@@ -999,7 +1144,7 @@ mod drawer_tests {
                         if part < 1. { partial += 1; }
                         assert!(from.is_none() || !opening);
                         let layout = from.unwrap_or(&new);
-                        if let Item(i) = layout.line(layout.drawer_row(i, false), &groups).unwrap() {
+                        if let Item(i) = layout.line(i, &groups).unwrap() {
                             assert!(seen.insert(&cards[i].id));
                         }
                     }

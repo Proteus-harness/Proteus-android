@@ -23,7 +23,7 @@ pub(super) fn row() -> Div {
 }
 pub(super) fn small() -> Div {
     div()
-        .text_size(px(13.))
+        .text_size(rems(13. / 16.))
         .line_height(px(18.))
         .text_color(rgb(theme().dim))
 }

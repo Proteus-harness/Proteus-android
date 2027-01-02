@@ -82,6 +82,7 @@ appearance_fields! {
     // Widget size is relative to the interface scale and has its own reset.
     scale: f32 => f64,
     ui_percent: u8,
+    interface_text: u8,
     theme: String,
     dark_palette: String,
     light_palette: String,
@@ -109,6 +110,7 @@ impl Default for Appearance {
             corners: 16.,
             scale: 1.,
             ui_percent: 100,
+            interface_text: 16,
             theme: crate::palette::THEMES[0].name.to_owned(),
             dark_palette: crate::palette::THEMES[0].name.to_owned(),
             light_palette: "Proteus Light".to_owned(),
@@ -183,7 +185,7 @@ impl Appearance {
                 "corners" | "scale" => value.is_number(),
                 "theme" | "dark_palette" | "light_palette" => value.is_string(),
                 "system_theme" | "ctrl_enter" => value.is_boolean(),
-                "text_size" | "ui_percent" => u8::deserialize(&*value).is_ok(),
+                "text_size" | "interface_text" | "ui_percent" => u8::deserialize(&*value).is_ok(),
                 "compact_tools" | "autoscroll" | "show_time" | "show_tps" | "show_model"
                 | "show_input" | "show_output" | "show_cache" | "show_tokens" => value.is_boolean(),
                 // Drop an unsupported widget layout before applying legacy
@@ -256,6 +258,7 @@ impl Appearance {
             }
         }
         self.ui_percent = self.ui_percent.clamp(75, 200);
+        self.interface_text = self.interface_text.clamp(12, 22);
         if !crate::palette::find(&self.dark_palette).dark { self.dark_palette.clear(); }
         self.dark_palette = crate::palette::find(&self.dark_palette).name.to_owned();
         if crate::palette::find(&self.light_palette).dark { self.light_palette = "Proteus Light".into(); }

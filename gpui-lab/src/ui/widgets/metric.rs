@@ -16,6 +16,14 @@ impl RenderOnce for Digits {
 }
 include!("../../../../branding/metric_count.rs");
 
+pub(super) fn diameter(scale: f32) -> Pixels {
+    px(STRIP_DIAMETER * scale)
+}
+
+pub(super) fn percent(fraction: f32) -> String {
+    format!("{:.0}%", 100. * fraction.clamp(0., 1.))
+}
+
 // Reserve the same square on both hosts; only the number-only mode is text.
 pub(super) fn ring(fraction: f32, scale: f32, color: u32, display: Ring) -> Div {
     let fraction = fraction.clamp(0., 1.);
@@ -26,9 +34,9 @@ pub(super) fn ring(fraction: f32, scale: f32, color: u32, display: Ring) -> Div 
             .line_height(relative(1.))
             .when(color != theme().quiet, |d| d.text_color(rgb(color)))
             .font_features(TABULAR.clone())
-            .child(format!("{:.0}%", 100. * fraction));
+            .child(percent(fraction));
     }
-    let diameter = px(STRIP_DIAMETER * scale);
+    let diameter = diameter(scale);
     let percent = fraction.clamp(0., 1.) * 100.;
     let arc = canvas(
         |_, _, _| (),

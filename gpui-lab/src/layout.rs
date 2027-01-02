@@ -2,6 +2,7 @@
 //! visibility and pinning are saved: a missing metric never edits layout.
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod dock;
 pub(crate) mod reorder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

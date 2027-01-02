@@ -89,7 +89,7 @@ impl Page {
             (Self::Tab(Tab::Chat), Control::Font)
                 | (
                     Self::Tab(Tab::Appearance),
-                    Control::Radius
+                    Control::InterfaceText | Control::Radius
                 )
                 | (Self::Tab(Tab::Widgets), Control::Scale)
         )
@@ -343,6 +343,7 @@ mod tests {
     fn stale_slider_events_have_no_owner_on_other_pages() {
         for key in [
             Control::Font,
+            Control::InterfaceText,
             Control::Radius,
             Control::Scale,
             Control::Effort,
@@ -354,7 +355,7 @@ mod tests {
                 .collect::<Vec<_>>();
             match key {
                 Control::Font => assert_eq!(owners, [Tab::Chat]),
-                Control::Radius => assert_eq!(owners, [Tab::Appearance]),
+                Control::InterfaceText | Control::Radius => assert_eq!(owners, [Tab::Appearance]),
                 Control::Scale => assert_eq!(owners, [Tab::Widgets]),
                 Control::Effort => assert!(owners.is_empty()),
             }

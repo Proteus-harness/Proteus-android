@@ -93,15 +93,15 @@ impl Chat {
         &self,
         drag: &Drag,
         gap: Gap,
-        turn: Option<&wire::TurnInfo>,
+        badges: &Badges,
     ) -> Option<AnyElement> {
         let (share, open) = drag.preview.gap(gap);
         if share <= 0. {
             return None;
         }
-        let face = open.then(|| {
+        let face = badges.face(drag.preview.widget).filter(|_| open).map(|face| {
             self.widget_slot(gap.strip)
-                .child(self.badge_surface(drag.preview.widget, gap.strip, turn, false))
+                .child(self.badge_surface(drag.preview.widget, gap.strip, face))
                 .opacity(metrics::SOURCE_OPACITY)
         });
         Some(
@@ -116,7 +116,7 @@ impl Chat {
         &self,
         lane: Lane,
         end: bool,
-        turn: Option<&wire::TurnInfo>,
+        badges: &Badges,
         cx: &Context<Self>,
     ) -> Option<Div> {
         let strip = Strip(lane, end);
@@ -124,9 +124,10 @@ impl Chat {
         let mut items = Vec::new();
         let mut empty = true;
         for p in self.look.widgets.0 {
-            if !strip.contains(&p) || !self.visible(&p, turn) {
+            if !strip.contains(&p) {
                 continue;
             }
+            let Some(face) = badges.face(p.widget) else { continue; };
             if let Some(drag) = drag {
                 if p.widget == drag.preview.widget {
                     continue;
@@ -137,11 +138,11 @@ impl Chat {
                         strip,
                         before: Some(p.widget),
                     },
-                    turn,
+                    badges,
                 ));
             }
             empty = false;
-            items.push(self.badge_item(p, strip, turn, cx).into_any_element());
+            items.push(self.badge_item(p, strip, face, cx).into_any_element());
         }
         if let Some(drag) = drag {
             items.extend(self.widget_gap(
@@ -150,7 +151,7 @@ impl Chat {
                     strip,
                     before: None,
                 },
-                turn,
+                badges,
             ));
         } else if empty {
             return None;
@@ -194,7 +195,7 @@ impl Chat {
         &self,
         p: Placement,
         strip: Strip,
-        turn: Option<&wire::TurnInfo>,
+        content: &Face,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let id = p.widget;
@@ -205,7 +206,7 @@ impl Chat {
             _ => false,
         };
         let face = self
-            .badge_surface(id, strip, turn, false)
+            .badge_surface(id, strip, content)
             .id("widget-face")
             .when(active, |d| d.bg(choice_fill()))
             .when(!active, |d| {
@@ -308,8 +309,8 @@ impl Chat {
         &self,
         drag: &Drag,
         w: &Window,
-        turn: Option<&wire::TurnInfo>,
-    ) -> Div {
+        badges: &Badges,
+    ) -> Option<Div> {
         let id = drag.preview.widget;
         let source = self.look.widgets.entry(id);
         let size = w.viewport_size();
@@ -324,8 +325,8 @@ impl Chat {
         } else {
             drag.at.y - height - px(24.)
         };
-        paint::lifted(
-            self.badge_surface(id, Strip(source.lane, source.end), turn, false),
+        Some(paint::lifted(
+            self.badge_surface(id, Strip(source.lane, source.end), badges.face(id)?),
             rgb(theme().popover).into(),
             rgb(theme().ink).into(),
             self.control_radius(),
@@ -333,6 +334,6 @@ impl Chat {
         .absolute()
         .left(left)
         .top(top)
-        .max_w(width)
+        .max_w(width))
     }
 }

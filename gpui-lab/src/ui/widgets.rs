@@ -28,53 +28,9 @@ impl RenderOnce for ModelCaret {
     }
 }
 
-// Measure the *current* neighbouring labels, not an assumed number of
-// characters. In particular the live speed and the session volume can both
-// change without a change to the widget layout.
-#[derive(IntoElement)]
-struct DockModel {
-    caption: SharedString,
-    model_end: usize,
-    scale: f32,
-    speed: SharedString,
-    volume: UsageFace,
-    rings: [indicators::Ring; 2],
-}
-
-impl RenderOnce for DockModel {
-    fn render(self, w: &mut Window, _: &mut App) -> impl IntoElement {
-        let safe = safe_area(w);
-        let width = w.viewport_size().width - safe.left - safe.right;
-        let margins = if w.viewport_size().width < w.rem_size() * 30. { 1.5 } else { 3. };
-        // chat_column, dock(mx_3 + border), activity_strip(px_2 + gap_1).
-        let room = width - w.rem_size() * (margins + 1.5 + 1.25) - px(2.);
-        let style = w.text_style();
-        let font = style.font_size.to_pixels(w.rem_size());
-        let measure = |s: SharedString| {
-            let run = style.to_run(s.len());
-            w.text_system().shape_line(s, font, &[run], None).width().ceil()
-        };
-        let scale = self.scale;
-        let volume = match self.volume {
-            UsageFace::Title => px(18. * scale) + measure("Объём".into()),
-            UsageFace::Icon => px(22. * scale),
-            UsageFace::Text(value) => measure(value.into()),
-        };
-        let rings = self.rings.into_iter().map(|ring| {
-            if ring == indicators::Ring::Number { measure("100%".into()) } else { px(22. * scale) }
-        }).fold(px(0.), |a, b| a + b);
-        let slots = px(5. * (2. * metrics::WidgetBar::Composer.inset() + 8. * scale));
-        let budget = (room - slots - volume - rings - measure(self.speed))
-            .clamp(px(112. * scale), px(240. * scale));
-        // Never leave a separator followed by an arbitrary fragment of the
-        // effort. The complete level remains on the model's first tap.
-        let mut label = self.caption;
-        if self.model_end < label.len() && measure(label.clone()) > budget {
-            label = SharedString::from(&label[..self.model_end]);
-        }
-        row().min_w_0().max_w(budget).child(faded(label))
-    }
-}
+mod dock;
+pub(super) use dock::Badges;
+pub(super) use dock::Face;
 
 // The OS moves the dock while showing/hiding the keyboard. A screen-space
 // rectangle captured by the original tap would be left floating in the chat.
@@ -206,29 +162,21 @@ impl Chat {
             .flex().items_center().justify_center()
     }
 
-    pub(super) fn badge_surface(
-        &self, id: Widget, strip: Strip, turn: Option<&wire::TurnInfo>, sample: bool,
-    ) -> Div {
+    pub(super) fn badge_surface(&self, id: Widget, strip: Strip, face: &Face) -> Div {
         let scale = self.widget_scale();
         let header = strip.0 == Lane::Header;
-        let dense = strip.0 == Lane::Dock && id == Widget::Model
-            && self.look.widgets.0.iter().all(|p| p.lane == Lane::Dock && self.visible(p, turn));
-        let body = self.badge_content(id, turn, sample, dense);
+        let body = face.body(scale);
         strip.bar().face(scale)
             .rounded(self.control_radius())
             .line_height(px(20. * scale))
             .text_color(rgb(if header { theme().quiet } else { theme().ink }))
-            .child(body.when(!header, |d| d.max_w(px(240. * scale))))
+            .child(body.when(!header, |d| d.max_w(px(dock::MAX_LABEL * scale))))
             .when(header && id == Widget::Model, |d| {
                 d.child(ModelCaret(matches!(self.panel, Some(Panel::Models | Panel::ModelList))))
             })
     }
 
-    fn badge_content(&self, id: Widget, turn: Option<&wire::TurnInfo>, sample: bool, dense: bool) -> Div {
-        let scale = self.widget_scale();
-        let mut body = row()
-            .min_w_0()
-            .gap(px(4. * scale));
+    pub(super) fn badge_content(&self, id: Widget, turn: Option<&wire::TurnInfo>, sample: bool) -> Face {
         let label: SharedString = match id {
             Widget::Model if sample => "gpt-6-astra · high".into(),
             Widget::Model if self.model_blocked() => "Model".into(),
@@ -238,18 +186,8 @@ impl Chat {
                     .and_then(|field| self.thread.model_menu_label(field))
                     .filter(|name| !name.trim().is_empty())
                 {
-                    if dense {
-                        let prefs = &self.look.indicators;
-                        let state = &self.thread.tail;
-                        let model_end = crate::layout::model_prefix(&caption, name);
-                        return body.child(DockModel {
-                            caption: caption.into(), model_end, scale,
-                            speed: prefs.speed_label(turn, state.live_usage.as_ref()).into(),
-                            volume: prefs.usage_face(state.session_usage.as_ref(), state.cache.as_ref()),
-                            rings: [prefs.context, prefs.quota],
-                        });
-                    }
-                    caption.into()
+                    let end = crate::layout::model_prefix(&caption, name);
+                    return Face::Model(caption.into(), end, None);
                 } else {
                     "Model".into()
                 }
@@ -269,22 +207,16 @@ impl Chat {
                 };
                 match face {
                     UsageFace::Text(label) => label.into(),
-                    UsageFace::Icon | UsageFace::Title => {
-                        body = body.child(icon("chart-column", 14. * scale, theme().quiet));
-                        if face == UsageFace::Icon {
-                            return body.size(px(22. * scale)).justify_center();
-                        }
-                        "Объём".into()
-                    }
+                    UsageFace::Icon => return Face::Icon("chart-column", theme().quiet),
+                    UsageFace::Title => return Face::Title,
                 }
             }
-            Widget::Quota if sample => return body.child(metric::ring(0.73, scale, theme().quiet, self.look.indicators.quota)),
-            Widget::Context if sample => return body.child(metric::ring(0.42, scale, theme().quiet, self.look.indicators.context)),
-            Widget::Quota => return body.child(quota::face(self, scale)),
+            Widget::Quota if sample => return Face::Ring(0.73, theme().quiet, self.look.indicators.quota),
+            Widget::Context if sample => return Face::Ring(0.42, theme().quiet, self.look.indicators.context),
+            Widget::Quota => return quota::face(self),
             Widget::Context => {
                 let Some(usage) = self.thread.tail.context.as_ref() else {
-                    return body.size(px(22. * scale)).justify_center()
-                        .child(icon("database", 14. * scale, theme().quiet));
+                    return Face::Icon("database", theme().quiet);
                 };
                 if let Some(max) = usage.max.filter(|&n| n > 0) {
                     let color = match usage.trigger.filter(|&limit| limit > 0) {
@@ -293,15 +225,14 @@ impl Chat {
                         _ => theme().quiet,
                     };
                     let fraction = usage.used as f64 / max as f64;
-                    return body.child(metric::ring(fraction as f32, scale, color, self.look.indicators.context));
+                    return Face::Ring(fraction as f32, color, self.look.indicators.context);
                 }
-                body = body.font_weight(FontWeight::MEDIUM);
-                metric::count(usage.used).into()
+                return Face::Count(metric::count(usage.used).into());
             }
             Widget::Speed if sample => self.look.indicators.speed(Some(48.)).into(),
             Widget::Speed => self.look.indicators.speed_label(turn, self.thread.tail.live_usage.as_ref()).into(),
         };
-        body.child(faded(label))
+        Face::Label(label)
     }
 
     pub(super) fn open_widget(
@@ -414,7 +345,7 @@ impl Chat {
             .max_h(limit)
             .w(width)
             .p(pad)
-            .text_size(px(14.))
+            .text_sm()
             .line_height(px(20.))
             .occlude()
             .when(!map && !quota && panel != Panel::ModelList, |d| d.overflow_y_scroll())

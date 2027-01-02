@@ -369,7 +369,7 @@ impl Chat {
     ) -> Div {
         let doc = self.document.as_ref().unwrap();
         let header = if self.selected.is_some() {
-            self.header(None, cx)
+            self.header(&self.badges(w, None), cx)
         } else {
             self.header_bar()
                 .child(

@@ -3,7 +3,7 @@ use super::*;
 use crate::indicators::quota::{self, Notice};
 use chrono::{DateTime, Local};
 
-pub(super) fn face(chat: &Chat, scale: f32) -> Div {
+pub(super) fn face(chat: &Chat) -> Face {
     let q = chat.thread.tail.quota.as_ref();
     let notice = q.and_then(quota::warning);
     if notice.is_none()
@@ -16,14 +16,14 @@ pub(super) fn face(chat: &Chat, scale: f32) -> Div {
         } else {
             theme().quiet
         };
-        return metric::ring(left as f32 / 100., scale, color, chat.look.indicators.quota);
+        return Face::Ring(left as f32 / 100., color, chat.look.indicators.quota);
     }
     let color = match notice {
         Some(Notice::Exhausted) => theme().danger,
         Some(Notice::Unavailable) => theme().warning,
         None => theme().quiet,
     };
-    row().size(px(22. * scale)).justify_center().child(icon("gauge", 14. * scale, color))
+    Face::Icon("gauge", color)
 }
 
 pub(super) fn popup(chat: &Chat) -> Div {
@@ -57,7 +57,7 @@ pub(super) fn popup(chat: &Chat) -> Div {
             .child(
                 div()
                     .min_w_0()
-                    .when(first, |d| d.text_size(px(18.)).font_weight(FontWeight::SEMIBOLD))
+                    .when(first, |d| d.text_lg().font_weight(FontWeight::SEMIBOLD))
                     .child(title),
             )
             .when_some(if first { meta.take() } else { None }, |r, meta| {

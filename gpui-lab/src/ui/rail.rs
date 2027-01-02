@@ -78,6 +78,9 @@ impl Chat {
                     if !phase.capture() || event.source != ScrollSource::Touch {
                         return;
                     }
+                    if entity.read(cx).session_menu_open() {
+                        return; // the popup owns both axes, including its scroll viewport
+                    }
                     let delta = event.delta.pixel_delta(px(20.));
                     let start = event.touch_phase == TouchPhase::Started;
                     let horizontal = reserved.take();
@@ -224,6 +227,7 @@ impl Chat {
                             return;
                         }
                         chat.input_mut().marked = None;
+                        chat.session_search.get_mut().begin_search(&chat.session_collapsed);
                         chat.show_search = true;
                         chat.editor_epoch = chat.editor_epoch.wrapping_add(1);
                         chat.sessions_scroll.set_offset(Point::default());
@@ -311,7 +315,7 @@ impl Chat {
             .bg(rgb(theme().rail))
             .overflow_hidden()
             .occlude()
-            .text_size(px(14.))
+            .text_sm()
             .line_height(px(20.))
             .child(self.rail_title(w, cx))
             .when(live, |d| {
@@ -354,5 +358,6 @@ impl Chat {
                     })),
             )
             .child(rail)
+            .children(self.session_popup(body_width, w, cx))
     }
 }

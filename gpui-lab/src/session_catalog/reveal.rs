@@ -48,8 +48,7 @@ impl SessionDrawer {
         let mut pin = None;
         if more && start > 0 {
             let compact = if opening { old } else { new };
-            let row = compact.drawer_row(start, false);
-            let pos = compact.sections.partition_point(|s| s.row < row);
+            let pos = compact.sections.partition_point(|s| s.row < start);
             if let Some((_, rank)) = pos.checked_sub(1).and_then(|i| compact.sections[i].extra) {
                 start -= 1;
                 pin = Some(start + rank);

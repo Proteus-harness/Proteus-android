@@ -157,7 +157,7 @@ impl Chat {
                 {
                     items.push(
                         self.widget_slot(strip)
-                            .child(self.badge_surface(p.widget, strip, turn, sample)),
+                            .child(self.badge_surface(p.widget, strip, &self.badge_content(p.widget, turn, sample))),
                     );
                 }
             }

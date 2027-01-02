@@ -78,7 +78,7 @@ enum TranscriptFlag {
     AutoScroll,
 }
 
-fn fit_menu(
+pub(super) fn fit_menu(
     preferred: Size<Pixels>,
     minimum_height: Pixels,
     anchor: Bounds<Pixels>,
@@ -659,13 +659,16 @@ impl Chat {
             .child(choice(0))
             .child(cell(choice(1), true))
             .child(cell(choice(2), true));
+        let typography = self.card()
+            .child(self.numeric("Размер шрифта интерфейса", Control::InterfaceText, cx))
+            .child(cell(choice(3), true));
         let appearance = self.card()
-            .child(choice(3))
-            .child(cell(self.numeric("Скругление углов", Control::Radius, cx), true))
+            .child(cell(self.numeric("Скругление углов", Control::Radius, cx), false))
             .child(cell(choice(4), true))
             .child(cell(choice(5), true));
         col().gap_5()
             .child(section("Тема").child(themes))
+            .child(section("Шрифт и масштаб").child(typography))
             .child(section("Интерфейс").child(appearance))
     }
 
@@ -775,7 +778,7 @@ impl Chat {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .text_size(px(14.))
+            .text_sm()
             .line_height(px(20.));
         let shell = shell.when(self.save_failed.get(), |d| d.child(
             small().px_3().py_1().text_color(rgb(theme().danger))
@@ -883,6 +886,10 @@ impl Chat {
             .scrub(Control::Radius)
             .map_or(self.look.corners, |n| n as f32))
     }
+    pub(super) fn interface_text(&self) -> f32 {
+        self.scrub(Control::InterfaceText)
+            .map_or(self.look.interface_text as f32, |n| (n + 12) as f32)
+    }
     pub(super) fn chat_size(&self) -> f32 {
         self.scrub(Control::Font)
             .map_or(self.look.text_size as f32, |n| (n + 12) as f32)
@@ -895,6 +902,13 @@ impl Chat {
     fn numeric(&self, title: &'static str, control: Control, cx: &Context<Self>) -> Div {
         let defaults = Appearance::default();
         let (min, max, value, unit, changed) = match control {
+            Control::InterfaceText => (
+                12,
+                22,
+                self.interface_text() as usize,
+                "px",
+                self.look.interface_text != defaults.interface_text,
+            ),
             Control::Font => (
                 12,
                 22,
@@ -967,7 +981,7 @@ impl Chat {
     fn commit_size(&mut self, key: Control, position: Option<usize>) {
         if write_size(&mut self.look, key, position) {
             self.persist();
-            if matches!(key, Control::Font) {
+            if matches!(key, Control::Font | Control::InterfaceText) {
                 self.list.remeasure();
             }
         }

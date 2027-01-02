@@ -40,22 +40,6 @@ fn has_live_choice(options: &[wire::Choice], index: usize, label: &str) -> bool 
     options.get(index).is_some_and(matches) || options.iter().any(matches)
 }
 
-fn take_paste_text(item: ClipboardItem) -> Option<String> {
-    // Android's clipboard adapter already hands us a single owned String.
-    // Move large exact-size text instead of allocating a second copy. Keep
-    // GPUI's join/path fallback (and its tight result for oversized backing).
-    if let [ClipboardEntry::String(entry)] = item.entries()
-        && entry.text.len() >= 256
-        && entry.text.capacity() == entry.text.len()
-    {
-        return item.into_entries().find_map(|entry| match entry {
-            ClipboardEntry::String(text) => Some(text.into_text()),
-            _ => None,
-        });
-    }
-    item.text()
-}
-
 impl Chat {
     pub(super) fn new_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.pending {
@@ -230,7 +214,7 @@ impl Chat {
             Some(wire::Prompt::Approval { id, title, detail }) => {
                 content = content.gap_2().child(title.clone()).child(
                     div()
-                        .text_size(px(14.))
+                        .text_sm()
                         .bg(rgb(theme().bg))
                         .p(px(12.))
                         .rounded(self.control_radius())
@@ -461,25 +445,6 @@ impl Chat {
         self.notice = None;
         cx.notify();
     }
-    fn paste_from_clipboard(&mut self, visit: u64, w: &mut Window, cx: &mut Context<Self>) {
-        const NO_CLIPBOARD_TEXT: &str = "В буфере обмена нет текста";
-        if self.visit != visit || self.panel != Some(Panel::Attach) {
-            return;
-        }
-        let Some(text) = cx
-            .read_from_clipboard()
-            .and_then(take_paste_text)
-            .filter(|text| !text.is_empty())
-        else {
-            self.show_action(NO_CLIPBOARD_TEXT, cx);
-            return;
-        };
-        self.receipts.clear_if(&[NO_CLIPBOARD_TEXT]);
-        self.editor.paste(text);
-        self.changed(w, cx);
-        self.dismiss(w, cx);
-    }
-
     pub(super) fn options(
         &self,
         window: &Window,
@@ -526,9 +491,6 @@ impl Chat {
                     .on_click(cx.listener(move |chat, _, w, cx| {
                         if chat.visit == visit { chat.pick(crate::platform::PICK_FILE, w, cx); }
                     })))
-                .child(self.line("paste", "Вставить", self.line_face().w_full()
-                    .child(icon("clipboard-paste", metrics::ACTION_ICON, theme().ink)).child("Вставить из буфера"))
-                    .on_click(cx.listener(move |chat, _, w, cx| chat.paste_from_clipboard(visit, w, cx))))
                 .child(small().px_2().child("До 4 вложений, суммарно до 5 МиБ"))),
             Panel::Pair => ("Подключить второй ПК", col().gap_2()
                 .child(small().child("На другом ПК откройте «Настройки → Телефон и ПК» и создайте приглашение. Первая привязка сохранится."))
@@ -586,7 +548,7 @@ impl Chat {
             .gap(gap)
             .rounded_t(self.corners())
             .bg(rgb(theme().surface))
-            .text_size(px(14.))
+            .text_sm()
             .line_height(px(20.))
             .occlude()
             .child(

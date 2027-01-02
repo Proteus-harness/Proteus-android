@@ -178,7 +178,7 @@ impl Chat {
         let options: Vec<_> = choices.chain(add).collect();
         let content = options
             .iter()
-            .map(|(_, _, label)| shared::menu_option_width(label.clone().into(), w))
+            .map(|(_, _, label)| Self::option_width(label.clone().into(), w))
             .max()
             .unwrap_or_default();
         let layout = self.menu_box(w, content, false);
